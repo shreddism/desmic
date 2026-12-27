@@ -5,6 +5,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "program.h"
@@ -28,13 +29,15 @@ struct Boundary {
 struct Parametric {
     Program x, y;
     double from, to;
+    double halfTurn; // in the unit for angles; repeating curves are drawn only once
     bool operator==(const Parametric&) const = default;
 };
 
+// What one line of the list draws. With lists, that can be a whole family.
 struct Curve {
-    std::vector<Boundary> boundaries;
-    std::optional<Program> region{}; // filled where this is >= 0
-    std::optional<Parametric> parametric{};
+    std::vector<Boundary> boundaries{};
+    std::vector<Program> regions{}; // filled where these are >= 0
+    std::vector<Parametric> parametric{};
     bool operator==(const Curve&) const = default;
 };
 
@@ -44,12 +47,14 @@ struct Coordinate {
     // A plain number, at text[begin, end) of its line. Empty if it isn't one.
     std::size_t begin = 0, end = 0;
     std::string variable{}; // set if the coordinate is just a variable's name
+    int column = -1, row = -1; // the cell with the number instead, in a table
 
-    bool isLiteral() const { return end > begin; }
+    bool isLiteral() const { return end > begin || column >= 0; }
 };
 
 struct Point {
     Coordinate x, y;
+    int column = 0; // of the table that y is from
 };
 
 enum class Kind {
@@ -59,33 +64,50 @@ enum class Kind {
     Variable,   // a = ...
     Value,      // an expression without x or y
     Curve,
-    Points,     // a list of them, or the definition of one, e.g. A = (1, 2)
+    Points,     // a list of them, the definition of one, e.g. A = (1, 2), or a table
+    Regression, // y_1 ~ m x_1 + b; may have a curve
+    Note,       // starts with a quotation mark
 };
 
 struct Analysis {
     Kind kind = Kind::Empty;
-    std::string error;
+    std::string error;                  // a table can have one and still show the rest
     std::string missing;                // with Error: the undefined variable that caused it
     std::shared_ptr<const Curve> curve; // set for Kind::Curve
     std::vector<Point> points;
-    double value = 0;      // Variable and Value
-    bool slider = false;   // Variable set to a plain number
-    std::string name;      // of a Variable, or of a point that has one
-    std::string parameter; // "t", "θ" etc. if the line uses Input::bounds, even with an Error
+    double value = 0;           // Variable and Value
+    bool isList = false;        // then they're in `values` instead
+    std::vector<double> values;
+    bool slider = false;        // Variable set to a plain number
+    std::string name;           // of a Variable, or of a point that has one
+    std::string parameter;      // "t", "θ" etc. if the line uses Input::bounds, even with an Error
+    std::vector<std::pair<std::string, double>> fitted; // Regression
+    double rSquared = 0;
+    std::vector<std::vector<double>> columns; // the values in a table
+};
+
+struct Column {
+    std::string header; // a name for the list of values, or an expression to fill in
+    std::vector<std::string> cells{};
+    bool operator==(const Column&) const = default;
 };
 
 struct Input {
     std::string text;
-    std::string bounds[2]{}; // range of the parameter; empty means defaultBound()
+    std::string bounds[2]{};       // range of the parameter; empty means defaultBound()
+    std::vector<Column> columns{}; // makes it a table, which has no text
     bool operator==(const Input&) const = default;
 };
 
 // Lines can refer to each other's definitions in any order.
-std::vector<Analysis> analyze(std::span<const Input> lines);
+std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees = false);
 std::vector<Analysis> analyze(const std::vector<std::string>& lines);
 
 // Lower (0) or upper (1) bound used when none is given.
-const char* defaultBound(const std::string& parameter, int which);
+const char* defaultBound(const std::string& parameter, int which, bool degrees = false);
+
+// Whether a table's column gets its values from its header instead of its cells.
+bool isComputed(const Column& column);
 
 // The value of a constant expression such as "2.5" or "-pi/2".
 std::optional<double> parseConstant(const std::string& text);

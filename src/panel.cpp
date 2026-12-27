@@ -12,19 +12,16 @@
 namespace desmic {
 namespace {
 
-constexpr std::array<float, 3> kColors[] = {{0.78f, 0.27f, 0.25f}, {0.18f, 0.44f, 0.70f},
-                                            {0.22f, 0.55f, 0.27f}, {0.38f, 0.26f, 0.65f},
-                                            {0.98f, 0.49f, 0.10f}, {0.10f, 0.10f, 0.10f}};
-constexpr ImVec4 kErrorColor{0.75f, 0.2f, 0.15f, 1};
+constexpr ImVec4 kErrorColor{0.82f, 0.25f, 0.2f, 1};
 constexpr double kPlaySeconds = 4; // time to go from one end of a slider to the other
 
 double automaticStep(const Slider& s) {
     return std::pow(10, std::floor(std::log10(s.max - s.min)) - 2);
 }
 
-std::string shortNumber(double v) {
+std::string shortNumber(double v, int digits = 4) {
     char buffer[32];
-    std::snprintf(buffer, sizeof buffer, "%.4g", v);
+    std::snprintf(buffer, sizeof buffer, "%.*g", digits, v);
     return buffer;
 }
 
@@ -44,15 +41,11 @@ double roundTo(double value, double step) {
     return std::strtod(buffer, nullptr);
 }
 
-ImU32 toImColor(const Style& s) {
-    return ImGui::ColorConvertFloat4ToU32({s.color[0], s.color[1], s.color[2], s.opacity});
-}
-
 void App::addRow(std::size_t at, std::string text) {
     Row row;
     row.id = nextId_++;
     row.input.text = std::move(text);
-    row.style.color = kColors[nextColor_++ % std::size(kColors)];
+    row.style.swatch = int(nextColor_++ % preferences_.theme.colors.size());
     rows_.insert(rows_.begin() + std::ptrdiff_t(at), std::move(row));
     changed_ = true;
 }
@@ -68,7 +61,7 @@ void App::analyzeRows() {
     changed_ = false;
     std::vector<Input> lines;
     for (const Row& r : rows_) lines.push_back(r.input);
-    auto results = analyze(lines);
+    auto results = analyze(lines, settings_.degrees);
     for (std::size_t i = 0; i < rows_.size(); ++i) {
         Row& r = rows_[i];
         // Curves that didn't change are kept as they are and needn't be replotted.
@@ -211,12 +204,19 @@ void App::drawPanel() {
         drawRow(i, focusNow == i, changes);
         ImGui::PopID();
     }
-    if (ImGui::Button("+ Add expression", {-1, 0})) changes.insertAt = int(rows_.size());
+    const float tableWidth = 90, spacing = ImGui::GetStyle().ItemSpacing.x;
+    if (ImGui::Button("+ Add expression", {-tableWidth - spacing, 0}))
+        changes.insertAt = int(rows_.size());
+    ImGui::SameLine();
+    const bool wantsTable = ImGui::Button("+ Table", {tableWidth, 0});
     scrollByTouch();
     ImGui::End();
 
     // Applied after the loop, so indices stay valid inside it.
-    if (changes.removeAt >= 0) {
+    if (wantsTable) {
+        if (rows_.back().input == Input{}) makeTable(rows_.back());
+        else addTable(rows_.size());
+    } else if (changes.removeAt >= 0) {
         removeRow(std::size_t(changes.removeAt));
     } else if (changes.insertAt >= 0) {
         if (changes.insertText.empty()) focus_ = changes.insertAt;
@@ -255,10 +255,32 @@ void App::drawRow(int i, bool takeFocus, RowChanges& changes) {
     Row& r = rows_[i];
     const float height = ImGui::GetFrameHeight();
     const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    const bool isTable = !r.input.columns.empty();
 
     drawRowHandle(i, changes);
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(-(height + spacing));
+    if (isTable) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("Table");
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - height);
+    } else {
+        drawRowField(i, takeFocus, changes);
+        ImGui::SameLine();
+    }
+    if (ImGui::Button("x", {height, height})) changes.removeAt = i;
+    ImGui::SetItemTooltip("Delete");
+
+    if (isTable) drawTable(i, takeFocus);
+    ImGui::Indent(height + spacing);
+    drawRowDetails(i, changes);
+    ImGui::Unindent(height + spacing);
+    ImGui::Spacing();
+}
+
+void App::drawRowField(int i, bool takeFocus, RowChanges& changes) {
+    Row& r = rows_[i];
+    const float height = ImGui::GetFrameHeight();
+    ImGui::SetNextItemWidth(-(height + ImGui::GetStyle().ItemSpacing.x));
     if (takeFocus) ImGui::SetKeyboardFocusHere();
     const bool wasEmpty = r.input.text.empty();
     // Focusing from code selects everything, so the next key would replace it.
@@ -268,7 +290,7 @@ void App::drawRow(int i, bool takeFocus, RowChanges& changes) {
         int& pending;
         int id;
     } caret{caretToEnd_, r.id};
-    const bool enter = ImGui::InputText(
+    const bool enter = formulaInput(
         "##text", &r.input.text,
         ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackAlways |
             ImGuiInputTextFlags_NoUndoRedo,
@@ -289,7 +311,7 @@ void App::drawRow(int i, bool takeFocus, RowChanges& changes) {
     }
     if (enter) changes.insertAt = i + 1;
     if (takeFocus) ImGui::SetScrollHereY();
-    if (ImGui::IsItemFocused() && !enter) {
+    if (ImGui::IsItemFocused() && !enter && !formulaUsedKey_) {
         if (ImGui::IsKeyPressed(ImGuiKey_UpArrow) && i > 0) focus_ = i - 1;
         if (ImGui::IsKeyPressed(ImGuiKey_DownArrow) && i + 1 < int(rows_.size())) focus_ = i + 1;
         if (wasEmpty && ImGui::IsKeyPressed(ImGuiKey_Backspace, false) && rows_.size() > 1) {
@@ -298,15 +320,10 @@ void App::drawRow(int i, bool takeFocus, RowChanges& changes) {
         }
     }
     acceptDroppedRow(i, changes);
-
-    ImGui::SameLine();
-    if (ImGui::Button("x", {height, height})) changes.removeAt = i;
-    ImGui::SetItemTooltip("Delete");
-
-    ImGui::Indent(height + spacing);
-    drawRowDetails(i, changes);
-    ImGui::Unindent(height + spacing);
-    ImGui::Spacing();
+    if (enter && r.input.text == "table") {
+        makeTable(r);
+        changes.insertAt = -1;
+    }
 }
 
 // The dot at the left: shows the color, toggles visibility, opens the style menu
@@ -314,6 +331,7 @@ void App::drawRow(int i, bool takeFocus, RowChanges& changes) {
 void App::drawRowHandle(int i, RowChanges& changes) {
     Row& r = rows_[i];
     const float height = ImGui::GetFrameHeight();
+    const bool isTable = !r.input.columns.empty();
     const bool drawable = r.analysis.curve || r.analysis.kind == Kind::Points;
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const ImVec2 center{pos.x + height / 2, pos.y + height / 2};
@@ -338,7 +356,7 @@ void App::drawRowHandle(int i, RowChanges& changes) {
     }
     if (ImGui::BeginDragDropSource()) {
         ImGui::SetDragDropPayload("row", &i, sizeof i);
-        ImGui::TextUnformatted(r.input.text.empty() ? "(empty)" : r.input.text.c_str());
+        ImGui::TextUnformatted(isTable ? "Table" : r.input.text.empty() ? "(empty)" : r.input.text.c_str());
         ImGui::EndDragDropSource();
     }
     acceptDroppedRow(i, changes);
@@ -347,15 +365,15 @@ void App::drawRowHandle(int i, RowChanges& changes) {
         const float radius = height * 0.32f;
         Style solid = r.style;
         solid.opacity = 1;
-        if (r.visible) dl->AddCircleFilled(center, radius, toImColor(r.style));
-        dl->AddCircle(center, radius + (hovered ? 1.5f : 0), toImColor(solid), 0, 1.5f);
+        if (r.visible) dl->AddCircleFilled(center, radius, color(r.style));
+        dl->AddCircle(center, radius + (hovered ? 1.5f : 0), color(solid), 0, 1.5f);
     } else {
-        const ImU32 grip = hovered ? IM_COL32(120, 120, 120, 255) : IM_COL32(200, 200, 200, 255);
+        const ImU32 grip = blend(hovered ? 0.6f : 0.25f);
         for (int dot = 0; dot < 6; ++dot)
             dl->AddCircleFilled({center.x + (dot % 2 ? 3.f : -3.f),
                                  center.y + float(dot / 2 - 1) * 6}, 1.5f, grip);
     }
-    drawStyleMenu(r);
+    drawStyleMenu(r, r.style);
 }
 
 void App::acceptDroppedRow(int i, RowChanges& changes) {
@@ -370,7 +388,7 @@ void App::acceptDroppedRow(int i, RowChanges& changes) {
 void App::drawRowDetails(int i, RowChanges& changes) {
     Row& r = rows_[i];
     const Analysis& a = r.analysis;
-    if (a.kind == Kind::Error) {
+    if (!a.error.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, kErrorColor);
         ImGui::TextWrapped("%s", a.error.c_str());
         ImGui::PopStyleColor();
@@ -387,17 +405,54 @@ void App::drawRowDetails(int i, RowChanges& changes) {
             }
         }
     } else if (a.kind == Kind::Value || (a.kind == Kind::Variable && !a.slider)) {
-        if (std::isnan(a.value)) ImGui::TextDisabled("undefined");
-        else ImGui::TextDisabled("= %.10g", a.value);
+        drawValues(a);
+    } else if (a.kind == Kind::Regression) {
+        for (const auto& [name, value] : a.fitted)
+            formulaText(name + " = " + shortNumber(value, 10));
+        if (std::isfinite(a.rSquared)) ImGui::TextDisabled("R² = %.6g", a.rSquared);
     } else if (a.slider) {
         drawSlider(r);
-    } else if (a.kind == Kind::Points && a.points.size() == 1) {
+    } else if (a.kind == Kind::Points && a.points.size() == 1 && r.input.columns.empty()) {
         const Coordinate &x = a.points[0].x, &y = a.points[0].y;
         if (!std::isfinite(x.value) || !std::isfinite(y.value)) ImGui::TextDisabled("undefined");
         else if (!x.isLiteral() || !y.isLiteral())
             ImGui::TextDisabled("= (%.10g, %.10g)", x.value, y.value);
     }
     if (!a.parameter.empty()) drawParameterRange(r);
+}
+
+void App::drawValues(const Analysis& a) {
+    auto text = [](double v) {
+        char buffer[40];
+        std::snprintf(buffer, sizeof buffer, "%.10g", v);
+        return std::string(std::isnan(v) ? "undefined" : buffer);
+    };
+    if (!a.isList) {
+        ImGui::TextDisabled(std::isnan(a.value) ? "%s" : "= %s", text(a.value).c_str());
+        return;
+    }
+    // As many as fit on a line. All of them, or at least many, are in the tooltip.
+    const std::string tail = ", … (" + std::to_string(a.values.size()) + ")";
+    const float width = ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(tail.c_str()).x;
+    std::string line = "= [";
+    for (std::size_t i = 0; i < a.values.size(); ++i) {
+        const std::string next = (i ? ", " : "") + text(a.values[i]);
+        if (i > 0 && ImGui::CalcTextSize((line + next).c_str()).x > width) {
+            line += tail;
+            break;
+        }
+        line += next;
+    }
+    ImGui::TextDisabled("%s]", line.c_str());
+    if (!ImGui::BeginItemTooltip()) return;
+    std::string all;
+    for (std::size_t i = 0; i < std::min<std::size_t>(a.values.size(), 100); ++i)
+        all += (i ? ", " : "") + text(a.values[i]);
+    if (a.values.size() > 100) all += ", …";
+    ImGui::PushTextWrapPos(400);
+    ImGui::TextUnformatted(all.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
 }
 
 // Two fields around the name: [0] ≤ t ≤ [1]
@@ -412,7 +467,7 @@ void App::drawParameterRange(Row& r) {
             ImGui::SameLine();
         }
         ImGui::SetNextItemWidth(80);
-        ImGui::InputTextWithHint("##range", defaultBound(name, i), &r.input.bounds[i],
+        ImGui::InputTextWithHint("##range", defaultBound(name, i, settings_.degrees), &r.input.bounds[i],
                                  ImGuiInputTextFlags_AutoSelectAll |
                                      ImGuiInputTextFlags_NoUndoRedo);
         rowFieldActive_ |= ImGui::IsItemActive();
@@ -481,7 +536,7 @@ void App::drawSlider(Row& r) {
     }
     ImGui::SetItemTooltip(s.playing ? "Pause" : "Play");
     const ImU32 color =
-        ImGui::IsItemHovered() ? IM_COL32(40, 110, 200, 255) : IM_COL32(110, 110, 110, 255);
+        ImGui::IsItemHovered() ? ImGui::GetColorU32(ImGuiCol_CheckMark) : blend(0.6f);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float x = pos.x + 3, y = pos.y + height / 2;
     if (s.playing) {
@@ -545,20 +600,23 @@ void App::drawSliderSettings(Row& r, int focusField) {
 
 // ---------------------------------------------------------------- style menu
 
-void App::drawStyleMenu(Row& r) {
+void App::drawStyleMenu(const Row& r, Style& s) {
     if (!beginMenu("style")) return;
-    Style& s = r.style;
-    for (std::size_t i = 0; i < std::size(kColors); ++i) {
+    for (std::size_t i = 0; i < preferences_.theme.colors.size(); ++i) {
         ImGui::PushID(int(i));
         if (i) ImGui::SameLine();
-        const auto& c = kColors[i];
+        const Color& c = preferences_.theme.colors[i];
         if (ImGui::ColorButton("##color", {c[0], c[1], c[2], 1}, ImGuiColorEditFlags_NoTooltip,
                                {26, 26}))
-            s.color = c;
+            s.swatch = int(i);
         ImGui::PopID();
     }
     const float width = 6 * 26 + 5 * ImGui::GetStyle().ItemSpacing.x;
-    ImGui::ColorEdit3("Custom color", s.color.data(), ImGuiColorEditFlags_NoInputs);
+    Color custom = baseColor(s);
+    if (ImGui::ColorEdit3("Custom color", custom.data(), ImGuiColorEditFlags_NoInputs)) {
+        s.color = custom;
+        s.swatch = -1;
+    }
 
     float percent = s.opacity * 100;
     ImGui::SetNextItemWidth(width);
@@ -582,8 +640,13 @@ void App::drawStyleMenu(Row& r) {
             ImGui::SetNextItemWidth(width);
             ImGui::InputTextWithHint("##label", "coordinates", &s.labelText);
         }
+        ImGui::Checkbox("Connect with lines", &s.connect);
+        if (s.connect) {
+            ImGui::SetNextItemWidth(width);
+            ImGui::SliderFloat("Width", &s.lineWidth, 1, 12, "%.1f px", ImGuiSliderFlags_AlwaysClamp);
+        }
     } else {
-        if (r.analysis.curve && r.analysis.curve->region) {
+        if (r.analysis.curve && !r.analysis.curve->regions.empty()) {
             float fill = s.fillOpacity * 100;
             if (ImGui::SliderFloat("Fill", &fill, 0, 100, "%.0f%%", ImGuiSliderFlags_AlwaysClamp))
                 s.fillOpacity = fill / 100;

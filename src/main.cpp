@@ -20,8 +20,8 @@ using namespace desmic;
 
 namespace {
 
+// Colors come from the theme.
 void setStyle() {
-    ImGui::StyleColorsLight();
     ImGuiStyle& s = ImGui::GetStyle();
     s.WindowRounding = 0;
     s.FrameRounding = 4;
@@ -30,11 +30,6 @@ void setStyle() {
     s.ItemSpacing = {8, 6};
     s.FrameBorderSize = 1;
     s.FontSizeBase = 17;
-    s.Colors[ImGuiCol_WindowBg] = {0.97f, 0.97f, 0.97f, 1};
-    s.Colors[ImGuiCol_Button] = {0.93f, 0.93f, 0.93f, 1};
-    s.Colors[ImGuiCol_ButtonHovered] = {0.86f, 0.86f, 0.86f, 1};
-    s.Colors[ImGuiCol_ButtonActive] = {0.78f, 0.78f, 0.78f, 1};
-    s.Colors[ImGuiCol_Border] = {0, 0, 0, 0.15f};
     ImGui::GetIO().Fonts->AddFontFromMemoryCompressedTTF(roboto_compressed_data,
                                                          roboto_compressed_size);
 }
@@ -55,6 +50,19 @@ bool saveScreenshot(const std::string& path, int width, int height) {
     const bool ok = SDL_SaveBMP(s, path.c_str());
     SDL_DestroySurface(s);
     return ok;
+}
+
+// ImGui learns the position only from movement, so after a touch it would take a click or
+// scroll of a mouse that hasn't moved since to be where the finger was.
+void updateMousePosition(const SDL_Event& e) {
+    ImGuiIO& io = ImGui::GetIO();
+    const auto update = [&](SDL_MouseID which, float x, float y) {
+        if (which == SDL_TOUCH_MOUSEID || io.MouseSource != ImGuiMouseSource_TouchScreen) return;
+        io.AddMouseSourceEvent(ImGuiMouseSource_Mouse);
+        io.AddMousePosEvent(x, y);
+    };
+    if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) update(e.button.which, e.button.x, e.button.y);
+    if (e.type == SDL_EVENT_MOUSE_WHEEL) update(e.wheel.which, e.wheel.mouse_x, e.wheel.mouse_y);
 }
 
 void handleTouch(App& app, SDL_Window* window, const SDL_Event& e) {
@@ -154,6 +162,7 @@ int main(int argc, char** argv) {
             else if (app.wantsLaterFrame()) have = SDL_WaitEventTimeout(&e, 500);
             else have = SDL_WaitEvent(&e);
             for (; have; have = SDL_PollEvent(&e)) {
+                updateMousePosition(e);
                 ImGui_ImplSDL3_ProcessEvent(&e);
                 handleTouch(app, window, e);
                 if (e.type == SDL_EVENT_QUIT) app.requestQuit();

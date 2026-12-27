@@ -13,6 +13,7 @@ downloaded the first time you configure; after that, building works offline.
 
 Add `-DDESMIC_NATIVE=ON` to optimize for your own CPU. Run the tests with
 `ctest --test-dir build`, and time the plotter with `./build/desmic_tests --bench`.
+`tests/ui/run.py` tests the interface with simulated input; it needs Python and Xvfb.
 
 ## What you can type
 
@@ -32,6 +33,12 @@ Add `-DDESMIC_NATIVE=ON` to optimize for your own CPU. Run the tests with
 | `a = 2` | variable with a slider |
 | `f(x) = x^2 + a`, then `f(3)` or `y = f(x - 1)` | function |
 | `5! / 3` | value |
+| `y = [1, 2, 3] sin(x)` | a curve for each item of the list |
+| `f'(x)`, `d/dx x^3`, `d^2/dx^2 sin(x)` | derivative |
+| `sum_{n=1}^{10} x^n/n!`, `prod_{k=1}^{5} k` | sum, product |
+| `int_{0}^{x} sin(t^2) dt` | integral; limits can be `infty` |
+| `y_1 ~ m x_1 + b` | regression |
+| `" text` | note |
 
 Restrictions work on anything drawn. Several in a row must all hold, as in
 `{x > 0}{y > 0}`; separated by commas, as in `{x < 0, x > 1}`, any one is enough.
@@ -47,7 +54,40 @@ A. In a point, `t` is the parameter of a curve unless you define it: add `t = 0.
 
 Letters next to each other multiply, so names are one letter plus an optional
 subscript: `a`, `a_1`, `v_{max}`. Implicit multiplication binds tighter than
-division: `1/2x` is `1/(2x)`. Angles are in radians.
+division: `1/2x` is `1/(2x)`. A sum or product takes everything up to the next `+` or
+`-`. Angles are in radians, unless you pick degrees in the settings.
+
+Expressions are shown the way you'd write them by hand while you type them as text.
+Parentheses and braces that only group, as in `(x+1)/(x-1)` or `x^(2n)`, disappear from
+view. Up and Down move between the top and bottom of a fraction. To see the plain text
+instead, turn off "Formatted math" in the settings.
+
+### Lists
+
+| Example | Result |
+| --- | --- |
+| `L = [1, 4, 9]`, `[1...10]`, `[0, 0.5...3]` | list, range, range with a step |
+| `L^2 + 1`, `sin(L)` | applied to each item; with several lists, up to the shortest |
+| `(L, L^2)` | list of points |
+| `L[2]`, `L[2...4]`, `L[2...]`, `L[L > 3]` | one item, some of them, those that match |
+| `[n^2 for n = [1...5]]`, `[(a, b) for a = L, b = L]` | built from other lists |
+| `length`, `total`, `mean`, `median`, `min`, `max` | `mean(L)` and `L.mean` both work |
+| `stdev`, `stdevp`, `var`, `varp`, `mad`, `quantile(L, 0.9)`, `corr`, `cov`, `covp` | statistics |
+| `sort(L)`, `sort(L, by)`, `unique`, `join(L, M)`, `repeat(L, 3)` | rearranged |
+
+A list can have up to 10000 items, and a line up to 500 curves.
+
+### Tables and regressions
+
+"+ Table" adds a table, and so does typing `table` and pressing Enter. The columns are
+lists that you can use anywhere by the name at the top. Each column after the first is
+plotted against the first; click its dot for color, style and connecting lines. If the
+top of a column is an expression such as `x_1^2`, it fills in the values. You can drag
+the points, and paste cells from a spreadsheet. Right-click the top of a column to
+delete it.
+
+In a regression, names that aren't defined yet are the ones to find. They can be used in
+other expressions afterwards.
 
 ## Files
 
@@ -91,16 +131,25 @@ only that axis stretches. One finger pans, or drags a point. In the list, slide 
 to scroll, and hold it on a dot for color and style.
 
 "1:1" appears when the axes have different scales and makes them equal again.
-"Settings" has the grid options and exact axis ranges.
+
+**Settings.** Grid lines, polar grid, numbers, radians or degrees, and for each axis its
+range, label, logarithmic scale and the step between lines, which can be something like
+`pi/2`. These are saved with the graph. "Theme" sets the colors of the background, grid,
+text and the six graph colors for the whole app, starting from the light or dark ones.
 
 ## Layout
 
-- `expression` parses the list and compiles it to a `Program`
+- `parser` turns text into a syntax tree, and `compiler` turns that into a `Program`; lists,
+  derivatives and simplification happen there
+- `expression` works out what each line means: a curve, points, a slider, a table...
 - `program` is the bytecode evaluator, which works on blocks of points
+- `regression` finds the best values for a regression
+- `formula` lays out expressions for display
 - `plot` turns a curve into line segments and triangles; `plotter` runs that on worker
   threads
 - `document` reads and writes files; `history` keeps the steps for undo
 - `curve_renderer` draws the results with OpenGL
-- `app.h` is the interface: `panel` has the expression list, `graph` the
-  graph, and `files` saving, loading and the session
+- `app.h` is the interface: `panel` has the expression list, `table` tables,
+  `formula_input` the text fields, `graph` the graph, `settings` the settings and theme,
+  and `files` saving, loading and the session
 - `main` sets up the window and runs the event loop

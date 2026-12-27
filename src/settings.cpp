@@ -1,0 +1,218 @@
+// The settings menu, and the theme that everything is drawn with.
+#include "app.h"
+
+#include <imgui_stdlib.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+namespace desmic {
+namespace {
+
+ImVec4 mix(const Color& a, const Color& b, float amount, float alpha = 1) {
+    return {a[0] + (b[0] - a[0]) * amount, a[1] + (b[1] - a[1]) * amount,
+            a[2] + (b[2] - a[2]) * amount, alpha};
+}
+
+bool isDark(const Color& c) { return 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2] < 0.5f; }
+
+} // namespace
+
+ImU32 App::blend(float amount, float alpha) const {
+    return ImGui::ColorConvertFloat4ToU32(
+        mix(preferences_.theme.background, preferences_.theme.text, amount, alpha));
+}
+
+Color App::baseColor(const Style& s) const {
+    const auto& colors = preferences_.theme.colors;
+    return s.swatch >= 0 && s.swatch < int(colors.size()) ? colors[std::size_t(s.swatch)] : s.color;
+}
+
+ImU32 App::color(const Style& s) const {
+    const Color c = baseColor(s);
+    return ImGui::ColorConvertFloat4ToU32({c[0], c[1], c[2], s.opacity});
+}
+
+// Everything around the graph takes its colors from the background and the text.
+void App::applyTheme() {
+    const Theme& t = preferences_.theme;
+    const bool dark = isDark(t.background);
+    if (dark) ImGui::StyleColorsDark();
+    else ImGui::StyleColorsLight();
+    ImVec4* colors = ImGui::GetStyle().Colors;
+    auto set = [&](ImGuiCol which, float amount, float alpha = 1) {
+        colors[which] = mix(t.background, t.text, amount, alpha);
+    };
+    const ImVec4 accent = dark ? ImVec4(0.42f, 0.66f, 1, 1) : ImVec4(0.14f, 0.41f, 0.88f, 1);
+    auto accented = [&](ImGuiCol which, float alpha) {
+        colors[which] = accent;
+        colors[which].w = alpha;
+    };
+    set(ImGuiCol_Text, 1);
+    set(ImGuiCol_TextDisabled, 0.55f);
+    set(ImGuiCol_InputTextCursor, 1);
+    set(ImGuiCol_WindowBg, 0.035f);
+    set(ImGuiCol_ChildBg, 0, 0);
+    set(ImGuiCol_PopupBg, dark ? 0.06f : 0.01f);
+    set(ImGuiCol_Border, 1, 0.17f);
+    set(ImGuiCol_FrameBg, 0);
+    set(ImGuiCol_FrameBgHovered, 0.05f);
+    set(ImGuiCol_FrameBgActive, 0.09f);
+    set(ImGuiCol_Button, 0.08f);
+    set(ImGuiCol_ButtonHovered, 0.16f);
+    set(ImGuiCol_ButtonActive, 0.25f);
+    set(ImGuiCol_Separator, 1, 0.17f);
+    set(ImGuiCol_ScrollbarBg, 0, 0);
+    set(ImGuiCol_ScrollbarGrab, 0.25f);
+    set(ImGuiCol_ScrollbarGrabHovered, 0.35f);
+    set(ImGuiCol_ScrollbarGrabActive, 0.45f);
+    set(ImGuiCol_TitleBg, 0.1f);
+    set(ImGuiCol_TitleBgActive, 0.15f);
+    accented(ImGuiCol_CheckMark, 1);
+    accented(ImGuiCol_SliderGrab, 0.75f);
+    accented(ImGuiCol_SliderGrabActive, 1);
+    accented(ImGuiCol_TextSelectedBg, 0.35f);
+    accented(ImGuiCol_Header, 0.25f);
+    accented(ImGuiCol_HeaderHovered, 0.35f);
+    accented(ImGuiCol_HeaderActive, 0.5f);
+    accented(ImGuiCol_NavCursor, 1);
+}
+
+void App::drawSettings() {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 12));
+    const bool open = beginMenu("settings");
+    if (!open) {
+        ImGui::PopStyleVar();
+        editedRange_ = -1;
+        return;
+    }
+    GraphSettings& s = settings_;
+    const float half = 170;
+    ImGui::Checkbox("Grid lines", &s.showGrid);
+    ImGui::SameLine(half);
+    ImGui::BeginDisabled(!s.showGrid);
+    ImGui::Checkbox("Minor grid lines", &s.showMinorGrid);
+    ImGui::EndDisabled();
+    ImGui::Checkbox("Axis numbers", &s.showNumbers);
+    ImGui::SameLine(half);
+    ImGui::BeginDisabled(!s.showGrid || s.x.isLog || s.y.isLog);
+    ImGui::Checkbox("Polar grid", &s.polarGrid);
+    ImGui::EndDisabled();
+    if (s.x.isLog || s.y.isLog)
+        ImGui::SetItemTooltip("Not available with logarithmic axes");
+
+    drawAxisSettings(true);
+    drawAxisSettings(false);
+
+    ImGui::SeparatorText("Angles");
+    int degrees = s.degrees;
+    bool edited = ImGui::RadioButton("Radians", &degrees, 0);
+    ImGui::SameLine(half);
+    edited |= ImGui::RadioButton("Degrees", &degrees, 1);
+    if (edited) {
+        s.degrees = degrees != 0;
+        changed_ = true;
+    }
+
+    ImGui::SeparatorText("Appearance");
+    if (ImGui::Button("Theme...")) ImGui::OpenPopup("theme");
+    drawTheme();
+    ImGui::SameLine(half);
+    bool formulas = !preferences_.plainInput;
+    if (ImGui::Checkbox("Formatted math", &formulas)) preferences_.plainInput = !formulas;
+    ImGui::SetItemTooltip("Show fractions, powers and symbols the way they're written by hand");
+    ImGui::EndPopup();
+    ImGui::PopStyleVar();
+}
+
+void App::drawAxisSettings(bool isX) {
+    GraphSettings::Axis& axis = isX ? settings_.x : settings_.y;
+    ImGui::PushID(isX);
+    ImGui::SeparatorText(isX ? "X axis" : "Y axis");
+    ImGui::Checkbox("Show", &axis.show);
+    ImGui::SameLine(170);
+    bool isLog = axis.isLog;
+    if (ImGui::Checkbox("Logarithmic", &isLog)) setLog(isX, isLog);
+
+    const double center = isX ? view_.cx : view_.cy;
+    const double half = (isX ? view_.width * view_.unitsX : view_.height * view_.unitsY) / 2;
+    const double shown[2] = {fromAxis(center - half, axis.isLog), fromAxis(center + half, axis.isLog)};
+    int edited = -1;
+    const float fieldWidth = 90;
+    for (int i = 0; i < 2; ++i) {
+        const int id = (isX ? 0 : 2) + i;
+        // Follow the view, except in the field being typed in.
+        if (editedRange_ != id) {
+            char buffer[40];
+            std::snprintf(buffer, sizeof buffer, "%.6g", shown[i]);
+            // The parser reads "e" as a constant, so scientific notation won't do.
+            rangeText_[id] = buffer;
+            if (rangeText_[id].find('e') != std::string::npos) {
+                std::snprintf(buffer, sizeof buffer, "%.6g", shown[i]);
+                rangeText_[id] = formatNumber(std::strtod(buffer, nullptr));
+            }
+        }
+        ImGui::PushID(i);
+        if (i) ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(i == 0 ? "From" : "to");
+        ImGui::SameLine(i == 0 ? 62.f : 0.f);
+        ImGui::SetNextItemWidth(fieldWidth);
+        ImGui::InputText("##range", &rangeText_[id], ImGuiInputTextFlags_AutoSelectAll);
+        if (ImGui::IsItemActive()) editedRange_ = id;
+        else if (editedRange_ == id) editedRange_ = -1;
+        if (ImGui::IsItemEdited()) edited = i;
+        ImGui::PopID();
+    }
+    if (edited >= 0) {
+        const auto typed = parseConstant(rangeText_[(isX ? 0 : 2) + edited]);
+        const double bound = typed ? toAxis(*typed, axis.isLog) : NAN;
+        const double low = edited == 0 ? bound : center - half;
+        const double high = edited == 1 ? bound : center + half;
+        const double units = (high - low) / (isX ? view_.width : view_.height);
+        const double middle = low + (high - low) / 2;
+        // Incomplete or impossible input leaves the view alone.
+        if (low < high && std::isfinite(units) && units == clampUnits(units, middle)) {
+            (isX ? view_.cx : view_.cy) = middle;
+            (isX ? view_.unitsX : view_.unitsY) = units;
+        }
+    }
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Step");
+    ImGui::SameLine(62);
+    ImGui::SetNextItemWidth(fieldWidth);
+    ImGui::BeginDisabled(axis.isLog);
+    ImGui::InputTextWithHint("##step", "automatic", &axis.step);
+    ImGui::EndDisabled();
+    ImGui::SetItemTooltip("Between grid lines, such as 5 or pi/2");
+    ImGui::SameLine();
+    ImGui::TextUnformatted("Label");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(fieldWidth);
+    ImGui::InputText("##label", &axis.label);
+    ImGui::PopID();
+}
+
+void App::drawTheme() {
+    if (!beginMenu("theme")) return;
+    Theme& t = preferences_.theme;
+    const Theme before = t;
+    if (ImGui::Button("Light")) t = kLightTheme;
+    ImGui::SameLine();
+    if (ImGui::Button("Dark")) t = kDarkTheme;
+    ImGui::Separator();
+    const ImGuiColorEditFlags flags = ImGuiColorEditFlags_DisplayHex;
+    ImGui::PushItemWidth(130);
+    ImGui::ColorEdit3("Background", t.background.data(), flags);
+    ImGui::ColorEdit3("Grid", t.grid.data(), flags);
+    ImGui::ColorEdit3("Text and axes", t.text.data(), flags);
+    ImGui::Separator();
+    for (std::size_t i = 0; i < t.colors.size(); ++i)
+        ImGui::ColorEdit3(("Graph color " + std::to_string(i + 1)).c_str(), t.colors[i].data(), flags);
+    ImGui::PopItemWidth();
+    if (!(t == before)) applyTheme();
+    ImGui::EndPopup();
+}
+
+} // namespace desmic

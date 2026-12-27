@@ -173,28 +173,25 @@ private:
 
 // y = f(x), or x = f(y) if `swapped`.
 void plotFunction(const Program& f, bool swapped, Geometry& g, const Rect& bounds) {
-    const double inOrigin = swapped ? g.originY : g.originX, inUnits = swapped ? g.unitsY : g.unitsX;
-    const double outOrigin = swapped ? g.originX : g.originY,
-                 outUnits = swapped ? g.unitsX : g.unitsY;
     const double lo = std::floor(swapped ? bounds.y0 : bounds.x0);
     const double hi = std::ceil(swapped ? bounds.y1 : bounds.x1);
-    auto position = [=](double u, double value) {
-        const double v = (value - outOrigin) / outUnits;
-        return swapped ? Vec{v, u} : Vec{u, v};
+    auto position = [&](double u, double value) {
+        return swapped ? Vec{g.pixelX(value), u} : Vec{u, g.pixelY(value)};
     };
+    auto input = [&](double u) { return swapped ? g.worldY(u) : g.worldX(u); };
     const std::size_t n = static_cast<std::size_t>(hi - lo) + 1;
     std::vector<double> u(n), in(n), values(n);
     std::vector<Vec> p(n);
     for (std::size_t i = 0; i < n; ++i) {
         u[i] = lo + double(i);
-        in[i] = inOrigin + u[i] * inUnits;
+        in[i] = input(u[i]);
     }
     f.eval(in.data(), in.data(), values.data(), n);
     for (std::size_t i = 0; i < n; ++i) p[i] = position(u[i], values[i]);
     CurveSampler(
         [&](double at) {
-            const double input = inOrigin + at * inUnits;
-            return position(at, f(input, input));
+            const double world = input(at);
+            return position(at, f(world, world));
         },
         bounds, {7, 0, 300000}, g, false)
         .run(u, p);
@@ -204,10 +201,10 @@ void plotFunction(const Program& f, bool swapped, Geometry& g, const Rect& bound
 // time, and keeps dashes from landing in each other's gaps. Returns the shortened end.
 double withoutRepeats(const Parametric& c) {
     constexpr int kSamples = 64;
-    const int halfTurns = int(std::min(200.0, (c.to - c.from) / std::numbers::pi));
+    const int halfTurns = int(std::min(200.0, (c.to - c.from) / c.halfTurn));
     std::vector<double> t(kSamples), x(kSamples), y(kSamples), x2(kSamples), y2(kSamples);
     for (int k = 1; k < halfTurns; ++k) {
-        const double period = k * std::numbers::pi, rest = c.to - c.from - period;
+        const double period = k * c.halfTurn, rest = c.to - c.from - period;
         auto sample = [&](double offset, std::vector<double>& xs, std::vector<double>& ys) {
             for (int i = 0; i < kSamples; ++i)
                 t[i] = c.from + offset + rest * (i + 0.37) / kSamples;
@@ -232,7 +229,7 @@ void plotParametric(const Parametric& c, Geometry& g, const Rect& bounds) {
     // Not a round number, so samples don't fall in step with periodic curves.
     const std::size_t n = std::size_t(std::clamp((to - c.from) * 10, 1021.0, 20011.0)) + 1;
     auto position = [&](double x, double y) {
-        return Vec{(x - g.originX) / g.unitsX, (y - g.originY) / g.unitsY};
+        return Vec{g.pixelX(x), g.pixelY(y)};
     };
     std::vector<double> t(n), x(n), y(n);
     std::vector<Vec> p(n);
@@ -275,10 +272,10 @@ std::vector<Edge> march(const Program& f, const Geometry& g, const Rect& bounds,
     std::vector<double> px(nx), worldX(nx), worldY(nx), row(nx), next(nx);
     for (int i = 0; i < nx; ++i) {
         px[i] = startX + i * kCell;
-        worldX[i] = g.originX + px[i] * g.unitsX;
+        worldX[i] = g.worldX(px[i]);
     }
     auto evalRow = [&](int j, std::vector<double>& out) {
-        std::fill(worldY.begin(), worldY.end(), g.originY + (startY + j * kCell) * g.unitsY);
+        std::fill(worldY.begin(), worldY.end(), g.worldY(startY + j * kCell));
         f.eval(worldX.data(), worldY.data(), out.data(), nx);
     };
 
@@ -316,7 +313,7 @@ std::vector<Edge> march(const Program& f, const Geometry& g, const Rect& bounds,
 // Whether f >= 0 in the middle of a cell. When opposite corners agree, this tells
 // which of them are connected.
 bool insideCenter(const Program& f, const Geometry& g, const Cell& c) {
-    return f(g.originX + (c.x + kCell / 2) * g.unitsX, g.originY + (c.y + kCell / 2) * g.unitsY) >= 0;
+    return f(g.worldX(c.x + kCell / 2), g.worldY(c.y + kCell / 2)) >= 0;
 }
 
 // Narrows each edge down to where the sign changes.
@@ -326,8 +323,8 @@ void locate(const Program& f, const Geometry& g, std::vector<Edge>& edges) {
     for (int pass = 0; pass < 8; ++pass) {
         for (std::size_t i = 0; i < n; ++i) {
             const Vec m = middle(edges[i].a, edges[i].b);
-            x[i] = g.originX + m.x * g.unitsX;
-            y[i] = g.originY + m.y * g.unitsY;
+            x[i] = g.worldX(m.x);
+            y[i] = g.worldY(m.y);
         }
         f.eval(x.data(), y.data(), value.data(), n);
         for (std::size_t i = 0; i < n; ++i) {
@@ -380,7 +377,7 @@ void plotImplicit(const Program& f, const std::optional<Program>& domain, Geomet
     }
 
     auto allowedAt = [&](Vec p) {
-        return (*domain)(g.originX + p.x * g.unitsX, g.originY + p.y * g.unitsY) >= 0;
+        return (*domain)(g.worldX(p.x), g.worldY(p.y)) >= 0;
     };
     std::vector<char> allowed(n, true);
     if (domain)
@@ -497,6 +494,8 @@ Geometry plot(const Curve& curve, const View& view) {
     Geometry g;
     g.unitsX = view.unitsX;
     g.unitsY = view.unitsY;
+    g.logX = view.logX;
+    g.logY = view.logY;
     // Sampling at fixed world positions stops curves from shimmering while panning.
     const double snapX = 64 * view.unitsX, snapY = 64 * view.unitsY;
     g.originX = std::round(view.cx / snapX) * snapX;
@@ -508,20 +507,20 @@ Geometry plot(const Curve& curve, const View& view) {
     auto down = [](double v) { return std::floor(v / kCell) * kCell; };
     const Rect bounds{down(cx - hw), down(cy - hh), cx + hw, cy + hh};
 
-    if (curve.region) plotRegion(*curve.region, g, bounds);
+    for (const Program& region : curve.regions) plotRegion(region, g, bounds);
     for (const Boundary& b : curve.boundaries) {
         const std::size_t first = g.segments.size();
         if (b.type == Boundary::Implicit) plotImplicit(b.function, b.domain, g, bounds);
         else plotFunction(b.function, b.type == Boundary::XofY, g, bounds);
         for (std::size_t i = first; i < g.segments.size(); ++i) g.segments[i].dashed = b.strict;
     }
-    if (curve.parametric) plotParametric(*curve.parametric, g, bounds);
+    for (const Parametric& p : curve.parametric) plotParametric(p, g, bounds);
     measure(g.segments);
     return g;
 }
 
 std::optional<NearestPoint> nearestOnLine(const Geometry& g, double x, double y, double pixels) {
-    const float px = float((x - g.originX) / g.unitsX), py = float((y - g.originY) / g.unitsY);
+    const float px = float(g.pixelX(x)), py = float(g.pixelY(y));
     float best = float(pixels * pixels), along = 0;
     const Segment* nearest = nullptr;
     for (const Segment& s : g.segments) {
@@ -534,8 +533,7 @@ std::optional<NearestPoint> nearestOnLine(const Geometry& g, double x, double y,
     }
     if (!nearest) return std::nullopt;
     const float dx = nearest->bx - nearest->ax, dy = nearest->by - nearest->ay;
-    NearestPoint p{g.originX + (nearest->ax + along * dx) * g.unitsX,
-                   g.originY + (nearest->ay + along * dy) * g.unitsY};
+    NearestPoint p{g.worldX(nearest->ax + along * dx), g.worldY(nearest->ay + along * dy)};
     if (!g.parameters.empty()) {
         const auto [from, to] = g.parameters[std::size_t(nearest - g.segments.data())];
         p.t = from + along * (to - from);

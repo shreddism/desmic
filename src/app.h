@@ -6,12 +6,14 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "curve_renderer.h"
 #include "document.h"
 #include "expression.h"
+#include "formula.h"
 #include "history.h"
 #include "plotter.h"
 
@@ -51,7 +53,7 @@ public:
     // True while something moves by itself, so frames are needed without any input.
     bool animating() const;
     // True while keyboard focus is moving to another row, which takes a few frames.
-    bool movingFocus() const { return focus_ >= 0 || caretToEnd_ >= 0; }
+    bool movingFocus() const { return focus_ >= 0 || caretToEnd_ >= 0 || cellFocus_.row >= 0; }
     // True if there's something to save once things settle down, within a second or so.
     bool wantsLaterFrame() const { return session_ && seenSession_ != writtenSession_; }
 
@@ -90,16 +92,43 @@ private:
         std::string insertText;
     };
     void drawRow(int index, bool takeFocus, RowChanges& changes);
+    void drawRowField(int index, bool takeFocus, RowChanges& changes);
     void drawRowHandle(int index, RowChanges& changes);
     void acceptDroppedRow(int index, RowChanges& changes);
     void drawRowDetails(int index, RowChanges& changes);
     void drawParameterRange(Row& row);
     void drawSlider(Row& row);
     void drawSliderSettings(Row& row, int focusField);
-    void drawStyleMenu(Row& row);
+    void drawStyleMenu(const Row& row, Style& style);
+    void drawValues(const Analysis& analysis);
     void playSliders(double seconds);
     // `freeStep` is the rounding used if the slider has no step of its own.
     void setSlider(Row& row, double value, double freeStep);
+
+    // Like ImGui::InputText, but shows the text as a formula. (formula_input.cpp)
+    bool formulaInput(const char* label, std::string* text, ImGuiInputTextFlags flags,
+                      ImGuiInputTextCallback callback = nullptr, void* data = nullptr);
+    void formulaText(const std::string& text); // like ImGui::TextDisabled
+
+    // Tables (table.cpp)
+    void addTable(std::size_t at);
+    void makeTable(Row& row);
+    void addColumn(Row& row);
+    std::string unusedName(char letter) const;
+    void drawTable(int index, bool takeFocus);
+    void drawHeader(Row& row, int column);
+    void drawCell(Row& row, int column, int line);
+    void pasteCells(Row& row, int column, int line, const std::string& text);
+
+    // Settings (settings.cpp)
+    void loadPreferences();
+    void applyTheme();
+    ImU32 color(const Style& style) const; // with its opacity
+    Color baseColor(const Style& style) const;
+    ImU32 blend(float amount, float alpha = 1) const; // from the background to the text's color
+    void drawSettings();
+    void drawAxisSettings(bool isX);
+    void drawTheme();
 
     // Graph (graph.cpp)
     void drawGraph();
@@ -109,17 +138,28 @@ private:
     enum class Axis { None, X, Y };
     Axis axisNear(ImVec2 a, ImVec2 b, float distance) const;
     void drawButtons();
-    void drawSettings();
+    struct Tick {
+        double at; // in units of the axis
+        bool major;
+        std::string label{};
+    };
+    std::vector<Tick> ticks(bool isX) const;
+    void drawPolarGrid(ImDrawList* dl) const;
     void drawGrid(ImDrawList* dl) const;
     void updateCurves();
     void renderCurves();
+    void connectPoints(ImDrawList* dl, const Row& row) const;
     void drawPoints(ImDrawList* dl, bool hovered) const;
     void resetView();
     void setView(const Document::View& view);
     void equalizeScales();
+    void limitView();
+    void setLog(bool isX, bool isLog);
     void zoom(double factorX, double factorY, ImVec2 about);
     ImVec2 toScreen(double x, double y) const;
     std::pair<double, double> toWorld(ImVec2 p) const;
+    // World units per pixel, at that position on an axis.
+    double unitsAt(bool isX, double value) const;
     std::string coordinates(double x, double y) const;
 
     struct PointRef {
@@ -140,6 +180,11 @@ private:
     std::size_t nextColor_ = 0;
     int focus_ = -1;      // row that takes keyboard focus in the next frame
     int caretToEnd_ = -1; // id of the row whose caret should move once it's active
+    struct Cell {
+        int row = -1; // id
+        int column = 0, line = 0;
+    };
+    Cell cellFocus_;      // takes keyboard focus next
     bool changed_ = true, reset_ = true;
     float panelWidth_ = 340;
     History history_;
@@ -149,10 +194,23 @@ private:
     ImGuiID lastField_ = 0;
     bool rowFieldActive_ = false;  // typing in a field whose undo is handled here
 
+    struct CachedFormula {
+        std::string text;
+        float size = 0;
+        Formula formula;
+        float scroll = 0;
+        int caret = 0;
+    };
+    std::unordered_map<ImGuiID, CachedFormula> formulas_;
+    bool formulaDrag_ = false;    // selecting with the mouse
+    bool formulaUsedKey_ = false; // Up or Down moved the caret, rather than to another row
+
     ImVec2 graphPos_;
     View view_;
     std::vector<CurveRenderer::Item> items_;
-    bool showGrid_ = true, showMinorGrid_ = true, showNumbers_ = true;
+    GraphSettings settings_;
+    Preferences preferences_;
+    std::string preferencesPath_, writtenPreferences_;
     std::string rangeText_[4]; // x min, x max, y min, y max
     int editedRange_ = -1;     // the one being typed in
 
@@ -200,6 +258,7 @@ private:
 bool beginMenu(const char* id);
 // Rounds to a multiple of `step`, without leftovers like 0.30000000000000004.
 double roundTo(double value, double step);
-ImU32 toImColor(const Style& style);
+// Keeps the scale where doubles can still tell neighboring pixels apart.
+double clampUnits(double units, double center);
 
 } // namespace desmic

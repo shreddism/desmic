@@ -3,6 +3,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "expression.h"
@@ -27,8 +28,31 @@ struct Slider {
 struct RowData {
     Input input;
     Style style;
+    std::vector<Style> moreStyles{}; // for a table's columns after the second
     Slider slider{};
     bool visible = true;
+
+    const Style& columnStyle(int column) const {
+        const std::size_t i = std::size_t(column) - 2;
+        return column >= 2 && i < moreStyles.size() ? moreStyles[i] : style;
+    }
+    Style& columnStyle(int column) {
+        return const_cast<Style&>(std::as_const(*this).columnStyle(column));
+    }
+};
+
+struct GraphSettings {
+    struct Axis {
+        bool show = true;
+        bool isLog = false;
+        std::string label{};
+        std::string step{}; // between grid lines, as typed; empty picks one
+        bool operator==(const Axis&) const = default;
+    };
+    bool showGrid = true, showMinorGrid = true, polarGrid = false, showNumbers = true;
+    bool degrees = false; // rather than radians
+    Axis x{}, y{};
+    bool operator==(const GraphSettings&) const = default;
 };
 
 struct Document {
@@ -36,8 +60,8 @@ struct Document {
         double cx = 0, cy = 0, unitsX = 0, unitsY = 0;
     };
     std::vector<RowData> rows;
-    std::optional<View> view; // empty means the default view
-    bool showGrid = true, showMinorGrid = true, showNumbers = true;
+    std::optional<View> view; // empty means the default view; in units of the axes
+    GraphSettings settings{};
     std::string file; // only in the automatically saved session: the file it came from
 };
 
@@ -45,5 +69,14 @@ std::string writeDocument(const Document& document);
 // Skips anything it doesn't recognize. Returns nothing, and says why in `error`, if
 // the text isn't a desmic document at all.
 std::optional<Document> readDocument(std::string_view text, std::string& error);
+
+// These belong to the app rather than to a graph.
+struct Preferences {
+    Theme theme = kLightTheme;
+    bool plainInput = false; // show expressions as they're typed
+    bool operator==(const Preferences&) const = default;
+};
+std::string writePreferences(const Preferences& preferences);
+Preferences readPreferences(std::string_view text);
 
 } // namespace desmic

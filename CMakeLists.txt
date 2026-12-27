@@ -19,7 +19,7 @@ FetchContent_Declare(imgui
 FetchContent_MakeAvailable(imgui)
 
 # Math core: no GUI dependencies.
-add_library(desmic_core STATIC src/program.cpp src/expression.cpp src/document.cpp src/history.cpp src/plot.cpp src/plotter.cpp)
+add_library(desmic_core STATIC src/program.cpp src/parser.cpp src/compiler.cpp src/regression.cpp src/formula.cpp src/expression.cpp src/document.cpp src/history.cpp src/plot.cpp src/plotter.cpp)
 target_include_directories(desmic_core PUBLIC src)
 target_link_libraries(desmic_core PUBLIC Threads::Threads)
 
@@ -43,7 +43,7 @@ add_custom_command(OUTPUT ${FONT_HEADER}
   COMMAND embed_font ${imgui_SOURCE_DIR}/misc/fonts/Roboto-Medium.ttf roboto > ${FONT_HEADER}
   DEPENDS embed_font VERBATIM)
 
-add_executable(desmic src/main.cpp src/panel.cpp src/graph.cpp src/files.cpp src/curve_renderer.cpp ${FONT_HEADER})
+add_executable(desmic src/main.cpp src/panel.cpp src/table.cpp src/formula_input.cpp src/settings.cpp src/graph.cpp src/files.cpp src/curve_renderer.cpp ${FONT_HEADER})
 target_include_directories(desmic PRIVATE ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(desmic PRIVATE desmic_core imgui)
 

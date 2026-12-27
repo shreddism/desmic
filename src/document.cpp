@@ -66,13 +66,24 @@ void readName(std::string_view s, E& out, const char* const (&names)[N]) {
         if (s == names[i]) out = E(i);
 }
 
-void readRowSetting(RowData& row, std::string_view key, std::string_view value) {
-    Style& s = row.style;
-    if (key == "hidden") {
-        row.visible = false;
+void readColor(std::string_view s, Color& out) {
+    if (readNumbers(s, out.data(), 3))
+        for (float& c : out) c = std::clamp(c, 0.f, 1.f);
+}
+std::string color(const Color& c) {
+    return number(c[0]) + " " + number(c[1]) + " " + number(c[2]);
+}
+
+void readStyle(Style& s, std::string_view key, std::string_view value) {
+    if (key == "swatch") {
+        float i;
+        if (readNumbers(value, &i, 1)) s.swatch = int(std::clamp(i, 0.f, 5.f));
     } else if (key == "color") {
-        if (readNumbers(value, s.color.data(), 3))
-            for (float& c : s.color) c = std::clamp(c, 0.f, 1.f);
+        readColor(value, s.color);
+        s.swatch = -1;
+        // Before there were themes, these stood for themselves.
+        for (std::size_t i = 0; i < kLightTheme.colors.size(); ++i)
+            if (s.color == kLightTheme.colors[i]) s.swatch = int(i), s.color = {};
     } else if (key == "opacity") {
         readClamped(value, s.opacity, 0.1f, 1);
     } else if (key == "width") {
@@ -88,7 +99,24 @@ void readRowSetting(RowData& row, std::string_view key, std::string_view value) 
     } else if (key == "label") {
         s.label = true;
         s.labelText = unescape(value);
+    } else if (key == "connect") {
+        s.connect = true;
     }
+}
+
+void readRowSetting(RowData& row, std::string_view key, std::string_view value) {
+    auto& columns = row.input.columns;
+    if (key == "column") {
+        columns.push_back({unescape(value)});
+        if (columns.size() > 2) row.moreStyles.emplace_back();
+        return;
+    }
+    if (key == "cell") {
+        if (!columns.empty()) columns.back().cells.push_back(unescape(value));
+        return;
+    }
+    readStyle(columns.size() > 2 ? row.moreStyles.back() : row.style, key, value);
+    if (key == "hidden") row.visible = false;
     for (int i = 0; i < 3; ++i) {
         if (key != kSliderKeys[i]) continue;
         row.slider.text[i] = unescape(value);
@@ -96,6 +124,55 @@ void readRowSetting(RowData& row, std::string_view key, std::string_view value) 
     }
     for (int i = 0; i < 2; ++i)
         if (key == kBoundKeys[i]) row.input.bounds[i] = unescape(value);
+}
+
+void readAxis(GraphSettings::Axis& axis, std::string_view key, std::string_view value) {
+    if (key == "hide") axis.show = false;
+    if (key == "log") axis.isLog = true;
+    if (key == "label") axis.label = unescape(value);
+    if (key == "step") axis.step = unescape(value);
+}
+
+class Writer {
+public:
+    void put(const char* indent, std::string_view key, const std::string& value = {}) {
+        text.append(indent).append(key);
+        if (!value.empty()) text.append(" ").append(value);
+        text += '\n';
+    }
+    void style(const char* indent, const Style& s) {
+        const Style normal;
+        if (s.swatch >= 0) put(indent, "swatch", number(s.swatch));
+        else put(indent, "color", color(s.color));
+        if (s.opacity != normal.opacity) put(indent, "opacity", number(s.opacity));
+        if (s.lineWidth != normal.lineWidth) put(indent, "width", number(s.lineWidth));
+        if (s.line != normal.line) put(indent, "line", kLineStyles[int(s.line)]);
+        if (s.fillOpacity != normal.fillOpacity) put(indent, "fill", number(s.fillOpacity));
+        if (s.pointSize != normal.pointSize) put(indent, "size", number(s.pointSize));
+        if (s.point != normal.point) put(indent, "point", kPointStyles[int(s.point)]);
+        if (s.label) put(indent, "label", escape(s.labelText));
+        if (s.connect) put(indent, "connect");
+    }
+    void axis(const std::string& name, const GraphSettings::Axis& a) {
+        if (!a.show) put("", name + "-hide");
+        if (a.isLog) put("", name + "-log");
+        if (!a.label.empty()) put("", name + "-label", escape(a.label));
+        if (!a.step.empty()) put("", name + "-step", escape(a.step));
+    }
+    std::string text;
+};
+
+// Calls f(key, value) for each line, until it returns false.
+template <class F> void eachSetting(std::string_view text, F f) {
+    while (!text.empty()) {
+        const std::size_t end = std::min(text.find('\n'), text.size());
+        std::string_view line = text.substr(0, end);
+        text.remove_prefix(std::min(end + 1, text.size()));
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        while (line.starts_with(' ')) line.remove_prefix(1);
+        const std::size_t space = std::min(line.find(' '), line.size());
+        if (!f(line.substr(0, space), line.substr(std::min(space + 1, line.size())))) return;
+    }
 }
 
 } // namespace
@@ -115,62 +192,49 @@ const char* Slider::applyText() {
 }
 
 std::string writeDocument(const Document& d) {
-    std::string out = "desmic " + std::to_string(kVersion) + "\n";
-    auto put = [&](const char* indent, std::string_view key, const std::string& value) {
-        out.append(indent).append(key);
-        if (!value.empty()) out.append(" ").append(value);
-        out += '\n';
-    };
-    if (!d.file.empty()) put("", "file", escape(d.file));
+    Writer w;
+    w.put("", "desmic", std::to_string(kVersion));
+    if (!d.file.empty()) w.put("", "file", escape(d.file));
     if (d.view)
-        put("", "view", number(d.view->cx) + " " + number(d.view->cy) + " " +
-                            number(d.view->unitsX) + " " + number(d.view->unitsY));
-    if (!d.showGrid) put("", "hide-grid", "");
-    if (!d.showMinorGrid) put("", "hide-minor-grid", "");
-    if (!d.showNumbers) put("", "hide-numbers", "");
+        w.put("", "view", number(d.view->cx) + " " + number(d.view->cy) + " " +
+                              number(d.view->unitsX) + " " + number(d.view->unitsY));
+    if (!d.settings.showGrid) w.put("", "hide-grid");
+    if (!d.settings.showMinorGrid) w.put("", "hide-minor-grid");
+    if (d.settings.polarGrid) w.put("", "polar-grid");
+    if (!d.settings.showNumbers) w.put("", "hide-numbers");
+    if (d.settings.degrees) w.put("", "degrees");
+    w.axis("x", d.settings.x);
+    w.axis("y", d.settings.y);
 
-    const Style normal;
     for (const RowData& r : d.rows) {
-        const Style& s = r.style;
-        put("", "row", escape(r.input.text));
-        put("  ", "color", number(s.color[0]) + " " + number(s.color[1]) + " " + number(s.color[2]));
-        if (!r.visible) put("  ", "hidden", "");
-        if (s.opacity != normal.opacity) put("  ", "opacity", number(s.opacity));
-        if (s.lineWidth != normal.lineWidth) put("  ", "width", number(s.lineWidth));
-        if (s.line != normal.line) put("  ", "line", kLineStyles[int(s.line)]);
-        if (s.fillOpacity != normal.fillOpacity) put("  ", "fill", number(s.fillOpacity));
-        if (s.pointSize != normal.pointSize) put("  ", "size", number(s.pointSize));
-        if (s.point != normal.point) put("  ", "point", kPointStyles[int(s.point)]);
-        if (s.label) put("  ", "label", escape(s.labelText));
+        w.put("", "row", escape(r.input.text));
+        w.style("  ", r.style);
+        if (!r.visible) w.put("  ", "hidden");
         for (int i = 0; i < 3; ++i)
-            if (r.slider.custom) put("  ", kSliderKeys[i], escape(r.slider.text[i]));
+            if (r.slider.custom) w.put("  ", kSliderKeys[i], escape(r.slider.text[i]));
         for (int i = 0; i < 2; ++i)
-            if (!r.input.bounds[i].empty()) put("  ", kBoundKeys[i], escape(r.input.bounds[i]));
+            if (!r.input.bounds[i].empty()) w.put("  ", kBoundKeys[i], escape(r.input.bounds[i]));
+        for (std::size_t i = 0; i < r.input.columns.size(); ++i) {
+            w.put("  ", "column", escape(r.input.columns[i].header));
+            if (i >= 2) w.style("    ", r.columnStyle(int(i)));
+            for (const std::string& cell : r.input.columns[i].cells)
+                w.put("    ", "cell", escape(cell));
+        }
     }
-    return out;
+    return w.text;
 }
 
 std::optional<Document> readDocument(std::string_view text, std::string& error) {
     Document d;
-    bool first = true;
-    while (!text.empty()) {
-        const std::size_t end = std::min(text.find('\n'), text.size());
-        std::string_view line = text.substr(0, end);
-        text.remove_prefix(std::min(end + 1, text.size()));
-        if (line.ends_with('\r')) line.remove_suffix(1);
-        while (line.starts_with(' ')) line.remove_prefix(1);
-        const std::size_t space = std::min(line.find(' '), line.size());
-        const std::string_view key = line.substr(0, space);
-        const std::string_view value = line.substr(std::min(space + 1, line.size()));
-
+    bool first = true, valid = false, newer = false;
+    eachSetting(text, [&](std::string_view key, std::string_view value) {
         if (std::exchange(first, false)) {
             double version = 0;
-            if (key != "desmic" || !readNumbers(value, &version, 1)) break;
-            if (version > kVersion) {
-                error = "This file was made by a newer version of desmic.";
-                return std::nullopt;
-            }
-        } else if (key == "row") {
+            valid = key == "desmic" && readNumbers(value, &version, 1);
+            newer = version > kVersion;
+            return valid && !newer;
+        }
+        if (key == "row") {
             d.rows.emplace_back().input.text = unescape(value);
         } else if (!d.rows.empty()) {
             readRowSetting(d.rows.back(), key, value);
@@ -181,20 +245,57 @@ std::optional<Document> readDocument(std::string_view text, std::string& error) 
             if (readNumbers(value, v, 4) && v[2] > 0 && v[3] > 0)
                 d.view = Document::View{v[0], v[1], v[2], v[3]};
         } else if (key == "hide-grid") {
-            d.showGrid = false;
+            d.settings.showGrid = false;
         } else if (key == "hide-minor-grid") {
-            d.showMinorGrid = false;
+            d.settings.showMinorGrid = false;
+        } else if (key == "polar-grid") {
+            d.settings.polarGrid = true;
         } else if (key == "hide-numbers") {
-            d.showNumbers = false;
+            d.settings.showNumbers = false;
+        } else if (key == "degrees") {
+            d.settings.degrees = true;
+        } else if (key.starts_with("x-")) {
+            readAxis(d.settings.x, key.substr(2), value);
+        } else if (key.starts_with("y-")) {
+            readAxis(d.settings.y, key.substr(2), value);
         }
-        if (text.empty()) {
-            for (RowData& r : d.rows)
-                if (r.slider.custom && r.slider.applyText()) r.slider = {};
-            return d;
-        }
+        return true;
+    });
+    if (!valid || newer) {
+        error = newer ? "This file was made by a newer version of desmic."
+                      : "This isn't a desmic file.";
+        return std::nullopt;
     }
-    error = "This isn't a desmic file.";
-    return std::nullopt;
+    for (RowData& r : d.rows)
+        if (r.slider.custom && r.slider.applyText()) r.slider = {};
+    return d;
+}
+
+// ---------------------------------------------------------------- preferences
+
+std::string writePreferences(const Preferences& p) {
+    Writer w;
+    w.put("", "background", color(p.theme.background));
+    w.put("", "grid", color(p.theme.grid));
+    w.put("", "text", color(p.theme.text));
+    for (std::size_t i = 0; i < p.theme.colors.size(); ++i)
+        w.put("", "color-" + std::to_string(i + 1), color(p.theme.colors[i]));
+    if (p.plainInput) w.put("", "plain-input");
+    return w.text;
+}
+
+Preferences readPreferences(std::string_view text) {
+    Preferences p;
+    eachSetting(text, [&](std::string_view key, std::string_view value) {
+        if (key == "background") readColor(value, p.theme.background);
+        if (key == "grid") readColor(value, p.theme.grid);
+        if (key == "text") readColor(value, p.theme.text);
+        for (std::size_t i = 0; i < p.theme.colors.size(); ++i)
+            if (key == "color-" + std::to_string(i + 1)) readColor(value, p.theme.colors[i]);
+        if (key == "plain-input") p.plainInput = true;
+        return true;
+    });
+    return p;
 }
 
 } // namespace desmic

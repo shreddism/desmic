@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <numbers>
+#include <string>
 #include <tuple>
 #include <utility>
 
@@ -12,14 +14,10 @@ namespace desmic {
 namespace {
 
 constexpr double kDefaultWidth = 20; // world units across the default view
+constexpr double kDefaultDecades = 8; // the same for logarithmic axes
 constexpr float kGrabDistance = 12;  // pixels
 constexpr float kFingerDistance = 24; // the same for a finger, which is less precise
 constexpr float kRing = 6;           // width of the ring around points that can be dragged
-
-// Keeps the scale where doubles can still tell neighboring pixels apart.
-double clampUnits(double units, double center) {
-    return std::clamp(units, std::max(std::fabs(center) * 1e-14, 1e-290), 1e290);
-}
 
 // Grid spacing: major lines at 1, 2 or 5 times a power of ten, about 90 pixels apart.
 struct Ticks {
@@ -32,7 +30,26 @@ struct Ticks {
         major = lead * power;
         minor = major / (lead == 2 ? 4 : 5);
     }
+    // With a chosen step: that one, or multiples or parts of it when zoomed out or in.
+    Ticks(double unitsPerPixel, double step) {
+        major = step;
+        for (int i = 0; major < 40 * unitsPerPixel && i < 2000; ++i) major *= i % 3 == 1 ? 2.5 : 2;
+        for (int i = 0; major > 500 * unitsPerPixel && i < 2000; ++i) major /= 2;
+        minor = major / 4;
+    }
 };
+
+// Like 3π/2, if the value is such a multiple.
+std::optional<std::string> multipleOfPi(double value) {
+    for (int q = 1; q <= 256; ++q) {
+        const double p = std::round(value / std::numbers::pi * q);
+        if (std::fabs(value / std::numbers::pi * q - p) > 1e-9 * std::max(1.0, std::fabs(p))) continue;
+        if (std::fabs(p) >= 1e7) return std::nullopt;
+        const std::string sign = p < 0 ? "-" : "", times = std::fabs(p) == 1 ? "" : formatNumber(std::fabs(p));
+        return p == 0 ? "0" : sign + times + "π" + (q == 1 ? "" : "/" + std::to_string(q));
+    }
+    return std::nullopt;
+}
 
 std::string tickLabel(double value, double step) {
     char buffer[64];
@@ -51,25 +68,40 @@ std::string tickLabel(double value, double step) {
 // A power of ten just finer than a pixel: moving by it still looks smooth.
 double pixelStep(double unitsPerPixel) { return std::pow(10, std::floor(std::log10(unitsPerPixel))); }
 
-// Text with a white outline, readable on top of lines.
-void outlinedText(ImDrawList* dl, ImVec2 p, ImU32 color, const std::string& text) {
+// Readable on top of lines.
+void outlinedText(ImDrawList* dl, ImVec2 p, ImU32 color, ImU32 outline, const std::string& text) {
     for (const auto& [dx, dy] : {std::pair(-1, 0), {1, 0}, {0, -1}, {0, 1}})
-        dl->AddText({p.x + float(dx), p.y + float(dy)}, IM_COL32_WHITE, text.c_str());
+        dl->AddText({p.x + float(dx), p.y + float(dy)}, outline, text.c_str());
     dl->AddText(p, color, text.c_str());
 }
 
 } // namespace
 
+double clampUnits(double units, double center) {
+    return std::clamp(units, std::max(std::fabs(center) * 1e-14, 1e-290), 1e290);
+}
+
 // ---------------------------------------------------------------- view
 
 ImVec2 App::toScreen(double x, double y) const {
-    return {float(graphPos_.x + view_.width / 2 + (x - view_.cx) / view_.unitsX),
-            float(graphPos_.y + view_.height / 2 - (y - view_.cy) / view_.unitsY)};
+    // What a logarithmic axis can't show is far away to the left or below.
+    auto offset = [](double value, bool isLog, double center, double units) {
+        if (isLog && !(value > 0)) return -1e6;
+        return std::clamp((toAxis(value, isLog) - center) / units, -1e6, 1e6);
+    };
+    return {float(graphPos_.x + view_.width / 2 + offset(x, view_.logX, view_.cx, view_.unitsX)),
+            float(graphPos_.y + view_.height / 2 - offset(y, view_.logY, view_.cy, view_.unitsY))};
 }
 
 std::pair<double, double> App::toWorld(ImVec2 p) const {
-    return {view_.cx + (p.x - graphPos_.x - view_.width / 2) * view_.unitsX,
-            view_.cy - (p.y - graphPos_.y - view_.height / 2) * view_.unitsY};
+    return {fromAxis(view_.cx + (p.x - graphPos_.x - view_.width / 2) * view_.unitsX, view_.logX),
+            fromAxis(view_.cy - (p.y - graphPos_.y - view_.height / 2) * view_.unitsY, view_.logY)};
+}
+
+double App::unitsAt(bool isX, double value) const {
+    const double units = isX ? view_.unitsX : view_.unitsY;
+    if (!(isX ? view_.logX : view_.logY)) return units;
+    return std::max(std::fabs(value) * std::numbers::ln10 * units, 1e-300);
 }
 
 void App::zoom(double factorX, double factorY, ImVec2 about) {
@@ -83,9 +115,41 @@ void App::zoom(double factorX, double factorY, ImVec2 about) {
     view_.unitsY = nextY;
 }
 
+// Numbers end near 10^308, and so do logarithmic axes.
+void App::limitView() {
+    auto limit = [](bool isLog, double& center, double& units, double pixels) {
+        if (!isLog) return;
+        units = std::min(units, 600 / pixels);
+        const double most = 300 - units * pixels / 2;
+        center = std::clamp(center, -most, most);
+    };
+    limit(view_.logX, view_.cx, view_.unitsX, view_.width);
+    limit(view_.logY, view_.cy, view_.unitsY, view_.height);
+}
+
 void App::resetView() {
-    view_.cx = view_.cy = 0;
-    view_.unitsX = view_.unitsY = kDefaultWidth / view_.width;
+    view_.cx = view_.logX ? 1 : 0;
+    view_.cy = view_.logY ? 1 : 0;
+    view_.unitsX = (view_.logX ? kDefaultDecades : kDefaultWidth) / view_.width;
+    view_.unitsY = (view_.logY ? kDefaultDecades : kDefaultWidth) / view_.width;
+}
+
+// Keeps showing the same range, as far as the other kind of axis can.
+void App::setLog(bool isX, bool isLog) {
+    (isX ? settings_.x : settings_.y).isLog = isLog;
+    double &center = isX ? view_.cx : view_.cy, &units = isX ? view_.unitsX : view_.unitsY;
+    const double pixels = isX ? view_.width : view_.height, half = units * pixels / 2;
+    double low = center - half, high = center + half;
+    if (isLog) {
+        if (high <= 0) high = 10;
+        if (low <= 0) low = high / 1000;
+    }
+    low = isLog ? std::log10(low) : std::pow(10, low);
+    high = isLog ? std::log10(high) : std::pow(10, high);
+    (isX ? view_.logX : view_.logY) = isLog;
+    center = low + (high - low) / 2;
+    units = clampUnits((high - low) / pixels, center);
+    if (!std::isfinite(center) || !(high > low)) resetView();
 }
 
 void App::setView(const Document::View& v) {
@@ -120,11 +184,13 @@ void App::drawGraph() {
     ImGui::PopStyleVar(2);
 
     // Input comes before drawing, so its effect shows up in this same frame.
-    ImGui::SetNextItemAllowOverlap();
+    // What comes first gets the mouse, so the buttons do.
+    drawButtons();
+    ImGui::SetCursorScreenPos(graphPos_);
     ImGui::InvisibleButton("canvas", size);
     const bool hovered = ImGui::IsItemHovered();
     handleMouse(hovered);
-    drawButtons();
+    limitView();
     if (changed_) analyzeRows();
 
     // The graph itself goes underneath all windows.
@@ -148,7 +214,8 @@ void App::drawGraph() {
 void App::handleMouse(bool hovered) {
     const ImGuiIO& io = ImGui::GetIO();
 
-    if (ImGui::IsItemActivated() && drag_ != Drag::Fingers) {
+    const bool started = ImGui::IsItemActivated();
+    if (started && drag_ != Drag::Fingers) {
         dragStart_ = io.MousePos;
         drag_ = io.KeyShift ? Drag::Stretch : Drag::Pan;
         if (const auto p = pointNear(io.MousePos, true); p && !io.KeyShift) {
@@ -174,7 +241,8 @@ void App::handleMouse(bool hovered) {
     const float growth = std::min(io.DeltaTime, 0.02f) / 0.08f;
     dragGrowth_ = std::clamp(dragGrowth_ + (drag_ == Drag::Point ? growth : -growth), 0.f, 1.f);
 
-    const bool moved = io.MouseDelta.x != 0 || io.MouseDelta.y != 0;
+    // Movement from just before the button went down doesn't count.
+    const bool moved = !started && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0);
     if (drag_ == Drag::Stretch) {
         // Settle on one axis once the direction is clear.
         const float dx = std::fabs(io.MousePos.x - dragStart_.x);
@@ -184,7 +252,7 @@ void App::handleMouse(bool hovered) {
         zoom(std::exp(-io.MouseDelta.x / 200.0), 1, dragStart_);
     } else if (drag_ == Drag::StretchY) {
         zoom(1, std::exp(io.MouseDelta.y / 200.0), dragStart_);
-    } else if (drag_ == Drag::Pan) {
+    } else if (drag_ == Drag::Pan && moved) {
         view_.cx -= io.MouseDelta.x * view_.unitsX;
         view_.cy += io.MouseDelta.y * view_.unitsY;
     } else if (drag_ == Drag::Point && moved) {
@@ -308,7 +376,7 @@ std::optional<App::PointRef> App::pointNear(ImVec2 p, bool movableOnly) {
             const ImVec2 at = toScreen(point.x.value, point.y.value);
             // Big points can be grabbed anywhere inside.
             const float distance = std::hypot(at.x - p.x, at.y - p.y) -
-                                   std::max(0.f, r.style.pointSize / 2 + kRing - reach);
+                                   std::max(0.f, r.columnStyle(point.column).pointSize / 2 + kRing - reach);
             // On a tie, prefer what's drawn on top.
             if (distance <= bestDistance) {
                 bestDistance = distance;
@@ -325,8 +393,12 @@ void App::movePoint(PointRef ref, double x, double y) {
     const Point point = r.analysis.points[ref.point];
     // y comes later in the text, so changing it first keeps x's position valid.
     for (const auto& [c, value, units] :
-         {std::tuple(point.y, y, view_.unitsY), std::tuple(point.x, x, view_.unitsX)}) {
-        if (c.isLiteral()) {
+         {std::tuple(point.y, y, unitsAt(false, y)), std::tuple(point.x, x, unitsAt(true, x))}) {
+        if (!std::isfinite(value)) continue;
+        if (c.column >= 0) {
+            r.input.columns[c.column].cells[c.row] = formatNumber(roundTo(value, pixelStep(units)));
+            changed_ = true;
+        } else if (c.isLiteral()) {
             r.input.text.replace(c.begin, c.end - c.begin, formatNumber(roundTo(value, pixelStep(units))));
             changed_ = true;
         } else if (Row* s = sliderNamed(c.variable)) {
@@ -357,70 +429,9 @@ void App::drawButtons() {
     if (button("Reset", "Back to the default view")) resetView();
     if (button("Settings", "Grid and axis ranges")) ImGui::OpenPopup("settings");
     drawSettings();
-    if (std::fabs(view_.unitsX / view_.unitsY - 1) > 1e-9 &&
+    if (view_.logX == view_.logY && std::fabs(view_.unitsX / view_.unitsY - 1) > 1e-9 &&
         button("1:1", "Make both axes the same scale"))
         equalizeScales();
-}
-
-void App::drawSettings() {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 12));
-    const bool open = beginMenu("settings");
-    ImGui::PopStyleVar();
-    if (!open) {
-        editedRange_ = -1;
-        return;
-    }
-    ImGui::Checkbox("Grid lines", &showGrid_);
-    ImGui::BeginDisabled(!showGrid_);
-    ImGui::Checkbox("Minor grid lines", &showMinorGrid_);
-    ImGui::EndDisabled();
-    ImGui::Checkbox("Axis numbers", &showNumbers_);
-    ImGui::Separator();
-
-    const double halfW = view_.width / 2 * view_.unitsX, halfH = view_.height / 2 * view_.unitsY;
-    const double shown[4] = {view_.cx - halfW, view_.cx + halfW, view_.cy - halfH, view_.cy + halfH};
-    int editing = -1, edited = -1;
-    for (int i = 0; i < 4; ++i) {
-        // Follow the view, except in the field being typed in.
-        if (editedRange_ != i) {
-            char buffer[40];
-            std::snprintf(buffer, sizeof buffer, "%.6g", shown[i]);
-            rangeText_[i] = buffer;
-            // The parser reads "e" as a constant, so scientific notation won't do.
-            if (rangeText_[i].find('e') != std::string::npos) rangeText_[i] = formatNumber(shown[i]);
-        }
-        ImGui::PushID(i);
-        if (i % 2 == 0) {
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted(i == 0 ? "x from" : "y from");
-            ImGui::SameLine(60);
-        } else {
-            ImGui::SameLine();
-            ImGui::TextUnformatted("to");
-            ImGui::SameLine();
-        }
-        ImGui::SetNextItemWidth(90);
-        ImGui::InputText("##range", &rangeText_[i], ImGuiInputTextFlags_AutoSelectAll);
-        if (ImGui::IsItemActive()) editing = i;
-        if (ImGui::IsItemEdited()) edited = i;
-        ImGui::PopID();
-    }
-    editedRange_ = editing;
-    if (edited >= 0) {
-        const bool isX = edited < 2;
-        const auto typed = parseConstant(rangeText_[edited]);
-        const double other = shown[edited ^ 1];
-        const double low = edited % 2 ? other : typed.value_or(NAN);
-        const double high = edited % 2 ? typed.value_or(NAN) : other;
-        const double units = (high - low) / (isX ? view_.width : view_.height);
-        const double center = low + (high - low) / 2;
-        // Incomplete or impossible input leaves the view alone.
-        if (low < high && units == clampUnits(units, center)) {
-            (isX ? view_.cx : view_.cy) = center;
-            (isX ? view_.unitsX : view_.unitsY) = units;
-        }
-    }
-    ImGui::EndPopup();
 }
 
 // ---------------------------------------------------------------- curves
@@ -431,7 +442,7 @@ void App::updateCurves() {
     auto covers = [&](const View& v) {
         const double margin = kOverscan * 0.6;
         return v.unitsX == view_.unitsX && v.unitsY == view_.unitsY && v.width == view_.width &&
-               v.height == view_.height &&
+               v.height == view_.height && v.logX == view_.logX && v.logY == view_.logY &&
                std::fabs(v.cx - view_.cx) < margin * v.width * v.unitsX &&
                std::fabs(v.cy - view_.cy) < margin * v.height * v.unitsY;
     };
@@ -448,8 +459,10 @@ void App::updateCurves() {
             r.plottedView = view_;
         }
         const Style& s = r.style;
-        if (auto g = plotter_.result(r.id))
-            items_.push_back({r.id, std::move(g), {s.color[0], s.color[1], s.color[2], s.opacity},
+        const Color c = baseColor(s);
+        // One from before an axis became logarithmic would end up somewhere else.
+        if (auto g = plotter_.result(r.id); g && g->logX == view_.logX && g->logY == view_.logY)
+            items_.push_back({r.id, std::move(g), {c[0], c[1], c[2], s.opacity},
                               s.lineWidth, s.line, s.fillOpacity});
     }
 }
@@ -465,70 +478,211 @@ void App::renderCurves() {
 
 // ---------------------------------------------------------------- grid
 
+std::vector<App::Tick> App::ticks(bool isX) const {
+    const double center = isX ? view_.cx : view_.cy, units = isX ? view_.unitsX : view_.unitsY;
+    const double half = (isX ? view_.width : view_.height) / 2 * units;
+    const double low = center - half, high = center + half;
+    std::vector<Tick> result;
+
+    if (!(isX ? view_.logX : view_.logY)) {
+        const std::string& typed = (isX ? settings_.x : settings_.y).step;
+        const auto step = parseConstant(typed);
+        const bool chosen = step && *step > 0;
+        const Ticks t = chosen ? Ticks(units, *step) : Ticks(units);
+        const bool pi = chosen && (typed.find('p') != typed.npos || typed.find("π") != typed.npos ||
+                                   typed.find("tau") != typed.npos);
+        const double every = std::round(t.major / t.minor), last = std::floor(high / t.minor);
+        for (double k = std::ceil(low / t.minor); k <= last; ++k) {
+            const double value = k * t.minor;
+            const bool major = std::fmod(k, every) == 0;
+            std::string label;
+            if (major && k != 0) {
+                if (pi) label = multipleOfPi(value).value_or("");
+                if (label.empty()) {
+                    char buffer[32]; // steps like 0.25 need more digits than their size says
+                    std::snprintf(buffer, sizeof buffer, "%.10g", value);
+                    label = chosen ? buffer : tickLabel(value, t.major);
+                }
+            }
+            result.push_back({value, major, std::move(label)});
+        }
+        return result;
+    }
+
+    const double decade = 1 / units; // in pixels
+    auto text = [](double value) {
+        char buffer[32];
+        const bool plain = value >= 1e-4 && value < 1e6;
+        std::snprintf(buffer, sizeof buffer, plain ? "%.12g" : "%.6g", value);
+        return std::string(buffer);
+    };
+    if (decade > 1200) {
+        // Less than a decade fits, so evenly spaced numbers work better.
+        const double from = std::pow(10, low), to = std::pow(10, high);
+        const Ticks t((to - from) / (2 * half / units));
+        const double every = std::round(t.major / t.minor), last = std::floor(to / t.minor);
+        for (double k = std::ceil(from / t.minor); k <= last; ++k) {
+            const bool major = std::fmod(k, every) == 0;
+            result.push_back({std::log10(k * t.minor), major,
+                              major ? tickLabel(k * t.minor, t.major) : ""});
+        }
+        return result;
+    }
+    double group = 1; // decades between labels
+    while (group * decade < 50) group *= group == 2 ? 2.5 : 2;
+    for (double d = std::floor(low); d <= high; ++d) {
+        const bool major = std::fmod(d, group) == 0;
+        if (major || decade > 12) {
+            std::string label;
+            if (major) label = text(std::pow(10, d));
+            result.push_back({d, major, std::move(label)});
+        }
+        for (int m = 2; m <= 9 && decade > 60; ++m) {
+            const bool labeled = decade > 220 && (m == 2 || m == 5);
+            result.push_back({d + std::log10(m), false, labeled ? text(m * std::pow(10, d)) : ""});
+        }
+    }
+    std::erase_if(result, [&](const Tick& t) { return t.at < low || t.at > high; });
+    return result;
+}
+
+// Circles around the origin, and lines through it.
+void App::drawPolarGrid(ImDrawList* dl) const {
+    const double left = graphPos_.x, top = graphPos_.y;
+    const double ox = left + view_.width / 2 - view_.cx / view_.unitsX;
+    const double oy = top + view_.height / 2 + view_.cy / view_.unitsY;
+    // Which distances (in world units) and directions are in view
+    double farthest = 0, from = 0, to = 2 * std::numbers::pi;
+    const double nearestX = std::clamp(ox, left, left + view_.width) - ox;
+    const double nearestY = std::clamp(oy, top, top + view_.height) - oy;
+    const double closest = std::hypot(nearestX * view_.unitsX, nearestY * view_.unitsY);
+    const bool inside = closest == 0;
+    const double toCenter = std::atan2(view_.cy, view_.cx);
+    if (!inside) from = to = toCenter;
+    for (int i = 0; i < 4; ++i) {
+        const double x = (left + (i % 2) * view_.width - ox) * view_.unitsX;
+        const double y = -(top + double(i / 2) * view_.height - oy) * view_.unitsY;
+        farthest = std::max(farthest, std::hypot(x, y));
+        const double angle = toCenter + std::remainder(std::atan2(y, x) - toCenter, 2 * std::numbers::pi);
+        if (!inside) from = std::min(from, angle), to = std::max(to, angle);
+    }
+    auto at = [&](double radius, double angle) {
+        return ImVec2(float(ox + radius * std::cos(angle) / view_.unitsX),
+                      float(oy - radius * std::sin(angle) / view_.unitsY));
+    };
+    const Color& grid = preferences_.theme.grid;
+    const ImU32 strong = ImGui::ColorConvertFloat4ToU32({grid[0], grid[1], grid[2], 1});
+    const ImU32 faint = ImGui::ColorConvertFloat4ToU32({grid[0], grid[1], grid[2], 0.4f});
+
+    const Ticks t(std::max(view_.unitsX, view_.unitsY));
+    const double every = std::round(t.major / t.minor);
+    for (double k = std::max(1.0, std::ceil(closest / t.minor)); k * t.minor <= farthest; ++k) {
+        const bool major = std::fmod(k, every) == 0;
+        if (!major && !settings_.showMinorGrid) continue;
+        const double pixels = k * t.minor / std::min(view_.unitsX, view_.unitsY) * (to - from);
+        const int points = int(std::clamp(pixels / 8, 24.0, 400.0));
+        for (int i = 0; i <= points; ++i) dl->PathLineTo(at(k * t.minor, from + (to - from) * i / points));
+        dl->PathStroke(major ? strong : faint, 1);
+    }
+    const int slices = settings_.showMinorGrid ? 24 : 12;
+    for (int i = 0; i < slices; ++i) {
+        const double angle = 2 * std::numbers::pi * i / slices;
+        if (!inside && (angle - from) - 2 * std::numbers::pi * std::floor((angle - from) / (2 * std::numbers::pi)) > to - from)
+            continue;
+        dl->AddLine(at(closest * 0.99, angle), at(farthest * 1.01, angle),
+                    slices == 24 && i % 2 ? faint : strong);
+    }
+}
+
 void App::drawGrid(ImDrawList* dl) const {
     const float left = graphPos_.x, top = graphPos_.y;
     const float right = left + float(view_.width), bottom = top + float(view_.height);
-    dl->AddRectFilled({left, top}, {right, bottom}, IM_COL32_WHITE);
+    dl->AddRectFilled({left, top}, {right, bottom}, blend(0));
 
-    const Ticks xTicks(view_.unitsX), yTicks(view_.unitsY);
-    const double halfW = view_.width / 2 * view_.unitsX, halfH = view_.height / 2 * view_.unitsY;
-    const ImVec2 origin = toScreen(0, 0);
-
-    auto lines = [&](bool vertical, bool major) {
-        const Ticks& ticks = vertical ? xTicks : yTicks;
-        const double step = major ? ticks.major : ticks.minor;
-        const double center = vertical ? view_.cx : view_.cy, half = vertical ? halfW : halfH;
-        const ImU32 color = major ? IM_COL32(190, 190, 190, 255) : IM_COL32(232, 232, 232, 255);
-        const double last = std::floor((center + half) / step);
-        for (double k = std::ceil((center - half) / step); k <= last; ++k) {
-            const ImVec2 p = toScreen(k * step, k * step);
-            if (vertical) dl->AddLine({p.x, top}, {p.x, bottom}, color);
-            else dl->AddLine({left, p.y}, {right, p.y}, color);
-        }
+    const std::vector<Tick> xTicks = ticks(true), yTicks = ticks(false);
+    const ImVec2 origin = toScreen(0, 0); // past the edge if an axis is logarithmic
+    auto screenX = [&](double at) {
+        return float(graphPos_.x + view_.width / 2 + (at - view_.cx) / view_.unitsX);
     };
-    if (showGrid_) {
+    auto screenY = [&](double at) {
+        return float(graphPos_.y + view_.height / 2 - (at - view_.cy) / view_.unitsY);
+    };
+    const bool isLog = view_.logX || view_.logY;
+    if (settings_.showGrid && settings_.polarGrid && !isLog) {
+        drawPolarGrid(dl);
+    } else if (settings_.showGrid) {
+        const Color& grid = preferences_.theme.grid;
         for (bool major : {false, true}) {
-            if (!major && !showMinorGrid_) continue;
-            lines(true, major);
-            lines(false, major);
+            if (!major && !settings_.showMinorGrid) continue;
+            const ImU32 color =
+                ImGui::ColorConvertFloat4ToU32({grid[0], grid[1], grid[2], major ? 1 : 0.35f});
+            for (const Tick& t : xTicks)
+                if (t.major == major) dl->AddLine({screenX(t.at), top}, {screenX(t.at), bottom}, color);
+            for (const Tick& t : yTicks)
+                if (t.major == major) dl->AddLine({left, screenY(t.at)}, {right, screenY(t.at)}, color);
         }
     }
-    const ImU32 dark = IM_COL32(40, 40, 40, 255), blue = IM_COL32(35, 105, 225, 255);
+
+    const ImU32 dark = blend(0.95f), blue = ImGui::GetColorU32(ImGuiCol_CheckMark);
     const bool blueX = highlight_ == Axis::X, blueY = highlight_ == Axis::Y;
-    if (origin.x >= left && origin.x <= right)
-        dl->AddLine({origin.x, top}, {origin.x, bottom}, blueY ? blue : dark,
-                    blueY ? 3.f : 1.5f);
-    if (origin.y >= top && origin.y <= bottom)
-        dl->AddLine({left, origin.y}, {right, origin.y}, blueX ? blue : dark,
-                    blueX ? 3.f : 1.5f);
-    if (!showNumbers_) return;
+    if (settings_.y.show && origin.x >= left && origin.x <= right)
+        dl->AddLine({origin.x, top}, {origin.x, bottom}, blueY ? blue : dark, blueY ? 3.f : 1.5f);
+    if (settings_.x.show && origin.y >= top && origin.y <= bottom)
+        dl->AddLine({left, origin.y}, {right, origin.y}, blueX ? blue : dark, blueX ? 3.f : 1.5f);
 
     // Labels follow the axes, or stick to the edge when an axis is out of view.
     auto label = [&](ImVec2 p, const std::string& text, bool faded, bool highlighted) {
-        outlinedText(dl, p, highlighted ? blue : faded ? IM_COL32(130, 130, 130, 255) : dark, text);
+        outlinedText(dl, p, highlighted ? blue : faded ? blend(0.6f) : dark, blend(0), text);
     };
     const float lineHeight = ImGui::GetFontSize();
-    const double lastX = std::floor((view_.cx + halfW) / xTicks.major);
-    for (double k = std::ceil((view_.cx - halfW) / xTicks.major); k <= lastX; ++k) {
-        if (k == 0) continue;
-        const std::string text = tickLabel(k * xTicks.major, xTicks.major);
-        const float width = ImGui::CalcTextSize(text.c_str()).x;
-        const float x = toScreen(k * xTicks.major, 0).x - width / 2;
-        if (x < left || x + width > right) continue;
-        const float y = std::clamp(origin.y + 3, top + 3, bottom - lineHeight - 3);
-        label({x, y}, text, y != origin.y + 3, blueX);
+    const float axisY = std::clamp(origin.y + 3, top + 3, bottom - lineHeight - 3);
+    if (settings_.showNumbers && settings_.x.show) {
+        // Ones that would overlap are left out, starting with the less important ones.
+        std::vector<std::pair<float, float>> taken;
+        for (bool major : {true, false})
+            for (const Tick& t : xTicks) {
+                if (t.label.empty() || t.major != major) continue;
+                const float width = ImGui::CalcTextSize(t.label.c_str()).x;
+                const float x = screenX(t.at) - width / 2;
+                if (x < left || x + width > right) continue;
+                if (std::any_of(taken.begin(), taken.end(), [&](const auto& other) {
+                        return x < other.second + 6 && other.first < x + width + 6;
+                    }))
+                    continue;
+                taken.emplace_back(x, x + width);
+                label({x, axisY}, t.label, axisY != origin.y + 3, blueX);
+            }
     }
-    const double lastY = std::floor((view_.cy + halfH) / yTicks.major);
-    for (double k = std::ceil((view_.cy - halfH) / yTicks.major); k <= lastY; ++k) {
-        if (k == 0) continue;
-        const std::string text = tickLabel(k * yTicks.major, yTicks.major);
-        const float width = ImGui::CalcTextSize(text.c_str()).x;
-        const float wanted = origin.x - width - 5;
-        const float x = std::clamp(wanted, left + 4, std::max(left + 4, right - width - 5));
-        label({x, toScreen(0, k * yTicks.major).y - lineHeight / 2}, text, x != wanted, blueY);
+    if (settings_.showNumbers && settings_.y.show) {
+        std::vector<float> taken;
+        for (bool major : {true, false})
+            for (const Tick& t : yTicks) {
+                if (t.label.empty() || t.major != major) continue;
+                const float y = screenY(t.at) - lineHeight / 2;
+                if (std::any_of(taken.begin(), taken.end(),
+                                [&](float other) { return std::fabs(other - y) < lineHeight; }))
+                    continue;
+                taken.push_back(y);
+                const float width = ImGui::CalcTextSize(t.label.c_str()).x;
+                const float wanted = origin.x - width - 5;
+                const float x = std::clamp(wanted, left + 4, std::max(left + 4, right - width - 5));
+                label({x, y}, t.label, x != wanted, blueY);
+            }
     }
-    if (origin.x > left && origin.x < right && origin.y > top && origin.y < bottom)
+    if (settings_.showNumbers && (settings_.x.show || settings_.y.show) && origin.x > left &&
+        origin.x < right && origin.y > top && origin.y < bottom)
         label({origin.x - ImGui::CalcTextSize("0").x - 5, origin.y + 3}, "0", false, false);
+
+    if (const std::string& name = settings_.x.label; !name.empty())
+        label({right - ImGui::CalcTextSize(name.c_str()).x - 10,
+               std::clamp(origin.y - lineHeight - 6, top + 6, bottom - 2 * lineHeight - 10)},
+              name, false, blueX);
+    if (const std::string& name = settings_.y.label; !name.empty()) {
+        const float width = ImGui::CalcTextSize(name.c_str()).x;
+        // Out of the way of the buttons, and of numbers at the edge.
+        label({std::clamp(origin.x + 8, left + 60, std::max(left + 60, right - width - 100)), top + 8},
+              name, false, blueY);
+    }
 }
 
 // ---------------------------------------------------------------- points and tracing
@@ -552,7 +706,23 @@ static std::string readoutNumber(double v, double units) {
 }
 
 std::string App::coordinates(double x, double y) const {
-    return "(" + readoutNumber(x, view_.unitsX) + ", " + readoutNumber(y, view_.unitsY) + ")";
+    return "(" + readoutNumber(x, unitsAt(true, x)) + ", " + readoutNumber(y, unitsAt(false, y)) + ")";
+}
+
+void App::connectPoints(ImDrawList* dl, const Row& r) const {
+    const auto& points = r.analysis.points;
+    std::vector<ImVec2> line;
+    for (std::size_t i = 0; i <= points.size(); ++i) {
+        const bool ends = i == points.size() || (i > 0 && points[i].column != points[i - 1].column);
+        const bool shown = i < points.size() && std::isfinite(points[i].x.value) &&
+                           std::isfinite(points[i].y.value);
+        if ((ends || !shown) && !line.empty()) {
+            const Style& s = r.columnStyle(points[i - 1].column);
+            if (s.connect) dl->AddPolyline(line.data(), int(line.size()), color(s), 0, s.lineWidth);
+            line.clear();
+        }
+        if (shown) line.push_back(toScreen(points[i].x.value, points[i].y.value));
+    }
 }
 
 void App::drawPoints(ImDrawList* dl, bool hovered) const {
@@ -569,8 +739,8 @@ void App::drawPoints(ImDrawList* dl, bool hovered) const {
         for (const Row& r : rows_) {
             if (!r.visible) continue;
             auto consider = [&](double x, double y) {
-                const double distance =
-                    std::hypot((x - mx) / view_.unitsX, (y - my) / view_.unitsY);
+                const ImVec2 p = toScreen(x, y);
+                const double distance = std::hypot(p.x - mouse.x, p.y - mouse.y);
                 if (!(distance < best)) return false;
                 best = distance;
                 readout = &r.style;
@@ -604,13 +774,15 @@ void App::drawPoints(ImDrawList* dl, bool hovered) const {
     for (int i = 0; i < int(rows_.size()); ++i) {
         const Row& r = rows_[i];
         if (!r.visible || r.analysis.kind != Kind::Points) continue;
-        const Style& s = r.style;
-        const ImU32 color = toImColor(s);
-        const float stroke = std::max(1.5f, s.pointSize / 5);
+        connectPoints(dl, r);
         for (std::size_t k = 0; k < r.analysis.points.size(); ++k) {
             const double x = r.analysis.points[k].x.value, y = r.analysis.points[k].y.value;
             if (!std::isfinite(x) || !std::isfinite(y)) continue;
+            if ((view_.logX && x <= 0) || (view_.logY && y <= 0)) continue;
             const ImVec2 p = toScreen(x, y);
+            const Style& s = r.columnStyle(r.analysis.points[k].column);
+            const ImU32 color = this->color(s);
+            const float stroke = std::max(1.5f, s.pointSize / 5);
             const bool highlighted = near && near->row == i && near->point == k;
             const bool movable = isMovable(r.analysis.points[k].x) || isMovable(r.analysis.points[k].y);
             const bool dragged = dragPoint_.row == i && dragPoint_.point == k;
@@ -619,7 +791,7 @@ void App::drawPoints(ImDrawList* dl, bool hovered) const {
             if (movable || highlighted) {
                 Style ring = s;
                 ring.opacity *= highlighted ? 0.4f : 0.25f;
-                dl->AddCircleFilled(p, radius + kRing, toImColor(ring));
+                dl->AddCircleFilled(p, radius + kRing, this->color(ring));
             }
             if (highlighted) {
                 readout = &s;
@@ -631,7 +803,7 @@ void App::drawPoints(ImDrawList* dl, bool hovered) const {
             if (s.point == PointStyle::Filled) {
                 dl->AddCircleFilled(p, radius, color);
             } else if (s.point == PointStyle::Open) {
-                dl->AddCircleFilled(p, radius, IM_COL32_WHITE);
+                dl->AddCircleFilled(p, radius, blend(0));
                 dl->AddCircle(p, radius, color, 0, stroke); // strokes inward
             } else {
                 const float d = radius * 0.8f;
@@ -640,7 +812,7 @@ void App::drawPoints(ImDrawList* dl, bool hovered) const {
             }
             if (s.label && !(highlighted && s.labelText.empty())) {
                 const std::string text = s.labelText.empty() ? coordinates(x, y) : s.labelText;
-                outlinedText(dl, {p.x + radius + kRing, p.y - radius - ImGui::GetFontSize()}, color, text);
+                outlinedText(dl, {p.x + radius + kRing, p.y - radius - ImGui::GetFontSize()}, color, blend(0), text);
             }
         }
     }
@@ -648,8 +820,8 @@ void App::drawPoints(ImDrawList* dl, bool hovered) const {
 
     const ImVec2 p = toScreen(readoutX, readoutY);
     if (onCurve) {
-        dl->AddCircleFilled(p, 5.5f, IM_COL32_WHITE);
-        dl->AddCircleFilled(p, 4, toImColor(*readout));
+        dl->AddCircleFilled(p, 5.5f, blend(0));
+        dl->AddCircleFilled(p, 4, color(*readout));
     }
     // Labels sit above and to the right of a point, so its readout goes below.
     const bool below = !onCurve && readout->label && !readout->labelText.empty();
@@ -660,9 +832,9 @@ void App::drawPoints(ImDrawList* dl, bool hovered) const {
     if (at.x + extent.x + 8 > graphPos_.x + float(view_.width)) at.x = p.x - extent.x - 14;
     if (at.y < graphPos_.y + 6) at.y = p.y + 14;
     const ImVec2 boxMin{at.x - 6, at.y - 4}, boxMax{at.x + extent.x + 6, at.y + extent.y + 4};
-    dl->AddRectFilled(boxMin, boxMax, IM_COL32(255, 255, 255, 235), 4);
-    dl->AddRect(boxMin, boxMax, IM_COL32(200, 200, 200, 255), 4);
-    dl->AddText(at, IM_COL32(30, 30, 30, 255), text.c_str());
+    dl->AddRectFilled(boxMin, boxMax, blend(0, 0.92f), 4);
+    dl->AddRect(boxMin, boxMax, blend(0.25f), 4);
+    dl->AddText(at, blend(1), text.c_str());
 }
 
 } // namespace desmic

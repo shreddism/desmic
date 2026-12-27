@@ -1,791 +1,27 @@
 #include "expression.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <map>
-#include <numbers>
+#include <optional>
 #include <set>
-#include <tuple>
 #include <utility>
+
+#include "compiler.h"
+#include "parser.h"
+#include "regression.h"
 
 namespace desmic {
 namespace {
 
-struct Failure {
-    std::string message;
-    std::string missing{};
-    bool wrongType = false; // a point where a number is needed, or the reverse
-};
-[[noreturn]] void fail(std::string message) { throw Failure{std::move(message)}; }
-[[noreturn]] void failType(std::string message) { throw Failure{std::move(message), {}, true}; }
+using Val = Compiler::Val;
+using Env = Compiler::Env;
+using Tokens = std::span<const Token>;
 
-// ---------------------------------------------------------------- builtins
-
-struct Builtin {
-    const char* name;
-    Op op;
-    const char* inverse = nullptr; // for sin^-1
-};
-
-constexpr Builtin kBuiltins[] = {
-    {"sin", Op::Sin, "arcsin"}, {"cos", Op::Cos, "arccos"}, {"tan", Op::Tan, "arctan"},
-    {"arcsin", Op::Asin}, {"arccos", Op::Acos}, {"arctan", Op::Atan},
-    {"asin", Op::Asin}, {"acos", Op::Acos}, {"atan", Op::Atan},
-    {"sinh", Op::Sinh, "arcsinh"}, {"cosh", Op::Cosh, "arccosh"}, {"tanh", Op::Tanh, "arctanh"},
-    {"arcsinh", Op::Asinh}, {"arccosh", Op::Acosh}, {"arctanh", Op::Atanh},
-    {"asinh", Op::Asinh}, {"acosh", Op::Acosh}, {"atanh", Op::Atanh},
-    {"sqrt", Op::Sqrt}, {"cbrt", Op::Cbrt}, {"exp", Op::Exp},
-    {"ln", Op::Ln}, {"log", Op::Log10}, {"abs", Op::Abs}, {"sign", Op::Sign}, {"sgn", Op::Sign},
-    {"floor", Op::Floor}, {"ceil", Op::Ceil}, {"round", Op::Round},
-    {"mod", Op::Mod}, {"min", Op::Min}, {"max", Op::Max},
-    // Reciprocals: the op named here is applied first, then inverted.
-    {"sec", Op::Cos}, {"csc", Op::Sin}, {"cot", Op::Tan},
-    // Written out as |a - b| and (a + b) / 2.
-    {"distance", Op::Abs}, {"midpoint", Op::Add},
-};
-
-const Builtin* findBuiltin(std::string_view name) {
-    for (const Builtin& b : kBuiltins)
-        if (name == b.name) return &b;
-    return nullptr;
-}
-
-bool isConstantName(std::string_view s) { return s == "e" || s == "pi" || s == "tau"; }
-
-// ---------------------------------------------------------------- lexer
-
-enum class Tok { Number, Name, Function, Symbol, End };
-
-struct Token {
-    Tok type;
-    std::string text;
-    double number = 0;
-    std::size_t begin = 0, end = 0; // position in the line
-};
-
-bool isDigit(char c) { return c >= '0' && c <= '9'; }
-bool isAlpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
-
-std::vector<Token> tokenize(std::string_view s) {
-    static constexpr std::pair<std::string_view, std::string_view> kUnicode[] = {
-        {"π", "pi"}, {"τ", "tau"}, {"θ", "theta"}, {"·", "*"}, {"×", "*"}, {"÷", "/"}, {"−", "-"},
-        {"≤", "<="}, {"≥", ">="}};
-    std::vector<Token> out;
-    std::size_t i = 0;
-
-    auto name = [&](std::string base) {
-        // Subscripts make longer names: a_1, x_{max}. log_ is a base instead.
-        if (base != "log" && i < s.size() && s[i] == '_') {
-            const bool braces = i + 1 < s.size() && s[i + 1] == '{';
-            std::size_t j = i + 1 + braces;
-            const std::size_t start = j;
-            while (j < s.size() && (isAlpha(s[j]) || isDigit(s[j]))) ++j;
-            if (j == start) fail("Expected a subscript after '_'");
-            if (braces && (j >= s.size() || s[j] != '}')) fail("Missing '}'");
-            base += "_" + std::string(s.substr(start, j - start));
-            i = j + braces;
-        }
-        const bool function = findBuiltin(base) != nullptr;
-        out.push_back({function ? Tok::Function : Tok::Name, std::move(base)});
-    };
-
-    while (i < s.size()) {
-        const char c = s[i];
-        const std::size_t tokenStart = i, tokenCount = out.size();
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-            ++i;
-        } else if (isDigit(c) || (c == '.' && i + 1 < s.size() && isDigit(s[i + 1]))) {
-            const std::size_t start = i;
-            while (i < s.size() && isDigit(s[i])) ++i;
-            if (i < s.size() && s[i] == '.') ++i;
-            while (i < s.size() && isDigit(s[i])) ++i;
-            Token t{Tok::Number, std::string(s.substr(start, i - start))};
-            const auto [end, ec] = std::from_chars(t.text.data(), t.text.data() + t.text.size(),
-                                                   t.number, std::chars_format::fixed);
-            if (ec != std::errc{}) fail("'" + t.text + "' is out of range");
-            out.push_back(std::move(t));
-        } else if (isAlpha(c)) {
-            // Adjacent letters multiply, so only take several for a known word.
-            std::size_t best = 1;
-            auto consider = [&](std::string_view word) {
-                if (word.size() > best && s.substr(i).starts_with(word)) best = word.size();
-            };
-            for (const Builtin& b : kBuiltins) consider(b.name);
-            for (const char* word : {"pi", "tau", "theta"}) consider(word);
-            i += best;
-            name(std::string(s.substr(i - best, best)));
-        } else if (std::strchr("+-*/^()=,|!_{}[]<>:.", c)) {
-            const bool orEqual = (c == '<' || c == '>') && i + 1 < s.size() && s[i + 1] == '=';
-            out.push_back({Tok::Symbol, std::string(s.substr(i, 1 + orEqual))});
-            i += 1 + orEqual;
-        } else {
-            bool found = false;
-            for (const auto& [symbol, meaning] : kUnicode) {
-                if (!s.substr(i).starts_with(symbol)) continue;
-                i += symbol.size();
-                if (isAlpha(meaning[0])) name(std::string(meaning));
-                else out.push_back({Tok::Symbol, std::string(meaning)});
-                found = true;
-                break;
-            }
-            if (!found) {
-                std::size_t length = 1;
-                while (i + length < s.size() && (s[i + length] & 0xC0) == 0x80) ++length;
-                fail("Unexpected '" + std::string(s.substr(i, length)) + "'");
-            }
-        }
-        if (out.size() > tokenCount) {
-            out.back().begin = tokenStart;
-            out.back().end = i;
-        }
-    }
-    // Also bounds the depth of the syntax tree, which is walked recursively.
-    if (out.size() > 5000) fail("Too long");
-    out.push_back({Tok::End, ""});
-    return out;
-}
-
-// ---------------------------------------------------------------- syntax tree
-
-struct Node;
-using NodePtr = std::unique_ptr<Node>;
-
-struct Node {
-    enum Type {
-        Number,
-        Name,
-        Operation,
-        Call,
-        Tuple,      // a point
-        Member,     // P.x or P.y; `name` is the coordinate
-        Comparison, // kids related by `relations`, e.g. 0 < x <= 1
-        Piecewise,  // condition, value, condition, value, ..., and maybe a final value
-    } type;
-    double number = 0;
-    std::string name{};
-    Op op = Op::Const;
-    std::vector<NodePtr> kids{};
-    std::vector<std::string> relations{};
-    std::size_t begin = 0, end = 0; // where a literal number is in the line
-};
-
-NodePtr makeNumber(double v) {
-    auto n = std::make_unique<Node>(Node{Node::Number});
-    n->number = v;
-    return n;
-}
-NodePtr makeOp(Op op, NodePtr a, NodePtr b = nullptr) {
-    auto n = std::make_unique<Node>(Node{Node::Operation});
-    n->op = op;
-    n->kids.push_back(std::move(a));
-    if (b) n->kids.push_back(std::move(b));
-    return n;
-}
-
-bool isRelation(const Token& t) {
-    return t.type == Tok::Symbol &&
-           (t.text == "=" || t.text == "<" || t.text == ">" || t.text == "<=" || t.text == ">=");
-}
-
-class Parser {
-public:
-    Parser(std::span<const Token> tokens, const std::set<std::string>& functions,
-           const std::vector<std::string>& params)
-        : tokens_(tokens), functions_(functions), params_(params) {}
-
-    // A whole side of an equation: one expression, or a comma-separated list.
-    std::vector<NodePtr> parseList() {
-        std::vector<NodePtr> list;
-        do list.push_back(expression());
-        while (accept(","));
-        expectEnd();
-        return list;
-    }
-
-    // The inside of a restriction: comparisons, of which any one is enough.
-    std::vector<NodePtr> parseConditions() {
-        std::vector<NodePtr> list;
-        do {
-            list.push_back(item());
-            if (list.back()->type != Node::Comparison) fail("Expected a condition like {x > 0}");
-        } while (accept(","));
-        expectEnd();
-        return list;
-    }
-
-private:
-    struct DepthGuard {
-        int& depth;
-        explicit DepthGuard(int& d) : depth(d) {
-            if (++depth > 200) fail("Too deeply nested");
-        }
-        ~DepthGuard() { --depth; }
-    };
-
-    const Token& peek() const {
-        static const Token end{Tok::End, ""};
-        return at_ < tokens_.size() ? tokens_[at_] : end;
-    }
-    bool isSymbol(const char* s) const { return peek().type == Tok::Symbol && peek().text == s; }
-    bool accept(const char* s) {
-        if (!isSymbol(s)) return false;
-        ++at_;
-        return true;
-    }
-    void expectEnd() const {
-        if (peek().type == Tok::End) return;
-        for (const char* closing : {")", "}"})
-            if (isSymbol(closing)) fail(std::string("Unmatched '") + closing + "'");
-        fail("Unexpected '" + peek().text + "'");
-    }
-    void expect(const char* s) {
-        if (!accept(s)) fail(std::string("Missing '") + s + "'");
-    }
-
-    // |...| nests ambiguously; inside bars, a bar that could close them does.
-    template <class F> auto withBars(bool inside, F parse) {
-        const bool saved = std::exchange(insideBars_, inside);
-        auto result = parse();
-        insideBars_ = saved;
-        return result;
-    }
-
-    // An expression, or a comparison of several.
-    NodePtr item() {
-        NodePtr first = expression();
-        if (!isRelation(peek())) return first;
-        auto n = std::make_unique<Node>(Node{Node::Comparison});
-        n->kids.push_back(std::move(first));
-        while (isRelation(peek())) {
-            n->relations.push_back(peek().text);
-            ++at_;
-            n->kids.push_back(expression());
-        }
-        return n;
-    }
-
-    // After '{': branches like "x < 0: -x", with the value 1 if it's left out, and
-    // possibly a plain value for all other cases.
-    NodePtr piecewise() {
-        return withBars(false, [&] {
-            auto n = std::make_unique<Node>(Node{Node::Piecewise});
-            do {
-                NodePtr next = item();
-                const bool condition = next->type == Node::Comparison;
-                if (!condition && n->kids.empty()) fail("Expected a condition like {x > 0}");
-                n->kids.push_back(std::move(next));
-                if (!condition) break;
-                n->kids.push_back(accept(":") ? expression() : makeNumber(1));
-            } while (accept(","));
-            expect("}");
-            return n;
-        });
-    }
-
-    NodePtr expression() {
-        DepthGuard guard(depth_);
-        NodePtr left = term();
-        for (;;) {
-            if (accept("+")) left = makeOp(Op::Add, std::move(left), term());
-            else if (accept("-")) left = makeOp(Op::Sub, std::move(left), term());
-            else return left;
-        }
-    }
-
-    NodePtr term() {
-        NodePtr left = unary();
-        for (;;) {
-            if (accept("*")) left = makeOp(Op::Mul, std::move(left), unary());
-            else if (accept("/")) left = makeOp(Op::Div, std::move(left), unary());
-            else return left;
-        }
-    }
-
-    NodePtr unary() {
-        DepthGuard guard(depth_);
-        const std::size_t start = peek().begin;
-        if (accept("-")) {
-            NodePtr n = makeOp(Op::Neg, unary());
-            // Not for -(3), where the literal's text would include just one parenthesis.
-            if (n->kids[0]->type == Node::Number && tokens_[at_ - 1].type == Tok::Number) {
-                n->begin = start;
-                n->end = n->kids[0]->end;
-            }
-            return n;
-        }
-        if (accept("+")) return unary();
-        return product(true);
-    }
-
-    bool startsFactor(bool allowFunctions) const {
-        switch (peek().type) {
-        case Tok::Number:
-            return at_ == 0 || tokens_[at_ - 1].type != Tok::Number;
-        case Tok::Name: return true;
-        case Tok::Function: return allowFunctions;
-        case Tok::Symbol: return isSymbol("(") || isSymbol("{") || (isSymbol("|") && !insideBars_);
-        case Tok::End: return false;
-        }
-        return false;
-    }
-
-    // Juxtaposition binds tighter than '/', so 1/2x means 1/(2x).
-    NodePtr product(bool allowFunctions) {
-        NodePtr left = power();
-        while (startsFactor(allowFunctions)) left = makeOp(Op::Mul, std::move(left), power());
-        return left;
-    }
-
-    NodePtr power() {
-        DepthGuard guard(depth_);
-        NodePtr base = primary();
-        for (;;) {
-            if (accept("!")) {
-                base = makeOp(Op::Factorial, std::move(base));
-            } else if (accept(".")) {
-                const std::string coordinate = peek().text;
-                if (coordinate != "x" && coordinate != "y") fail("Expected .x or .y");
-                ++at_;
-                auto n = std::make_unique<Node>(Node{Node::Member});
-                n->name = coordinate;
-                n->kids.push_back(std::move(base));
-                base = std::move(n);
-            } else {
-                break;
-            }
-        }
-        if (accept("^")) return makeOp(Op::Pow, std::move(base), exponent());
-        return base;
-    }
-
-    NodePtr exponent() {
-        DepthGuard guard(depth_);
-        if (accept("-")) return makeOp(Op::Neg, exponent());
-        if (accept("+")) return exponent();
-        return power();
-    }
-
-    NodePtr primary() {
-        DepthGuard guard(depth_);
-        const Token t = peek();
-        if (t.type == Tok::End) fail("Expression is incomplete");
-        ++at_;
-        if (t.type == Tok::Number) {
-            NodePtr n = makeNumber(t.number);
-            n->begin = t.begin;
-            n->end = t.end;
-            return n;
-        }
-        if (t.type == Tok::Function) return builtin(t.text);
-        if (t.type == Tok::Name) {
-            bool isParam = false;
-            for (const std::string& p : params_) isParam |= p == t.text;
-            auto n = std::make_unique<Node>(Node{Node::Name});
-            n->name = t.text;
-            if (!isParam && functions_.contains(t.text)) {
-                n->type = Node::Call;
-                if (!accept("(")) fail("'" + t.text + "' is a function; write " + t.text + "(...)");
-                n->kids = arguments();
-            }
-            return n;
-        }
-        if (t.text == "(") {
-            auto items = arguments();
-            if (items.size() == 1) return std::move(items[0]);
-            auto n = std::make_unique<Node>(Node{Node::Tuple});
-            if (items.size() != 2) fail("A point needs 2 coordinates");
-            n->kids = std::move(items);
-            return n;
-        }
-        if (t.text == "|") {
-            NodePtr inner = withBars(true, [&] { return expression(); });
-            expect("|");
-            return makeOp(Op::Abs, std::move(inner));
-        }
-        if (t.text == "{") return piecewise();
-        if (t.text == "[" || t.text == "]") fail("Lists aren't supported yet");
-        fail("Unexpected '" + t.text + "'");
-    }
-
-    // After '(': comma-separated expressions and the closing ')'.
-    std::vector<NodePtr> arguments() {
-        return withBars(false, [&] {
-            std::vector<NodePtr> args;
-            do args.push_back(expression());
-            while (accept(","));
-            expect(")");
-            return args;
-        });
-    }
-
-    NodePtr builtin(std::string name) {
-        NodePtr base, exp;
-        if (name == "log" && accept("_")) {
-            if (accept("{")) {
-                base = withBars(false, [&] { return expression(); });
-                expect("}");
-            } else {
-                base = primary();
-            }
-        }
-        if (accept("^")) { // sin^2(x)
-            exp = exponent();
-            const bool minusOne = exp->type == Node::Operation && exp->op == Op::Neg &&
-                                  exp->kids[0]->type == Node::Number && exp->kids[0]->number == 1;
-            if (minusOne && findBuiltin(name)->inverse) {
-                name = findBuiltin(name)->inverse;
-                exp = nullptr;
-            }
-        }
-
-        std::vector<NodePtr> args;
-        if (accept("(")) {
-            args = arguments();
-        } else { // sin 2x
-            int negations = 0;
-            while (accept("-")) ++negations;
-            args.push_back(product(false));
-            if (negations % 2) args[0] = makeOp(Op::Neg, std::move(args[0]));
-        }
-
-        NodePtr result = apply(name, std::move(args), std::move(base));
-        return exp ? makeOp(Op::Pow, std::move(result), std::move(exp)) : std::move(result);
-    }
-
-    static NodePtr apply(const std::string& name, std::vector<NodePtr> args, NodePtr base) {
-        const Op op = findBuiltin(name)->op;
-        if (op == Op::Min || op == Op::Max) {
-            NodePtr acc = std::move(args[0]);
-            for (std::size_t i = 1; i < args.size(); ++i)
-                acc = makeOp(op, std::move(acc), std::move(args[i]));
-            return acc;
-        }
-        if (name == "arctan" && args.size() == 2) // arctan(y, x), as in Desmos
-            return makeOp(Op::Atan2, std::move(args[0]), std::move(args[1]));
-        const bool distance = name == "distance", midpoint = name == "midpoint";
-        const std::size_t wanted = op == Op::Mod || distance || midpoint ? 2 : 1;
-        if (args.size() != wanted)
-            fail("'" + name + "' takes " + (wanted == 1 ? "1 argument" : "2 arguments"));
-        if (distance)
-            return makeOp(Op::Abs, makeOp(Op::Sub, std::move(args[0]), std::move(args[1])));
-        if (midpoint)
-            return makeOp(Op::Div, makeOp(Op::Add, std::move(args[0]), std::move(args[1])),
-                          makeNumber(2));
-        if (wanted == 2) return makeOp(op, std::move(args[0]), std::move(args[1]));
-        if (base)
-            return makeOp(Op::Div, makeOp(Op::Ln, std::move(args[0])),
-                          makeOp(Op::Ln, std::move(base)));
-        NodePtr result = makeOp(op, std::move(args[0]));
-        if (name == "sec" || name == "csc" || name == "cot")
-            return makeOp(Op::Div, makeNumber(1), std::move(result));
-        return result;
-    }
-
-    std::span<const Token> tokens_;
-    std::size_t at_ = 0;
-    const std::set<std::string>& functions_;
-    const std::vector<std::string>& params_;
-    int depth_ = 0;
-    bool insideBars_ = false;
-};
-
-// ---------------------------------------------------------------- compiler
-
-struct Definition {
-    std::vector<std::string> params;
-    std::vector<NodePtr> body;
-    std::string error; // set if the body didn't parse, or the name is repeated
-};
-using Definitions = std::map<std::string, Definition>;
-
-// Expands definitions into a graph in which equal subexpressions are shared,
-// then emits it as register code.
-class Compiler {
-public:
-    explicit Compiler(const Definitions& defs) : defs_(defs) {}
-
-    // What an expression stands for: one node for a number, two for a point.
-    struct Val {
-        int x, y;
-        Val(int number) : x(number), y(-1) {}
-        Val(int px, int py) : x(px), y(py) {}
-        bool isPoint() const { return y >= 0; }
-        auto operator<=>(const Val&) const = default;
-    };
-    using Env = std::map<std::string, Val>;
-
-    int lowerNumber(const Node& n, const Env& env) { return number(lower(n, env)); }
-
-    Val lower(const Node& n, const Env& env) {
-        struct Depth {
-            int& d;
-            explicit Depth(int& depth) : d(depth) {
-                if (++d > 1000) fail("Too complex");
-            }
-            ~Depth() { --d; }
-        } guard(depth_);
-        switch (n.type) {
-        case Node::Number: return constant(n.number);
-        case Node::Name: return lowerName(n.name, env);
-        case Node::Call: return lowerCall(n, env);
-        case Node::Tuple: {
-            const Val px = lower(*n.kids[0], env), py = lower(*n.kids[1], env);
-            if (px.isPoint() || py.isPoint()) failType("A point's coordinates must be numbers");
-            return {px.x, py.x};
-        }
-        case Node::Member: {
-            const Val point = lower(*n.kids[0], env);
-            if (!point.isPoint()) failType("Only points have ." + n.name);
-            return n.name == "x" ? point.x : point.y;
-        }
-        case Node::Comparison: return lowerComparison(n, env);
-        case Node::Piecewise: {
-            const bool otherwise = n.kids.size() % 2 != 0;
-            std::optional<Val> result;
-            if (otherwise) result = lower(*n.kids.back(), env);
-            for (std::size_t i = n.kids.size() - otherwise; i > 0; i -= 2) {
-                const Val v = lower(*n.kids[i - 1], env);
-                if (!result) result = v.isPoint() ? Val(undefined(), undefined()) : undefined();
-                if (v.isPoint() != result->isPoint())
-                    failType("Can't mix points and numbers in one {...}");
-                result = select(lowerNumber(*n.kids[i - 2], env), v, *result);
-            }
-            return *result;
-        }
-        case Node::Operation: {
-            const Val a = lower(*n.kids[0], env);
-            if (n.kids.size() == 1) return a.isPoint() ? pointOperation(n.op, a) : add(n.op, a.x);
-            const Val b = lower(*n.kids[1], env);
-            if (a.isPoint() || b.isPoint()) return pointOperation(n.op, a, b);
-            return n.op == Op::Pow ? power(a.x, b.x) : add(n.op, a.x, b.x);
-        }
-        }
-        fail("Can't evaluate this expression");
-    }
-
-    // The value of a definition, given its arguments.
-    Val expand(const std::string& name, const Definition& def, const std::vector<Val>& args) {
-        // Without this memo, chains like f(x)=g(x)+g(x) would take exponential time.
-        const auto key = std::make_pair(name, args);
-        if (const auto it = expanded_.find(key); it != expanded_.end()) return it->second;
-        if (!def.error.empty()) fail("'" + name + "' has an error");
-        if (def.body.size() != 1) fail("'" + name + "' isn't a single value");
-        if (!active_.insert(name).second) fail("'" + name + "' is defined in terms of itself");
-        Env env;
-        for (std::size_t i = 0; i < args.size(); ++i) env.insert_or_assign(def.params[i], args[i]);
-        const Val result = lower(*def.body[0], env);
-        active_.erase(name);
-        expanded_.emplace(key, result);
-        return result;
-    }
-
-    static int number(Val v) {
-        if (v.isPoint()) failType("This needs a number, not a point");
-        return v.x;
-    }
-    int x() { return add(Op::X); }
-    int y() { return add(Op::Y); }
-    int subtract(int a, int b) { return add(Op::Sub, a, b); }
-    int multiply(int a, int b) { return add(Op::Mul, a, b); }
-    int apply(Op op, int a) { return add(op, a); }
-    int constant(double v) { return add(Op::Const, -1, -1, v); }
-    int always() { return constant(1); }
-    int undefined() { return constant(std::numeric_limits<double>::quiet_NaN()); }
-
-    // Conditions are 1 or 0.
-    int compare(const std::string& relation, int a, int b) {
-        if (relation == "=") return add(Op::Equal, a, b);
-        if (relation[0] == '>') std::swap(a, b);
-        return add(relation.size() == 2 ? Op::LessEqual : Op::Less, a, b);
-    }
-    int both(int a, int b) {
-        if (isConstant(a)) return constantValue(a) != 0 ? b : a;
-        if (isConstant(b)) return constantValue(b) != 0 ? a : b;
-        return add(Op::Min, a, b);
-    }
-    int either(int a, int b) {
-        if (isConstant(a)) return constantValue(a) != 0 ? a : b;
-        if (isConstant(b)) return constantValue(b) != 0 ? b : a;
-        return add(Op::Max, a, b);
-    }
-    int select(int condition, int a, int b) {
-        if (isConstant(condition)) return constantValue(condition) != 0 ? a : b;
-        return add(Op::Select, condition, a, 0, b);
-    }
-    Val select(int condition, Val a, Val b) {
-        if (!a.isPoint()) return select(condition, a.x, b.x);
-        return {select(condition, a.x, b.x), select(condition, a.y, b.y)};
-    }
-    // A program that is positive where the condition holds and negative elsewhere.
-    Program emitCondition(int condition) { return emit(add(Op::Sub, condition, constant(0.5))); }
-
-    // Makes x and y themselves unavailable, except through an environment.
-    void forbidCoordinates(std::string message) { forbidden_ = std::move(message); }
-    bool isConstant(Val v) const {
-        return isConstant(v.x) && (!v.isPoint() || isConstant(v.y));
-    }
-    bool isConstant(int v) const { return nodes_[v].op == Op::Const; }
-    double constantValue(int v) const { return nodes_[v].imm; }
-
-    Program emit(int root) const {
-        std::vector<int> lastUse(root + 1, -1);
-        lastUse[root] = root + 1;
-        // Children always precede parents, so one backwards pass finds what's live.
-        for (int i = root; i >= 0; --i) {
-            if (lastUse[i] < 0) continue;
-            for (int kid : {nodes_[i].a, nodes_[i].b, nodes_[i].c})
-                if (kid >= 0 && lastUse[kid] < 0) lastUse[kid] = i;
-        }
-        Program p;
-        std::vector<std::uint16_t> reg(root + 1), available;
-        for (int i = 0; i <= root; ++i) {
-            if (lastUse[i] < 0) continue;
-            const Value& v = nodes_[i];
-            if (v.op == Op::X) {
-                p.usesX = true;
-                reg[i] = 0;
-            } else if (v.op == Op::Y) {
-                p.usesY = true;
-                reg[i] = 1;
-            } else if (v.op == Op::Const) {
-                reg[i] = p.registers++;
-                p.constants.push_back({reg[i], v.imm});
-            } else {
-                const std::uint16_t a = reg[v.a], b = v.b >= 0 ? reg[v.b] : a,
-                                    c = v.c >= 0 ? reg[v.c] : a;
-                // Every op works elementwise, so a result may reuse an operand's register.
-                for (int kid : {v.a, v.b == v.a ? -1 : v.b, v.c == v.a || v.c == v.b ? -1 : v.c}) {
-                    if (kid < 0 || lastUse[kid] != i) continue;
-                    const Op op = nodes_[kid].op;
-                    if (op != Op::X && op != Op::Y && op != Op::Const) available.push_back(reg[kid]);
-                }
-                if (available.empty()) {
-                    reg[i] = p.registers++;
-                } else {
-                    reg[i] = available.back();
-                    available.pop_back();
-                }
-                p.code.push_back({v.op, reg[i], a, b, c, v.imm});
-            }
-        }
-        p.result = reg[root];
-        return p;
-    }
-
-private:
-    struct Value {
-        Op op;
-        int a, b, c;
-        double imm;
-    };
-
-    int add(Op op, int a = -1, int b = -1, double imm = 0, int c = -1) {
-        const bool leaf = op == Op::X || op == Op::Y || op == Op::Const;
-        if (!leaf && isConstant(a) && (b < 0 || isConstant(b)) && c < 0)
-            return constant(applyOp(op, constantValue(a), b < 0 ? 0 : constantValue(b), 0, imm));
-        std::uint64_t bits;
-        std::memcpy(&bits, &imm, sizeof bits);
-        const auto [it, isNew] =
-            shared_.try_emplace({op, a, b, c, bits}, static_cast<int>(nodes_.size()));
-        if (isNew) {
-            if (nodes_.size() >= 20000) fail("Too complex");
-            nodes_.push_back({op, a, b, c, imm});
-        }
-        return it->second;
-    }
-
-    // Points add up, and scale by numbers; |P| is the distance from the origin.
-    Val pointOperation(Op op, Val a) {
-        if (op == Op::Neg) return {add(op, a.x), add(op, a.y)};
-        if (op == Op::Abs)
-            return add(Op::Sqrt, add(Op::Add, multiply(a.x, a.x), multiply(a.y, a.y)));
-        return number(a); // reports the error
-    }
-    Val pointOperation(Op op, Val a, Val b) {
-        if (op == Op::Add || op == Op::Sub) {
-            if (!a.isPoint() || !b.isPoint())
-                failType(op == Op::Add ? "Can't add a point and a number"
-                                       : "Can't subtract a point and a number");
-            return {add(op, a.x, b.x), add(op, a.y, b.y)};
-        }
-        if (op == Op::Mul) {
-            if (a.isPoint() && b.isPoint()) failType("Can't multiply two points");
-            if (!a.isPoint()) std::swap(a, b);
-            return {multiply(a.x, b.x), multiply(a.y, b.x)};
-        }
-        if (op == Op::Div) {
-            if (b.isPoint()) failType("Can't divide by a point");
-            return {add(op, a.x, b.x), add(op, a.y, b.x)};
-        }
-        return number(a.isPoint() ? a : b); // reports the error
-    }
-
-    int power(int a, int b) {
-        if (!isConstant(b) || (isConstant(a) && constantValue(a) >= 0)) return add(Op::Pow, a, b);
-        const double e = constantValue(b);
-        if (e == std::floor(e)) {
-            if (e < 1 || e > 16) return add(Op::Pow, a, b);
-            int result = -1;
-            for (int n = static_cast<int>(e), square = a;; square = add(Op::Mul, square, square)) {
-                if (n & 1) result = result < 0 ? square : add(Op::Mul, result, square);
-                if (!(n >>= 1)) return result;
-            }
-        }
-        // x^(1/3) is real for negative x: look for a fraction with an odd denominator.
-        for (int q = 3; q < 100 && std::fabs(e) < 1e6; q += 2) {
-            const double p = std::round(e * q);
-            if (std::fabs(p / q - e) > 1e-15 * std::fabs(e)) continue;
-            return add(std::fmod(p, 2) != 0 ? Op::PowOdd : Op::PowEven, a, -1, e);
-        }
-        return add(Op::Pow, a, b);
-    }
-
-    int lowerComparison(const Node& n, const Env& env) {
-        int result = always(), left = lowerNumber(*n.kids[0], env);
-        for (std::size_t i = 0; i < n.relations.size(); ++i) {
-            const int right = lowerNumber(*n.kids[i + 1], env);
-            result = both(result, compare(n.relations[i], left, right));
-            left = right;
-        }
-        return result;
-    }
-
-    Val lowerName(const std::string& name, const Env& env) {
-        if (const auto it = env.find(name); it != env.end()) return it->second;
-        if (!forbidden_.empty() && (name == "x" || name == "y")) fail(forbidden_);
-        if (name == "x") return x();
-        if (name == "y") return y();
-        if (name == "e") return constant(std::numbers::e);
-        if (name == "pi") return constant(std::numbers::pi);
-        if (name == "tau") return constant(2 * std::numbers::pi);
-        const auto def = defs_.find(name);
-        if (def == defs_.end()) throw Failure{"'" + name + "' isn't defined", name};
-        return expand(name, def->second, {});
-    }
-
-    Val lowerCall(const Node& n, const Env& env) {
-        const Definition& def = defs_.at(n.name);
-        if (!def.error.empty()) fail("'" + n.name + "' has an error");
-        if (n.kids.size() != def.params.size())
-            fail("'" + n.name + "' takes " + std::to_string(def.params.size()) + " argument" +
-                 (def.params.size() == 1 ? "" : "s"));
-        std::vector<Val> args;
-        for (const NodePtr& kid : n.kids) args.push_back(lower(*kid, env));
-        return expand(n.name, def, args);
-    }
-
-    const Definitions& defs_;
-    std::vector<Value> nodes_;
-    std::map<std::tuple<Op, int, int, int, std::uint64_t>, int> shared_;
-    std::map<std::pair<std::string, std::vector<Val>>, Val> expanded_;
-    std::set<std::string> active_;
-    std::string forbidden_;
-    int depth_ = 0;
-};
-
-// ---------------------------------------------------------------- statements
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+constexpr std::size_t kMaxCurves = 500;
 
 struct Relation {
     std::size_t index; // among the tokens
@@ -794,7 +30,7 @@ struct Relation {
 
 struct Statement {
     std::vector<Token> tokens;
-    std::vector<Relation> relations; // those outside braces
+    std::vector<Relation> relations; // those outside parentheses of any kind
     std::string defines;             // name of the variable or function it defines
     std::vector<std::string> params;
     bool polar = false; // r = f(θ)
@@ -805,26 +41,35 @@ bool canDefine(const Token& t) {
     return t.type == Tok::Name && t.text != "x" && t.text != "y" && !isConstantName(t.text);
 }
 
+bool isNote(const std::string& line) {
+    const std::size_t start = line.find_first_not_of(' ');
+    return start != std::string::npos && line[start] == '"';
+}
+
 Statement readStatement(const std::string& line) {
     Statement s;
+    if (isNote(line)) return s;
     try {
         s.tokens = tokenize(line);
         const auto& t = s.tokens;
-        int braces = 0;
+        int depth = 0;
         for (std::size_t i = 0; i < t.size(); ++i) {
             if (t[i].type != Tok::Symbol) continue;
-            if (t[i].text == "{") ++braces;
-            if (t[i].text == "}") --braces;
-            if (braces == 0 && isRelation(t[i])) s.relations.push_back({i, t[i].text});
+            if (t[i].text == "{" || t[i].text == "[" || t[i].text == "(") ++depth;
+            if (t[i].text == "}" || t[i].text == "]" || t[i].text == ")") --depth;
+            if (depth == 0 && (isRelation(t[i]) || t[i].text == "~"))
+                s.relations.push_back({i, t[i].text});
         }
         if (s.relations.empty()) return s;
         if (s.relations[0].index == 0) fail("Nothing before '" + s.relations[0].text + "'");
         if (s.relations.size() > 1) {
-            for (const Relation& r : s.relations)
+            for (const Relation& r : s.relations) {
+                if (r.text == "~") fail("'~' can't be combined with other relations");
                 if (r.text == "=")
                     fail(s.relations[0].text == "=" && s.relations[1].text == "="
                              ? "More than one '='"
                              : "'=' can't be combined with an inequality");
+            }
             return s;
         }
         if (s.relations[0].text != "=" || !canDefine(t[0])) return s;
@@ -853,18 +98,51 @@ Statement readStatement(const std::string& line) {
     return s;
 }
 
-void setCurve(Analysis& a, Curve curve) {
-    a.kind = Kind::Curve;
-    a.curve = std::make_shared<const Curve>(std::move(curve));
+bool isBlank(const std::string& text) { return text.find_first_not_of(' ') == std::string::npos; }
+
+// The name that a table's column defines, if it's that kind of column.
+std::string columnName(const std::string& header) {
+    try {
+        const auto tokens = tokenize(header);
+        if (tokens.size() == 2 && canDefine(tokens[0])) return tokens[0].text;
+    } catch (const Failure&) {
+    }
+    return {};
 }
+
+std::size_t usedRows(const Column& column) {
+    std::size_t rows = column.cells.size();
+    while (rows > 0 && isBlank(column.cells[rows - 1])) --rows;
+    return rows;
+}
+
+// Names in an expression that could be parameters of a regression.
+void collectNames(const Node& n, std::set<std::string> bound, std::set<std::string>& names) {
+    if (n.type == Node::Name && !bound.contains(n.name) && !isConstantName(n.name))
+        names.insert(n.name);
+    std::set<std::string> inner = bound;
+    for (const std::string& name : n.names) inner.insert(name);
+    if (n.type == Node::Loop) inner.insert(n.name);
+    for (const NodePtr& kid : n.kids) collectNames(*kid, inner, names);
+}
+
+struct Context {
+    const Definitions& defs;
+    const std::set<std::string>& functions;
+    bool degrees;
+};
+
+// ---------------------------------------------------------------- one line
 
 class StatementAnalyzer {
 public:
-    StatementAnalyzer(const Statement& s, const Input& input, const Definitions& defs,
-                      const std::set<std::string>& functions, Analysis& result)
-        : s_(s), input_(input), defs_(defs), functions_(functions), result_(result), c_(defs) {}
+    StatementAnalyzer(const Statement& s, const Input& input, const Context& context,
+                      Analysis& result)
+        : s_(s), input_(input), context_(context), defs_(context.defs), result_(result),
+          c_(defs_, context.degrees) {}
 
     void run() {
+        if (!input_.columns.empty()) return table();
         if (!s_.defines.empty()) return definition();
         Tokens body = Tokens(s_.tokens).first(s_.tokens.size() - 1); // without the End
         takeRestrictions(body);
@@ -883,16 +161,120 @@ public:
         else inequality();
     }
 
-private:
-    using Tokens = std::span<const Token>;
-    using Env = Compiler::Env;
-    using Val = Compiler::Val;
+    // For y_1 ~ f(x_1, a, b): finds a and b. The definitions don't include them yet.
+    void regression() {
+        const std::size_t at = s_.relations[0].index;
+        const Tokens all = Tokens(s_.tokens).first(s_.tokens.size() - 1);
+        if (at + 1 == all.size()) fail("Nothing after '~'");
+        const NodePtr left = single(all.first(at)), right = single(all.subspan(at + 1));
+        std::set<std::string> names;
+        collectNames(*left, {}, names);
+        collectNames(*right, {}, names);
+        std::vector<std::string> unknown;
+        for (const std::string& name : names) {
+            if (name == "x" || name == "y") fail("Regressions work with lists, like y_1 ~ m x_1 + b");
+            if (!defs_.contains(name)) unknown.push_back(name);
+        }
+        if (left->type == Node::Name && !defs_.contains(left->name)) {
+            throw Failure{"'" + left->name + "' isn't defined; it should be a list of values", ""};
+        }
+        if (unknown.empty()) fail("There's no undefined variable to find a value for");
+        if (unknown.size() > 20) fail("Too many variables to find");
 
-    NodePtr single(Tokens tokens) const {
-        auto list = Parser(tokens, functions_, {}).parseList();
+        Env env;
+        std::vector<int> parameters;
+        for (const std::string& name : unknown) {
+            parameters.push_back(c_.parameter());
+            env.insert_or_assign(name, parameters.back());
+        }
+        const Val a = c_.lower(*left, env), b = c_.lower(*right, env);
+        std::vector<int> residuals;
+        std::vector<double> targets;
+        c_.broadcast({a, b}, [&](const std::vector<Val>& v) -> Val {
+            const int l = Compiler::number(v[0]), r = Compiler::number(v[1]);
+            const int residual = c_.binary(Op::Sub, l, r);
+            // Leave out what's undefined, such as empty cells.
+            const bool useless = c_.isConstant(residual) && std::isnan(c_.constantValue(residual));
+            if (!useless) {
+                residuals.push_back(residual);
+                targets.push_back(c_.isConstant(l) ? c_.constantValue(l) : kNaN);
+            }
+            return 0;
+        });
+        if (residuals.empty()) fail("There's no data to fit");
+
+        Compiler::Evaluator evaluator(c_, residuals, parameters);
+        const Fit& found = remembered(evaluator, residuals.size(), unknown.size());
+        if (!found.found) fail("Couldn't find values that fit");
+
+        result_.kind = Kind::Regression;
+        for (std::size_t i = 0; i < unknown.size(); ++i)
+            result_.fitted.emplace_back(unknown[i], found.parameters[i]);
+        double mean = 0, spread = 0;
+        for (double t : targets) mean += t / double(targets.size());
+        for (double t : targets) spread += (t - mean) * (t - mean);
+        result_.rSquared = 1 - found.error / spread;
+        fittedCurve(*left, *right, names, unknown);
+    }
+
+private:
+    static NodePtr parseSingle(Tokens tokens, const Context& context) {
+        auto list = parseList(tokens, context.functions);
         if (list.size() != 1) fail("Unexpected ','");
         return std::move(list[0]);
     }
+    NodePtr single(Tokens tokens) const { return parseSingle(tokens, context_); }
+
+    // Fitting takes a while, and most edits elsewhere don't change the outcome.
+    static const Fit& remembered(Compiler::Evaluator& evaluator, std::size_t residuals,
+                                 std::size_t unknown) {
+        struct Entry {
+            std::vector<double> key;
+            Fit fit;
+        };
+        thread_local std::vector<Entry> memory;
+        thread_local std::size_t oldest = 0;
+        std::vector<double> key = evaluator.key();
+        auto same = [](double a, double b) { return a == b || (a != a && b != b); };
+        for (const Entry& e : memory)
+            if (std::equal(e.key.begin(), e.key.end(), key.begin(), key.end(), same)) return e.fit;
+        Entry entry{key, fit([&](const std::vector<double>& p, std::vector<double>& out) {
+                                 evaluator.run(p, out);
+                             }, unknown, residuals * 8)};
+        if (memory.size() < 16) return memory.emplace_back(std::move(entry)).fit;
+        oldest = (oldest + 1) % memory.size();
+        return (memory[oldest] = std::move(entry)).fit;
+    }
+
+    // If a single list is on the right, the fit can be drawn with x in its place.
+    void fittedCurve(const Node& left, const Node& right, const std::set<std::string>& names,
+                     const std::vector<std::string>& unknown) {
+        if (left.type != Node::Name) return;
+        std::string input;
+        Compiler c(defs_, context_.degrees);
+        Env env;
+        for (std::size_t i = 0; i < unknown.size(); ++i)
+            env.insert_or_assign(unknown[i], c.constant(result_.fitted[i].second));
+        try {
+            for (const std::string& name : names) {
+                if (name == left.name || env.contains(name)) continue;
+                if (!c.expand(name, defs_.at(name), {}).isList()) continue;
+                if (!input.empty()) return;
+                input = name;
+            }
+            if (input.empty()) return;
+            env.insert_or_assign(input, c.x());
+            const Val v = c.lower(right, env);
+            if (v.isList() || v.isPoint()) return;
+            Curve curve;
+            curve.boundaries.push_back({Boundary::YofX, c.emit(v.x)});
+            result_.curve = std::make_shared<const Curve>(std::move(curve));
+        } catch (const Failure&) {
+            // It just isn't drawn.
+        }
+    }
+
+    // ------------------------------------------------------------ restrictions
 
     // Splits off trailing {conditions}. They apply to the statement as a whole, which
     // lets them mention any coordinate, as in y = x^2 {y < 4}.
@@ -910,32 +292,48 @@ private:
             } while (depth > 0);
             if (open == 0 || branches) return;
             const Token& before = body[open - 1];
-            if (before.type == Tok::Function ||
-                (before.type == Tok::Symbol && before.text != ")" && before.text != "}" &&
-                 before.text != "|" && before.text != "!"))
+            const bool closes = before.text == ")" || before.text == "}" || before.text == "]" ||
+                                before.text == "|" || before.text == "!";
+            if (before.type == Tok::Function || (before.type == Tok::Symbol && !closes))
                 return; // part of an expression, e.g. 1 + {x > 0}
-            restrictions_.push_back(
-                Parser(body.subspan(open + 1, body.size() - open - 2), functions_, {})
-                    .parseConditions());
+            restrictions_.push_back(parseConditions(
+                body.subspan(open + 1, body.size() - open - 2), context_.functions));
             body = body.first(open);
         }
     }
 
-    int restriction(Compiler& c, const Env& env) const {
-        int all = c.always();
+    // As a condition for each member of a family.
+    Val restriction(const Env& env) {
+        Val all = c_.always();
         for (const auto& group : restrictions_) {
-            int any = -1;
+            std::optional<Val> any;
             for (const NodePtr& condition : group) {
-                const int holds = c.lowerNumber(*condition, env);
-                any = any < 0 ? holds : c.either(any, holds);
+                const Val holds = c_.lower(*condition, env);
+                any = !any ? holds
+                           : c_.broadcast({*any, holds}, [&](const std::vector<Val>& v) -> Val {
+                                 return c_.either(v[0].x, v[1].x);
+                             });
             }
-            all = c.both(all, any);
+            all = c_.broadcast({all, *any}, [&](const std::vector<Val>& v) -> Val {
+                return c_.both(v[0].x, v[1].x);
+            });
         }
         return all;
     }
-    int restricted(Compiler& c, int value, const Env& env) const {
-        return c.select(restriction(c, env), value, c.undefined());
+    int restricted(int condition, int value) {
+        return c_.select(condition, value, c_.undefined());
     }
+
+    // How many curves there are, if any of these are lists.
+    std::size_t familySize(const std::vector<Val>& values) const {
+        std::optional<std::size_t> size;
+        for (const Val& v : values)
+            if (v.isList()) size = std::min(size.value_or(c_.length(v)), c_.length(v));
+        if (size.value_or(1) > kMaxCurves) fail("At most 500 curves fit on one line");
+        return size.value_or(1);
+    }
+
+    // ------------------------------------------------------------ equations
 
     // If one side is just y and the other doesn't involve it, returns the other. The
     // same for x.
@@ -949,21 +347,20 @@ private:
         return -1;
     }
 
-    // The line where sides a and b are equal, drawn where `where` holds. Returns
+    // The line where sides a and b are equal, drawn where `where` holds. Adds
     // nothing if they're equal everywhere or nowhere.
     template <class Where>
     void addBoundary(Curve& curve, int a, int b, bool strict, Where where) {
         for (const bool forY : {true, false}) {
             const int value = solvedFor(forY ? c_.y() : c_.x(), a, b);
             if (value < 0) continue;
-            const int condition = where(Env{{forY ? "y" : "x", value}});
-            Program p = c_.emit(c_.select(condition, value, c_.undefined()));
+            Program p = c_.emit(restricted(where(Env{{forY ? "y" : "x", value}}), value));
             if (forY ? p.usesY : p.usesX) continue;
             curve.boundaries.push_back(
                 {forY ? Boundary::YofX : Boundary::XofY, std::move(p), {}, strict});
             return;
         }
-        const int difference = c_.subtract(a, b), condition = where(Env{});
+        const int difference = c_.binary(Op::Sub, a, b), condition = where(Env{});
         if (c_.isConstant(difference)) return;
         if (!c_.isConstant(condition))
             curve.boundaries.push_back({Boundary::Implicit, c_.emit(difference),
@@ -973,108 +370,170 @@ private:
     }
 
     void equation() {
-        const int a = c_.lowerNumber(*sides_[0], {}), b = c_.lowerNumber(*sides_[1], {});
-        if (c_.isConstant(c_.subtract(a, b))) fail("There's no x or y to graph");
+        const Val a = c_.lower(*sides_[0], {}), b = c_.lower(*sides_[1], {});
+        const std::size_t size = familySize({a, b, restriction({})});
         Curve curve;
-        addBoundary(curve, a, b, false, [&](const Env& env) { return restriction(c_, env); });
-        setCurve(result_, std::move(curve));
+        bool usesCoordinates = size == 0;
+        for (std::size_t i = 0; i < size; ++i) {
+            const int left = Compiler::number(c_.item(a, i)), right = Compiler::number(c_.item(b, i));
+            usesCoordinates |= !c_.isConstant(c_.binary(Op::Sub, left, right));
+            addBoundary(curve, left, right, false,
+                        [&](const Env& env) { return c_.item(restriction(env), i).x; });
+        }
+        if (!usesCoordinates) fail("There's no x or y to graph");
+        setCurve(std::move(curve));
     }
 
     void inequality() {
-        for (const Relation& r : s_.relations)
-            if (r.text[0] != s_.relations[0].text[0])
+        const auto& relations = s_.relations;
+        for (const Relation& r : relations)
+            if (r.text[0] != relations[0].text[0])
                 fail("Chained inequalities must point the same way");
-        // Every comparison except `skip`, with strict ones including their edge.
-        auto others = [&](std::size_t skip, const Env& env) {
-            int all = restriction(c_, env);
-            for (std::size_t i = 0; i < s_.relations.size(); ++i)
-                if (i != skip)
-                    all = c_.both(all, c_.compare(s_.relations[i].text.substr(0, 1) + "=",
-                                                  c_.lowerNumber(*sides_[i], env),
-                                                  c_.lowerNumber(*sides_[i + 1], env)));
-            return all;
-        };
+        std::vector<Val> sides;
+        for (const NodePtr& side : sides_) sides.push_back(c_.lower(*side, {}));
+        std::vector<Val> all = sides;
+        all.push_back(restriction({}));
+        const std::size_t size = familySize(all);
+
         Curve curve;
-        int region = restriction(c_, {});
-        bool usesCoordinates = false;
-        for (std::size_t i = 0; i < s_.relations.size(); ++i) {
-            const std::string& relation = s_.relations[i].text;
-            const int a = c_.lowerNumber(*sides_[i], {}), b = c_.lowerNumber(*sides_[i + 1], {});
-            usesCoordinates |= !c_.isConstant(a) || !c_.isConstant(b);
-            region = c_.both(region, c_.compare(relation, a, b));
-            if (!c_.isConstant(a) || !c_.isConstant(b))
+        bool usesCoordinates = size == 0;
+        for (std::size_t k = 0; k < size; ++k) {
+            auto side = [&](std::size_t i, const Env& env) {
+                return Compiler::number(
+                    c_.item(env.empty() ? sides[i] : c_.lower(*sides_[i], env), k));
+            };
+            // Every comparison except `skip`, with strict ones including their edge.
+            auto others = [&](std::size_t skip, const Env& env) {
+                int holds = c_.item(restriction(env), k).x;
+                for (std::size_t i = 0; i < relations.size(); ++i)
+                    if (i != skip)
+                        holds = c_.both(holds, c_.compare(relations[i].text.substr(0, 1) + "=",
+                                                          side(i, env), side(i + 1, env)));
+                return holds;
+            };
+            int region = c_.item(all.back(), k).x;
+            for (std::size_t i = 0; i < relations.size(); ++i) {
+                const std::string& relation = relations[i].text;
+                const int a = side(i, {}), b = side(i + 1, {});
+                region = c_.both(region, c_.compare(relation, a, b));
+                if (c_.isConstant(a) && c_.isConstant(b)) continue;
+                usesCoordinates = true;
                 addBoundary(curve, a, b, relation.size() == 1,
                             [&](const Env& env) { return others(i, env); });
+            }
+            curve.regions.push_back(c_.emitCondition(region));
         }
         if (!usesCoordinates) fail("There's no x or y to graph");
-        curve.region = c_.emitCondition(region);
-        setCurve(result_, std::move(curve));
+        setCurve(std::move(curve));
     }
+
+    void setCurve(Curve curve) {
+        result_.kind = Kind::Curve;
+        result_.curve = std::make_shared<const Curve>(std::move(curve));
+    }
+
+    // ------------------------------------------------------------ parametric and polar
 
     // The range of the parameter, which may use other definitions.
     double bound(int which) const {
         const std::string& typed = input_.bounds[which];
-        const bool empty = typed.find_first_not_of(' ') == std::string::npos;
-        const std::string text = empty ? defaultBound(result_.parameter, which) : typed;
-        Compiler c(defs_);
+        const std::string text =
+            isBlank(typed) ? defaultBound(result_.parameter, which, context_.degrees) : typed;
+        Compiler c(defs_, context_.degrees);
         c.forbidCoordinates("The range of " + result_.parameter + " can't depend on x or y");
         const auto tokens = tokenize(text);
-        const int v = c.lowerNumber(*single(tokens), {});
+        const int v = Compiler::number(c.lower(*single(tokens), {}));
         if (!c.isConstant(v) || !std::isfinite(c.constantValue(v)))
             fail("The range of " + result_.parameter + " needs numbers");
         return c.constantValue(v);
     }
 
-    void setParametric(Compiler& c, int x, int y) {
+    void setParametric(const std::vector<Val>& members) {
         const double from = bound(0), to = bound(1);
         if (from >= to) fail("The range of " + result_.parameter + " must go from low to high");
+        if (members.size() > kMaxCurves) fail("At most 500 curves fit on one line");
         Curve curve;
-        curve.parametric = Parametric{c.emit(x), c.emit(y), from, to};
-        setCurve(result_, std::move(curve));
+        for (const Val& v : members)
+            curve.parametric.push_back({c_.emit(v.x), c_.emit(v.y), from, to,
+                                        context_.degrees ? 180 : 3.14159265358979323846});
+        setCurve(std::move(curve));
     }
 
     void polar(Tokens body) {
         result_.parameter = "θ";
         if (body.empty()) fail("Nothing after '='");
         c_.forbidCoordinates("A polar equation can't depend on x or y");
-        const int angle = c_.x();
-        const int r = c_.lowerNumber(*single(body), {{"theta", angle}});
-        const int x = c_.multiply(r, c_.apply(Op::Cos, angle));
-        const int y = c_.multiply(r, c_.apply(Op::Sin, angle));
-        const Env env{{"theta", angle}, {"r", r}, {"x", x}, {"y", y}};
-        setParametric(c_, restricted(c_, x, env), restricted(c_, y, env));
+        const int theta = c_.x(), angle = c_.angle(theta);
+        const Val r = c_.lower(*single(body), {{"theta", theta}});
+        std::vector<Val> members;
+        for (std::size_t i = 0; i < (r.isList() ? c_.length(r) : 1); ++i) {
+            const int radius = Compiler::number(c_.item(r, i));
+            const int x = c_.binary(Op::Mul, radius, c_.unary(Op::Cos, angle));
+            const int y = c_.binary(Op::Mul, radius, c_.unary(Op::Sin, angle));
+            const Env env{{"theta", theta}, {"r", radius}, {"x", x}, {"y", y}};
+            const int condition = c_.item(restriction(env), i).x;
+            members.push_back({restricted(condition, x), restricted(condition, y)});
+        }
+        setParametric(members);
+    }
+
+    // ------------------------------------------------------------ expressions
+
+    void setValue(const std::vector<int>& values, bool isList) {
+        result_.isList = isList;
+        for (int v : values) result_.values.push_back(c_.constantValue(v));
+        if (!isList) result_.value = result_.values[0];
     }
 
     void plain(Tokens body) {
-        const auto list = Parser(body, functions_, {}).parseList();
+        const auto list = parseList(body, context_.functions);
         if (list.size() > 1 || isPoint(*list[0])) return points(list);
-        const int v = c_.lowerNumber(*list[0], {});
-        const int shown = restricted(c_, v, {{"y", v}});
+        const Val v = c_.lower(*list[0], {});
+        const Val condition = restriction({{"y", v}});
+        const Val shown = c_.broadcast({v, condition}, [&](const std::vector<Val>& i) -> Val {
+            return restricted(i[1].x, Compiler::number(i[0]));
+        });
+        std::vector<int> members;
+        for (std::size_t i = 0; i < (shown.isList() ? c_.length(shown) : 1); ++i)
+            members.push_back(c_.item(shown, i).x);
         if (c_.isConstant(shown)) {
             result_.kind = Kind::Value;
-            result_.value = c_.constantValue(shown);
-            return;
+            return setValue(members, shown.isList());
         }
-        Program p = c_.emit(shown);
-        if (p.usesY) fail("Add '=' to make this an equation");
-        setCurve(result_, {{{Boundary::YofX, std::move(p)}}});
+        drawFunctions(members, "Add '=' to make this an equation");
+    }
+
+    void drawFunctions(const std::vector<int>& members, const char* errorIfY) {
+        if (members.size() > kMaxCurves) fail("At most 500 curves fit on one line");
+        Curve curve;
+        for (int v : members) {
+            Program p = c_.emit(v);
+            if (p.usesY) fail(errorIfY);
+            curve.boundaries.push_back({Boundary::YofX, std::move(p)});
+        }
+        setCurve(std::move(curve));
     }
 
     // A free t is the parameter of a curve, so it doesn't count as undefined here.
     bool isPoint(const Node& n) const {
-        Compiler c(defs_);
+        Compiler c(defs_, context_.degrees);
         Env env;
         if (!defs_.contains("t")) env.emplace("t", c.x());
-        return c.lower(n, env).isPoint();
+        try {
+            return c.holdsPoints(c.lower(n, env));
+        } catch (const Failure& f) {
+            if (f.missing != "t") throw;
+            return false;
+        }
     }
 
     // `n` is the expression that gave the value. If it's written as (a, b), the
     // coordinates can be changed there.
-    Point pointFrom(const Node& n, Val value) const {
+    Point pointFrom(const Node* n, Val value) const {
         auto coordinate = [&](std::size_t i, int v) {
             Coordinate c{c_.constantValue(v)};
-            if (n.type != Node::Tuple) return c;
-            const Node& written = *n.kids[i];
+            if (!n || n->type != Node::Tuple) return c;
+            const Node& written = *n->kids[i];
             c.begin = written.begin;
             c.end = written.end;
             if (written.type == Node::Name && !isConstantName(written.name))
@@ -1084,28 +543,54 @@ private:
         return {coordinate(0, value.x), coordinate(1, value.y)};
     }
 
+    void addPoints(const Node& n, Val value, std::vector<Point>& points) const {
+        if (!value.isList()) return points.push_back(pointFrom(&n, value));
+        const std::size_t size = c_.length(value);
+        const bool written = n.type == Node::List && n.kids.size() == size;
+        for (std::size_t i = 0; i < size; ++i)
+            points.push_back(pointFrom(written ? n.kids[i].get() : nullptr, c_.item(value, i)));
+    }
+
     void points(const std::vector<NodePtr>& list) {
         c_.forbidCoordinates("Point coordinates can't depend on x or y");
         Env parameter;
         if (!defs_.contains("t")) parameter.emplace("t", c_.x());
         std::vector<Point> points;
+        std::vector<Val> curves;
         for (const NodePtr& item : list) {
-            const Val p = c_.lower(*item, parameter);
-            if (!p.isPoint()) fail("Expected a list of points like (1, 2), (3, 4)");
-            Env env = parameter;
-            env.insert_or_assign("x", p.x);
-            env.insert_or_assign("y", p.y);
-            const int shown = restriction(c_, env);
-            if (!c_.isConstant(p) || !c_.isConstant(shown)) {
+            const Val value = c_.lower(*item, parameter);
+            if (!c_.holdsPoints(value) && !(value.isList() && c_.length(value) == 0))
+                fail("Expected a list of points like (1, 2), (3, 4)");
+            std::vector<Val> shown;
+            const std::size_t size = value.isList() ? c_.length(value) : 1;
+            bool moves = false;
+            std::vector<char> visible;
+            for (std::size_t i = 0; i < size; ++i) {
+                const Val p = c_.item(value, i);
+                Env env = parameter;
+                env.insert_or_assign("x", p.x);
+                env.insert_or_assign("y", p.y);
+                const int condition =
+                    restrictions_.empty() ? c_.always() : c_.item(restriction(env), i).x;
+                visible.push_back(!c_.isConstant(condition) || c_.constantValue(condition) != 0);
+                shown.push_back({restricted(condition, p.x), restricted(condition, p.y)});
+                moves |= !c_.isConstant(p) || !c_.isConstant(condition);
+            }
+            if (moves) {
                 result_.parameter = "t";
                 if (list.size() > 1) fail("Put each parametric curve on its own line");
-                return setParametric(c_, restricted(c_, p.x, env), restricted(c_, p.y, env));
+                return setParametric(shown);
             }
-            if (c_.constantValue(shown) != 0) points.push_back(pointFrom(*item, p));
+            std::vector<Point> all;
+            addPoints(*item, value, all);
+            for (std::size_t i = 0; i < all.size(); ++i)
+                if (visible[i]) points.push_back(std::move(all[i]));
         }
         result_.kind = Kind::Points;
         result_.points = std::move(points);
     }
+
+    // ------------------------------------------------------------ definitions
 
     void definition() {
         const Definition& def = defs_.at(s_.defines);
@@ -1124,9 +609,16 @@ private:
         } catch (const Failure&) {
             return;
         }
-        if (!v->isPoint()) return setCurve(result_, {{{Boundary::YofX, c_.emit(v->x)}}});
+        std::vector<Val> members;
+        for (std::size_t i = 0; i < (v->isList() ? c_.length(*v) : 1); ++i)
+            members.push_back(c_.item(*v, i));
+        if (!c_.holdsPoints(*v)) {
+            std::vector<int> numbers;
+            for (const Val& m : members) numbers.push_back(m.x);
+            return drawFunctions(numbers, "");
+        }
         result_.parameter = s_.params[0] == "theta" ? "θ" : s_.params[0];
-        setParametric(c_, v->x, v->y);
+        setParametric(members);
     }
 
     void variable(const Definition& def) {
@@ -1134,109 +626,230 @@ private:
         const Val v = c_.expand(name, def, {});
         if (!c_.isConstant(v))
             fail("'" + name + "' can't depend on x or y; try " + name +
-                 (v.isPoint() ? "(t) = ..." : "(x) = ..."));
+                 (c_.holdsPoints(v) ? "(t) = ..." : "(x) = ..."));
         result_.name = name;
         const Node* body = def.body[0].get();
-        if (v.isPoint()) {
+        if (c_.holdsPoints(v)) {
             // Look past restrictions, as in A = (1, 2) {a > 0}.
             while (body->type == Node::Operation && body->op == Op::Mul &&
                    body->kids[1]->type == Node::Piecewise)
                 body = body->kids[0].get();
             result_.kind = Kind::Points;
-            result_.points = {pointFrom(*body, v)};
+            addPoints(*body, v, result_.points);
             return;
         }
         result_.kind = Kind::Variable;
-        result_.value = c_.constantValue(v.x);
+        std::vector<int> members;
+        for (std::size_t i = 0; i < (v.isList() ? c_.length(v) : 1); ++i)
+            members.push_back(c_.item(v, i).x);
+        setValue(members, v.isList());
         if (body->type == Node::Operation && body->op == Op::Neg) body = body->kids[0].get();
         result_.slider = body->type == Node::Number;
     }
 
-    // Reports errors in a function's body. Parameters can stand for numbers or points,
-    // so it's fine if any combination of the two works.
+    // Reports errors in a function's body. Parameters can stand for numbers, points or
+    // lists, so it's fine if any combination works.
     void checkArguments(const Definition& def) const {
         const std::size_t count = def.params.size();
-        const unsigned all = count < 5 ? (1u << count) - 1 : 1;
-        for (unsigned points = 0;; ++points) {
-            Compiler c(defs_);
+        const bool every = count <= 3; // otherwise, only the same kind for all of them
+        std::size_t combinations = 4;
+        for (std::size_t i = 1; every && i < count; ++i) combinations *= 4;
+        for (std::size_t k = 0; k < combinations; ++k) {
+            Compiler c(defs_, context_.degrees);
+            const Val one = c.constant(1), point{one.x, one.x};
+            const Val numbers = c.makeList({one, c.constant(2), c.constant(3)});
+            const Val examples[] = {one, point, numbers, c.makeList({point, point, point})};
             std::vector<Val> args;
-            for (std::size_t i = 0; i < count; ++i) {
-                const bool isPoint = count < 5 ? points >> i & 1 : points;
-                args.push_back(isPoint ? Val(c.x(), c.y()) : c.x());
-            }
+            for (std::size_t i = 0, rest = k; i < count; ++i, rest /= every ? 4 : 1)
+                args.push_back(examples[rest % 4]);
             try {
                 c.expand(s_.defines, def, args);
                 return;
             } catch (const Failure& f) {
-                if (!f.wrongType || points == all) throw;
+                if (!f.wrongType || k + 1 == combinations) throw;
             }
+        }
+    }
+
+    // ------------------------------------------------------------ tables
+
+    void table() {
+        result_.kind = Kind::Points;
+        const auto& columns = input_.columns;
+        std::string error;
+        for (const Column& column : columns) {
+            auto& values = result_.columns.emplace_back();
+            if (isBlank(column.header)) continue;
+            try {
+                const std::string name = columnName(column.header);
+                Val v = c_.undefined();
+                if (!name.empty()) {
+                    const Definition& def = defs_.at(name);
+                    if (!def.error.empty()) fail(def.error);
+                    if (result_.error.empty()) result_.error = def.warning;
+                    v = c_.expand(name, def, {});
+                } else {
+                    const auto tokens = tokenize(column.header);
+                    v = c_.lower(*single(Tokens(tokens).first(tokens.size() - 1)), {});
+                }
+                if (!c_.isConstant(v)) fail("Values in a table can't depend on x or y");
+                const std::size_t rows = v.isList() ? c_.length(v) : usedRows(columns[0]);
+                for (std::size_t i = 0; i < rows; ++i)
+                    values.push_back(c_.constantValue(Compiler::number(c_.item(v, i))));
+            } catch (const Failure& f) {
+                if (error.empty()) error = f.message, result_.missing = f.missing;
+            }
+        }
+        if (!error.empty()) throw Failure{error, result_.missing};
+        for (std::size_t k = 1; k < columns.size(); ++k) {
+            const auto& xs = result_.columns[0];
+            const auto& ys = result_.columns[k];
+            for (std::size_t i = 0; i < std::min(xs.size(), ys.size()); ++i) {
+                if (!std::isfinite(xs[i]) || !std::isfinite(ys[i])) continue;
+                Point p{{xs[i]}, {ys[i]}, int(k)};
+                if (isPlainNumber(columns[0], i)) p.x.column = 0, p.x.row = int(i);
+                if (isPlainNumber(columns[k], i)) p.y.column = int(k), p.y.row = int(i);
+                result_.points.push_back(p);
+            }
+        }
+    }
+
+    static bool isPlainNumber(const Column& column, std::size_t row) {
+        if (isComputed(column) || row >= column.cells.size()) return false;
+        try {
+            const auto tokens = tokenize(column.cells[row]);
+            return (tokens.size() == 2 && tokens[0].type == Tok::Number) ||
+                   (tokens.size() == 3 && tokens[0].text == "-" && tokens[1].type == Tok::Number);
+        } catch (const Failure&) {
+            return false;
         }
     }
 
     const Statement& s_;
     const Input& input_;
+    const Context& context_;
     const Definitions& defs_;
-    const std::set<std::string>& functions_;
     Analysis& result_;
     Compiler c_;
     std::vector<NodePtr> sides_;
     std::vector<std::vector<NodePtr>> restrictions_;
 };
 
+Definition constantDefinition(double value) {
+    Definition def;
+    def.body.push_back(makeNumber(value));
+    return def;
+}
+
+// The values in a column. Empty cells are undefined.
+Definition columnDefinition(const Column& column, const std::set<std::string>& functions) {
+    Definition def;
+    NodePtr list = makeNode(Node::List);
+    for (std::size_t i = 0; i < usedRows(column); ++i) {
+        if (isBlank(column.cells[i])) {
+            list->kids.push_back(makeNumber(kNaN));
+            continue;
+        }
+        try {
+            const auto tokens = tokenize(column.cells[i]);
+            auto cell = parseList(Tokens(tokens).first(tokens.size() - 1), functions);
+            if (cell.size() != 1) fail("Unexpected ','");
+            list->kids.push_back(std::move(cell[0]));
+        } catch (const Failure& f) {
+            // Leave out just this one, which may still be being typed.
+            list->kids.push_back(makeNumber(kNaN));
+            if (def.warning.empty())
+                def.warning = "Row " + std::to_string(i + 1) + " of " + column.header + ": " + f.message;
+        }
+    }
+    def.body.push_back(std::move(list));
+    return def;
+}
+
 } // namespace
 
-std::vector<Analysis> analyze(std::span<const Input> lines) {
+bool isComputed(const Column& column) {
+    return !isBlank(column.header) && columnName(column.header).empty();
+}
+
+std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees) {
     std::vector<Statement> statements;
     bool definesTheta = false;
     for (const Input& line : lines) {
-        const Statement& s = statements.emplace_back(readStatement(line.text));
+        const Statement& s = statements.emplace_back(
+            line.columns.empty() ? readStatement(line.text) : Statement{});
         definesTheta |= s.defines == "theta";
     }
 
     std::set<std::string> functions, repeated;
     Definitions defs;
-    for (Statement& s : statements) {
+    auto define = [&](const std::string& name) {
+        if (!defs.try_emplace(name).second) repeated.insert(name);
+    };
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        Statement& s = statements[i];
+        for (const Column& column : lines[i].columns)
+            if (const std::string name = columnName(column.header); !name.empty()) define(name);
         if (s.defines == "r" && s.params.empty() && !definesTheta) {
             for (const Token& t : s.tokens) s.polar |= t.type == Tok::Name && t.text == "theta";
             if (s.polar) s.defines.clear();
         }
         if (s.defines.empty()) continue;
-        if (!defs.try_emplace(s.defines).second) repeated.insert(s.defines);
+        define(s.defines);
         if (!s.params.empty()) functions.insert(s.defines);
     }
-    for (const Statement& s : statements) {
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const Statement& s = statements[i];
+        for (const Column& column : lines[i].columns)
+            if (const std::string name = columnName(column.header); !name.empty())
+                defs[name] = columnDefinition(column, functions);
         if (s.defines.empty()) continue;
         Definition& def = defs[s.defines];
-        if (repeated.contains(s.defines)) {
-            def.error = "'" + s.defines + "' is defined more than once";
-            continue;
-        }
         def.params = s.params;
         try {
-            const auto rest = std::span(s.tokens).subspan(s.relations[0].index + 1);
+            const auto rest = Tokens(s.tokens).subspan(s.relations[0].index + 1);
             if (rest[0].type == Tok::End) fail("Nothing after '='");
-            def.body = Parser(rest, functions, def.params).parseList();
+            def.body = parseList(rest, functions, def.params);
         } catch (const Failure& f) {
             def.error = f.message;
         }
     }
+    for (const std::string& name : repeated)
+        defs[name].error = "'" + name + "' is defined more than once";
 
     std::vector<Analysis> results(lines.size());
-    for (std::size_t i = 0; i < lines.size(); ++i) {
-        const Statement& s = statements[i];
+    const Context context{defs, functions, degrees};
+    auto attempt = [&](std::size_t i, auto action) {
         Analysis& a = results[i];
         try {
-            if (!s.error.empty()) fail(s.error);
-            if (s.tokens.size() <= 1) continue;
-            StatementAnalyzer(s, lines[i], defs, functions, a).run();
+            action(a);
         } catch (const Failure& f) {
             Analysis failed;
             failed.kind = Kind::Error;
             failed.error = f.message;
             failed.missing = f.missing;
             failed.parameter = std::move(a.parameter);
+            failed.columns = std::move(a.columns);
             a = std::move(failed);
         }
+    };
+    // Regressions go first, because what they find can be used everywhere.
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const Statement& s = statements[i];
+        if (!s.error.empty() || s.relations.empty() || s.relations[0].text != "~") continue;
+        attempt(i, [&](Analysis& a) { StatementAnalyzer(s, lines[i], context, a).regression(); });
+        for (const auto& [name, value] : results[i].fitted)
+            defs.insert_or_assign(name, constantDefinition(value));
+    }
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const Statement& s = statements[i];
+        attempt(i, [&](Analysis& a) {
+            if (!s.error.empty()) fail(s.error);
+            if (a.kind != Kind::Empty) return; // a regression
+            if (lines[i].columns.empty() && isNote(lines[i].text)) a.kind = Kind::Note;
+            else if (!lines[i].columns.empty() || s.tokens.size() > 1)
+                StatementAnalyzer(s, lines[i], context, a).run();
+        });
     }
     return results;
 }
@@ -1247,13 +860,14 @@ std::vector<Analysis> analyze(const std::vector<std::string>& lines) {
     return analyze(inputs);
 }
 
-const char* defaultBound(const std::string& parameter, int which) {
-    return which == 0 ? "0" : parameter == "θ" ? "12pi" : "1"; // as in Desmos
+const char* defaultBound(const std::string& parameter, int which, bool degrees) {
+    if (which == 0) return "0";
+    return parameter != "θ" ? "1" : degrees ? "2160" : "12pi"; // as in Desmos
 }
 
 std::optional<double> parseConstant(const std::string& text) {
     const Analysis a = analyze(std::vector{text})[0];
-    if (a.kind != Kind::Value || !std::isfinite(a.value)) return std::nullopt;
+    if (a.kind != Kind::Value || a.isList || !std::isfinite(a.value)) return std::nullopt;
     return a.value;
 }
 

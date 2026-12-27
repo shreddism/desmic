@@ -85,6 +85,7 @@ App::App(Plotter& plotter, CurveRenderer& renderer, SDL_Window* window, std::fun
     : plotter_(plotter), renderer_(renderer), window_(window) {
     std::lock_guard lock(dialogMutex);
     dialogWake = std::move(wake);
+    loadPreferences();
 }
 
 // ---------------------------------------------------------------- documents
@@ -93,9 +94,7 @@ App::App(Plotter& plotter, CurveRenderer& renderer, SDL_Window* window, std::fun
 Document App::document(bool complete) const {
     Document d;
     d.rows.assign(rows_.begin(), rows_.end());
-    d.showGrid = showGrid_;
-    d.showMinorGrid = showMinorGrid_;
-    d.showNumbers = showNumbers_;
+    d.settings = settings_;
     if (complete) {
         d.file = path_;
         if (!reset_) d.view = Document::View{view_.cx, view_.cy, view_.unitsX, view_.unitsY};
@@ -114,9 +113,9 @@ void App::load(const Document& d) {
     }
     nextColor_ = rows_.size();
     if (rows_.empty()) addRow(0);
-    showGrid_ = d.showGrid;
-    showMinorGrid_ = d.showMinorGrid;
-    showNumbers_ = d.showNumbers;
+    settings_ = d.settings;
+    view_.logX = settings_.x.isLog;
+    view_.logY = settings_.y.isLog;
     reset_ = !d.view;
     if (d.view) setView(*d.view);
     drag_ = Drag::None;
@@ -127,7 +126,7 @@ void App::load(const Document& d) {
 
 bool App::isModified() const {
     const bool blank = std::all_of(rows_.begin(), rows_.end(),
-                                   [](const Row& r) { return r.input.text.empty(); });
+                                   [](const Row& r) { return r.input == Input{}; });
     if (blank && path_.empty()) return false;
     return writeDocument(document(false)) != savedContent_;
 }
@@ -180,6 +179,16 @@ void App::startWithExpressions(const std::vector<std::string>& expressions) {
     for (const std::string& e : expressions) addRow(rows_.size(), e);
     focus_ = int(rows_.size()) - 1;
     markSaved();
+}
+
+void App::loadPreferences() {
+    if (char* folder = SDL_GetPrefPath("", "desmic")) {
+        preferencesPath_ = std::string(folder) + "preferences";
+        SDL_free(folder);
+        if (const auto text = readFile(preferencesPath_)) preferences_ = readPreferences(*text);
+    }
+    writtenPreferences_ = writePreferences(preferences_);
+    applyTheme();
 }
 
 // ---------------------------------------------------------------- actions
@@ -310,6 +319,11 @@ void App::updateFiles() {
         title_ = std::move(title);
         SDL_SetWindowTitle(window_, title_.c_str());
     }
+
+    // Not while a color is being dragged.
+    if (!ImGui::IsAnyMouseDown() && !preferencesPath_.empty())
+        if (std::string now = writePreferences(preferences_); now != writtenPreferences_)
+            writeFile(preferencesPath_, writtenPreferences_ = std::move(now));
 
     if (!session_) return;
     // Save once nothing has changed for a moment.

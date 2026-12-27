@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "document.h"
+#include "formula.h"
 #include "history.h"
 #include "plot.h"
 
@@ -36,15 +37,15 @@ static const Program* programOf(const Analysis& a) {
 }
 static std::string describe(const Analysis& a) {
     if (a.kind == Kind::Curve) {
-        if (a.curve->parametric) return a.parameter == "θ" ? "polar" : "parametric";
-        std::string s = a.curve->region ? "region" : "";
+        if (!a.curve->parametric.empty()) return a.parameter == "θ" ? "polar" : "parametric";
+        std::string s = !a.curve->regions.empty() ? "region" : "";
         for (const Boundary& b : a.curve->boundaries) {
             s += b.type == Boundary::YofX ? " y(x)" : b.type == Boundary::XofY ? " x(y)" : " implicit";
             if (b.strict) s += "!";
         }
         return s.substr(s.starts_with(" "));
     }
-    const char* names[] = {"empty", "error", "definition", "variable", "value", "curve", "points"};
+    const char* names[] = {"empty", "error", "definition", "variable", "value", "curve", "points", "regression", "note"};
     return names[int(a.kind)];
 }
 static bool near(double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(1.0, std::fabs(b)); }
@@ -131,7 +132,7 @@ static void testExpressions() {
 
     for (const char* s : {"1+", "(1", "1)", "=3", "y=", "y=x=2", "sin", "sin()", "2..3", "1.2.3",
                           "b", "g(x)", "a=a+1", "f(x)=f(x-1)", "a=x", "3=3", "(1,2,3)",
-                          "(1,x)", "1+(1,2)", "[1,2]", "x<", "<x", "1<2", "1<x>2", "x=y<2", "x^2 {3}", "{x}", "{x>0", "x}", "x>0}", "(t,x)", "(t,t),(1,t)", "r=theta x", "y=theta", "y<x {x>q}", "#", "|x", "f(x,x)=x", "x+y", "a_", "é"})
+                          "(1,x)", "1+(1,2)", "[1,2", "[1,2]]", "[1...]", "[[1],2]", "[1,(1,2)]", "2[", "[1,2][", "[x...3]", "[1...10^9]", "sum n", "sum_{n=1} n", "int_0^1 x", "int_0^1 t dt dt+", "d/dx", "f'(x)", "1~2", "y~2", "y_1~", "a~b~c", "[n for n=3]", "x<", "<x", "1<2", "1<x>2", "x=y<2", "x^2 {3}", "{x}", "{x>0", "x}", "x>0}", "(t,x)", "(t,t),(1,t)", "r=theta x", "y=theta", "y<x {x>q}", "#", "|x", "f(x,x)=x", "x+y", "a_", "é"})
         error(s);
     error(std::string(100000, '(').c_str());
     error(("1" + std::string(100000, '+')).c_str());
@@ -177,15 +178,15 @@ static void testExpressions() {
     kind("r=2{θ<1}", "polar");
     kind("r=2", "variable");
     CHECK(one("(1,2){2<1}").points.empty(), "hidden point");
-    CHECK(withBounds("(t,t)", "", "").curve->parametric->to == 1, "default range");
-    CHECK(near(withBounds("r=theta", "-pi", "").curve->parametric->from, -std::numbers::pi), "typed range");
-    CHECK(near(one("r=theta").curve->parametric->to, 12 * std::numbers::pi), "polar range");
+    CHECK(withBounds("(t,t)", "", "").curve->parametric[0].to == 1, "default range");
+    CHECK(near(withBounds("r=theta", "-pi", "").curve->parametric[0].from, -std::numbers::pi), "typed range");
+    CHECK(near(one("r=theta").curve->parametric[0].to, 12 * std::numbers::pi), "polar range");
     for (const char* bad : {"x", "q", "2", "1/0", "(1,2)", "1+"}) {
         const Analysis b = withBounds("(t,t)", bad, "");
         CHECK(b.kind == Kind::Error && b.parameter == "t", "range from %s", bad);
     }
     const Input ranged[] = {{"(t,b)", {"", "2b"}}, {"b=3", {}}, {"t_1=1", {}}};
-    CHECK(analyze(ranged)[0].curve && analyze(ranged)[0].curve->parametric->to == 6, "range from variable");
+    CHECK(analyze(ranged)[0].curve && analyze(ranged)[0].curve->parametric[0].to == 6, "range from variable");
     CHECK(describe(analyze(std::vector<std::string>{"(t,1)", "t=2"})[0]) == "points", "t defined");
 
     // Definitions work in any order and combine.
@@ -312,8 +313,8 @@ static void testPoints() {
     is("r=A.x+theta", "polar");
     auto trace = [&](const char* s, double t, double x, double y) {
         const Analysis a = with(s)[0];
-        const bool ok = a.curve && a.curve->parametric;
-        CHECK(ok && near(a.curve->parametric->x(t, 0), x) && near(a.curve->parametric->y(t, 0), y),
+        const bool ok = a.curve && !a.curve->parametric.empty();
+        CHECK(ok && near(a.curve->parametric[0].x(t, 0), x) && near(a.curve->parametric[0].y(t, 0), y),
               "%s at %g isn't (%g, %g) %s", s, t, x, y, a.error.c_str());
     };
     trace("(1-t)A+tB", 0.5, 2.5, 0);
@@ -323,10 +324,10 @@ static void testPoints() {
     trace("m(f(t),C)", 1, 4.5, 1.5);
     trace("h(u)=(1-u)A+u B", 1, 4, -2);
     trace("(1-t)A+tB{x>2}", 0.5, 2.5, 0);
-    CHECK(std::isnan(with("(1-t)A+tB{x>2}")[0].curve->parametric->x(0.2, 0)), "restricted segment");
+    CHECK(std::isnan(with("(1-t)A+tB{x>2}")[0].curve->parametric[0].x(0.2, 0)), "restricted segment");
     const Input ranged[] = {{"h(u)=(u,u)", {"", "A.x+1"}}, {"A=(4,0)", {}}};
     const Analysis r = analyze(ranged)[0];
-    CHECK(r.parameter == "u" && r.curve && r.curve->parametric->to == 5, "range from a point");
+    CHECK(r.parameter == "u" && r.curve && r.curve->parametric[0].to == 5, "range from a point");
 
     // t as a variable moves a point along the curve instead.
     const auto moving = analyze(std::vector<std::string>{"P=(1-t)A+t B", "A=(0,0)", "B=(2,4)", "t=0.5"});
@@ -349,6 +350,305 @@ static void testPoints() {
     }
     const Analysis last = analyze(chain).back();
     CHECK(last.points.size() == 1 && last.points[0].y.value == 2, "chain of points");
+}
+
+// ------------------------------------------------------------ lists
+
+static void list(const char* s, std::vector<double> expected) {
+    const Analysis a = one(s);
+    bool same = a.isList && a.values.size() == expected.size();
+    for (std::size_t i = 0; same && i < expected.size(); ++i)
+        same = std::isnan(expected[i]) ? std::isnan(a.values[i]) : near(a.values[i], expected[i]);
+    std::string got;
+    for (double v : a.values) got += " " + std::to_string(v);
+    CHECK(same, "%s = [%s ] %s", s, got.c_str(), a.error.c_str());
+}
+
+static void testLists() {
+    list("[1,2,3]", {1, 2, 3});
+    list("[]", {});
+    list("[1...5]", {1, 2, 3, 4, 5});
+    list("[1,3...9]", {1, 3, 5, 7, 9});
+    list("[1, 2, ..., 5]", {1, 2, 3, 4, 5});
+    list("[0,0.1...0.3]", {0, 0.1, 0.2, 0.3});
+    list("[5...2]", {5, 4, 3, 2});
+    list("[1,2,3]^2+1", {2, 5, 10});
+    list("[1,2,3]+[10,20]", {11, 22});
+    list("2[1,2]", {2, 4});
+    list("sqrt([4,9])", {2, 3});
+    list("{[1,2,3]>1:5,0}", {0, 5, 5});
+    list("[5,6,7][[3,1]]", {7, 5});
+    list("[5,6,7][2...]", {6, 7});
+    list("[5,6,7][1...2]", {5, 6});
+    list("[5,6,7,8][[5,6,7,8]>6]", {7, 8});
+    list("[n^2 for n=[1...4]]", {1, 4, 9, 16});
+    list("[a+10b for a=[1,2],b=[3,4]]", {31, 32, 41, 42});
+    list("sort([3,1,2])", {1, 2, 3});
+    list("sort([10,20,30],[3,1,2])", {20, 30, 10});
+    list("unique([1,2,1,3])", {1, 2, 3});
+    list("join([1,2],3,[4])", {1, 2, 3, 4});
+    list("repeat([1,2],2)", {1, 2, 1, 2});
+    list("[(1,2),(3,4)].x", {1, 3});
+    list("max([1,5],3)", {3, 5});
+    list("[2,4].sort", {2, 4});
+    value("[5,6,7][2]", 6);
+    value("length([5,6,7])", 3);
+    value("[5,6,7].length", 3);
+    value("total([1...100])", 5050);
+    value("[1,2,3].total", 6);
+    value("mean([1,2,6])", 3);
+    value("mean(1,2,6)", 3);
+    value("median([3,1,2])", 2);
+    value("median([1,2,3,4])", 2.5);
+    value("quantile([1,2,3,4,5],0.25)", 2);
+    value("stdev([2,4,4,4,5,5,7,9])", std::sqrt(32.0 / 7));
+    value("stdevp([2,4,4,4,5,5,7,9])", 2);
+    value("var([1,2,3])", 1);
+    value("mad([1,2,3,6])", 1.5);
+    value("max([1,5,3])", 5);
+    value("min([1,5,3])", 1);
+    value("corr([1,2,3],[2,4,6])", 1);
+    value("cov([1,2,3],[2,4,6])", 2);
+    value("gcd(12,18)", 6);
+    value("lcm(4,6)", 12);
+    value("nCr(5,2)", 10);
+    value("nCr(60,30)", 118264581564861424.0);
+    value("nPr(5,2)", 20);
+    value("|[(3,4),(0,0)]|.max", 5);
+    value("(a^2 with a=3)", 9);
+    value("length([])", 0);
+    CHECK(std::isnan(one("[1,2][5]").value) && std::isnan(one("mean([])").value), "missing items");
+    at("[1,2,3][x]", 2, 2);
+    at("[1,2,3][x]", 2.7, 2);
+    at("total([1,2]x)", 3, 9);
+    at("mean([x,3])", 5, 4);
+
+    auto lines = [](std::vector<std::string> l) { return analyze(l); };
+    const auto r = lines({"y=L x", "L=[1,2,3]", "f(l)=l.total+l[1]", "f(L)", "(L,L^2)", "P=[(1,2),(3,4)]", "P+(1,0)",
+                          "y<L", "r=L+0theta", "(L t,t)", "x^2+y^2=L^2", "y=x^2{x>L}", "g(v)=v^2", "g(L)", "h(n)=[1...n]", "h(3)"});
+    for (std::size_t i = 0; i < r.size(); ++i) CHECK(r[i].kind != Kind::Error, "line %zu: %s", i, r[i].error.c_str());
+    CHECK(r[0].curve && r[0].curve->boundaries.size() == 3 && r[0].curve->boundaries[2].function(2, 0) == 6, "family of lines");
+    CHECK(r[1].isList && r[1].name == "L" && !r[1].slider, "list variable");
+    CHECK(r[3].value == 7, "function of a list");
+    CHECK(r[4].points.size() == 3 && r[4].points[2].y.value == 9, "points from lists");
+    CHECK(r[5].points.size() == 2 && r[5].points[1].x.isLiteral(), "points in a list can be moved");
+    CHECK(r[6].points.size() == 2 && r[6].points[0].x.value == 2 && !r[6].points[0].x.isLiteral(), "moved list");
+    CHECK(r[7].curve && r[7].curve->regions.size() == 3, "family of regions");
+    CHECK(r[8].curve && r[8].curve->parametric.size() == 3, "family of polar curves");
+    CHECK(r[9].curve && r[9].curve->parametric.size() == 3, "family of parametric curves");
+    CHECK(r[10].curve && r[10].curve->boundaries.size() == 3, "family of circles");
+    CHECK(r[11].curve && std::isnan(r[11].curve->boundaries[2].function(2.5, 0)) && r[11].curve->boundaries[1].function(2.5, 0) == 6.25, "family of restrictions");
+    CHECK(r[13].values == std::vector<double>({1, 4, 9}), "function of numbers takes lists");
+    CHECK(r[14].kind == Kind::Definition && r[15].values.size() == 3, "list of variable size");
+    const auto big = lines({"L=[1...10000]", "total(L^2)", "y=total(sin(x L[1...300]))"});
+    CHECK(near(big[1].value, 333383335000.0) && big[2].curve, "big lists %s", big[2].error.c_str());
+    CHECK(lines({"\"a note = [("})[0].kind == Kind::Note, "note");
+}
+
+// ------------------------------------------------------------ calculus
+
+static void testCalculus() {
+    const double pi = std::numbers::pi;
+    value("sum_{n=1}^{10} n^2", 385);
+    value("sum_{n=1}^10 n", 55);
+    value("sum_{n=1}^{3} n+1", 7);
+    value("sum_{n=1}^{100000} 1/n^2", 1.6449240668982262);
+    value("sum_{n=5}^{4} n", 0);
+    value("prod_{n=1}^{5} n", 120);
+    value("prod_{k=1}^{100} (1+1/k)", 101);
+    value("∑_{i=1}^{3} ∑_{j=1}^{i} j", 10);
+    value("sum_{i=1}^{100} sum_{j=1}^{i} j", 171700);
+    value("total([sum_{n=1}^{k} n for k=[1...3]])", 10);
+    CHECK(one("sum_{n=1}^{3} (n,1)").points.size() == 1, "sum of points");
+    at("sum_{n=1}^{x} n", 4, 10);
+    at("sum_{n=1}^{x} n", 4.5, 10);
+    at("sum_{n=0}^{60} x^n/n!", 1.5, std::exp(1.5));
+    at("prod_{n=1}^{3} (x-n)", 5, 24);
+
+    auto close = [](const char* s, double expected) {
+        const Analysis a = one(s);
+        CHECK(a.kind == Kind::Value && std::fabs(a.value - expected) <= 1e-8 * std::max(1.0, std::fabs(expected)),
+              "%s = %.15g, expected %.15g %s", s, a.value, expected, a.error.c_str());
+    };
+    close("int_0^1 x^2 dx", 1.0 / 3);
+    close("int_{0}^{pi} sin(t) dt", 2);
+    close("int_1^0 x dx", -0.5);
+    close("∫_0^1 x+1 dx", 1.5);
+    close("2 int_0^1 x dx + 1", 2);
+    close("int_{-infty}^{infty} e^(-x^2) dx", std::sqrt(pi));
+    close("int_0^∞ e^(-x) dx", 1);
+    close("int_{-∞}^0 e^x dx", 1);
+    close("int_0^1 1/sqrt(x) dx", 2);
+    close("int_{-1}^1 sin(x)/x dx", 1.8921661407343660);
+    close("int_0^100 sin(x)^2 dx", 50 - std::sin(200.0) / 4);
+    close("int_0^1 int_0^y x y dx dy", 0.125);
+    close("int_0^10 |x-pi| dx", (pi * pi + (10 - pi) * (10 - pi)) / 2);
+    close("int_{-1}^{1} e^(-1000x^2) dx", std::sqrt(pi / 1000));
+    close("int_0^100 sin(t^2) dt", 0.6314179218669337); // from its asymptotic series
+    close("int_0^1 x^(-0.9) dx", 10);
+    close("int_0^1 ln(x) dx", -1);
+    close("int_0^10 floor(x) dx", 45);
+    CHECK(std::isnan(one("int_0^infty 1/(1+x) dx").value) && std::isnan(one("int_0^1 1/x^2 dx").value), "divergent integrals");
+    CHECK(std::isnan(one("int_0^1 1/x dx").value), "integral that doesn't converge");
+    CHECK(std::isnan(one("int_{-1}^1 sqrt(x) dx").value), "integral of something undefined");
+    CHECK(std::fabs((*programOf(one("int_0^x cos(t) dt")))(1.2, 0) - std::sin(1.2)) < 1e-10, "integral with a variable limit");
+    CHECK(std::fabs((*programOf(one("int_0^1 x t dt")))(3, 0) - 1.5) < 1e-10, "integral with x inside");
+
+    // Derivatives against differences
+    for (const char* f : {"x^2", "x^3-2x", "sin(x)", "cos(x)", "tan(x)", "arcsin(x/3)", "arccos(x/3)", "arctan(x)", "sinh(x)",
+                          "cosh(x)", "tanh(x)", "arcsinh(x)", "arccosh(x+1)", "arctanh(x/3)", "e^x", "2^x", "x^x", "ln(x)",
+                          "log(x)", "log_2(x)", "sqrt(x)", "cbrt(x)", "x^(1/3)", "x^(2/3)", "1/x", "x/(1+x^2)", "|x-3|",
+                          "x!", "erf(x)", "max(x,x^2)", "min(x,x^2)", "mod(x,3)", "floor(x)", "{x<1:x^2,x^3}", "sec(x)", "coth(x)",
+                          "arctan(x,x^2+1)", "sum_{n=1}^{5} x^n", "sum_{n=1}^{60} sin(n x)/n^2", "prod_{n=1}^{50} (1+x/n^2)",
+                          "int_0^x sin(t^2) dt", "int_x^{x^2} cos(t x) dt", "d/dx x^4", "[1,2,3][2]x^2", "total([x,x^2])"}) {
+        const Analysis a = one(f), d = one("d/dx (" + std::string(f) + ")");
+        const Program *p = programOf(a), *q = programOf(d);
+        CHECK(p && (q || d.kind == Kind::Value), "%s: %s", f, d.error.c_str());
+        if (!p) continue;
+        for (double x : {0.7, 1.3, 2.2}) {
+            const double h = 1e-5, slope = ((*p)(x + h, 0) - (*p)(x - h, 0)) / (2 * h);
+            const double got = q ? (*q)(x, 0) : d.value;
+            CHECK(std::fabs(got - slope) < 2e-5 * std::max(1.0, std::fabs(slope)), "d/dx %s at %g = %.9g, expected %.9g", f, x, got, slope);
+        }
+    }
+    at("d^2/dx^2 x^4", 2, 48);
+    at("d/dx x^2+1", 3, 7);
+    at("3 d/dx x^2", 3, 18);
+    at("d/dx d/dx sin(x)", 1, -std::sin(1.0));
+    at("y=d/dx x^2/2", 3, 3);
+    const auto r = analyze(std::vector<std::string>{"f(x)=x^3", "f'(2)", "f''(2)", "y=f'(x)", "f'([1,2])", "g(t)=(t^2,t^3)", "g'(2)",
+                                                    "d/da a^2", "a=5", "c=f'(1)", "y=f(a)+f'(a)(x-a)", "F(x)=int_0^x f(t) dt", "F(2)", "F'(2)", "d/dy (x y)=y"});
+    for (std::size_t i = 0; i < r.size(); ++i) CHECK(r[i].kind != Kind::Error, "line %zu: %s", i, r[i].error.c_str());
+    CHECK(r[1].value == 12 && r[2].value == 12, "f'(2) = %g, f''(2) = %g", r[1].value, r[2].value);
+    CHECK(programOf(r[3]) && (*programOf(r[3]))(2, 0) == 12, "graph of f'");
+    CHECK(r[4].values == std::vector<double>({3, 12}), "f' of a list");
+    CHECK(r[6].points.size() == 1 && r[6].points[0].x.value == 4 && r[6].points[0].y.value == 12, "derivative of a point");
+    CHECK(r[7].value == 10, "derivative by a slider");
+    CHECK(near(r[12].value, 4) && near(r[13].value, 8), "derivative of an integral: %g %g", r[12].value, r[13].value);
+
+    const Input degrees[] = {{"sin(30)", {}, {}}, {"arctan(1)", {}, {}}, {"r=1+0theta", {}, {}}};
+    const auto d = analyze(degrees, true);
+    CHECK(near(d[0].value, 0.5) && near(d[1].value, 45), "degrees");
+    CHECK(d[2].curve && d[2].curve->parametric[0].to == 2160 && near(d[2].curve->parametric[0].y(90, 0), 1), "polar in degrees");
+}
+
+// ------------------------------------------------------------ tables and regressions
+
+static void testTables() {
+    Input table;
+    table.columns = {{"x_1", {"1", "2", "3", "4", ""}}, {"y_1", {"2.1", "-3.9", "k", "", " "}}, {"x_1^2", {}}, {"", {"5"}}};
+    std::vector<Input> in{table, {"k=6", {}, {}}, {"mean(y_1[1...2])", {}, {}}, {"x_1", {}, {}}};
+    auto r = analyze(in);
+    CHECK(r[0].kind == Kind::Points && r[0].points.size() == 7, "table has %zu points %s", r[0].points.size(), r[0].error.c_str());
+    if (r[0].points.size() == 7) {
+        const Point& p = r[0].points[1];
+        CHECK(p.y.value == -3.9 && p.y.column == 1 && p.y.row == 1 && p.x.row == 1, "point from cells");
+        CHECK(!r[0].points[2].y.isLiteral() && r[0].points[2].y.value == 6, "cell with an expression");
+        CHECK(r[0].points[6].column == 2 && r[0].points[6].y.value == 16 && !r[0].points[6].y.isLiteral(), "computed column");
+    }
+    CHECK(near(r[2].value, -0.9) && r[3].values.size() == 4, "column as a list");
+    in[0].columns[1].cells[0] = "1+";
+    CHECK(analyze(in)[0].points.size() == 6 && !analyze(in)[0].error.empty(), "a bad cell only hides its own point");
+    in[0].columns[1] = {"x_1", {"1"}};
+    CHECK(analyze(in)[0].kind == Kind::Error, "same name twice");
+
+    auto fitting = [](const char* xs, const char* ys, const char* model) {
+        return analyze(std::vector<std::string>{std::string("x_1=") + xs, std::string("y_1=") + ys, model, "y=m x+b"});
+    };
+    auto fitted = [](const Analysis& a, const char* name) {
+        for (const auto& [n, v] : a.fitted)
+            if (n == name) return v;
+        return double(NAN);
+    };
+    r = fitting("[1,2,3,4]", "[3,5,7,9]", "y_1~m x_1+b");
+    CHECK(near(fitted(r[2], "m"), 2) && near(fitted(r[2], "b"), 1) && near(r[2].rSquared, 1), "line: m = %.12g, b = %.12g, %s",
+          fitted(r[2], "m"), fitted(r[2], "b"), r[2].error.c_str());
+    CHECK(r[2].curve && near(r[2].curve->boundaries[0].function(10, 0), 21), "fitted line is drawn");
+    CHECK(r[3].curve && near((*programOf(r[3]))(10, 0), 21), "results can be used elsewhere");
+    r = fitting("[1,2,3,4,5]", "[2.2,2.8,3.6,4.5,5.1]", "y_1~m x_1+b");
+    CHECK(near(fitted(r[2], "m"), 0.75) && std::fabs(fitted(r[2], "b") - 1.39) < 1e-9 && std::fabs(r[2].rSquared - 0.995222930) < 1e-6,
+          "noisy line: %.12g %.12g %.12g", fitted(r[2], "m"), fitted(r[2], "b"), r[2].rSquared);
+    r = fitting("[0...10]", "3e^(-0.7[0...10])+0.5", "y_1~a e^(-c x_1)+b");
+    CHECK(std::fabs(fitted(r[2], "a") - 3) < 1e-5 && std::fabs(fitted(r[2], "c") - 0.7) < 1e-5, "exponential: %g %g", fitted(r[2], "a"), fitted(r[2], "c"));
+    r = fitting("[0,0.25...10]", "2sin(3[0,0.25...10]+1)", "y_1~a sin(k x_1+c)");
+    CHECK(near(r[2].rSquared, 1), "sine wave: R² = %g", r[2].rSquared);
+    r = fitting("[1,2,3]", "[1,4,9]", "y_1~a x_1^2+m x_1+b");
+    CHECK(std::fabs(fitted(r[2], "a") - 1) < 1e-8 && std::fabs(fitted(r[2], "b")) < 1e-7, "parabola");
+    CHECK(fitting("[1]", "[1]", "y_1~x_1")[2].kind == Kind::Error, "nothing to fit");
+    CHECK(analyze(std::vector<std::string>{"y_1~m x_1+b"})[0].kind == Kind::Error, "no data");
+}
+
+// ------------------------------------------------------------ formulas
+
+static void testFormulas() {
+    // Every character is half as wide as its size.
+    const MeasureText measure = [](std::string_view t, float size) {
+        return 0.5f * size * float(std::count_if(t.begin(), t.end(), [](char c) { return (c & 0xC0) != 0x80; }));
+    };
+    auto layout = [&](std::string_view s) { return layoutFormula(s, 20, measure); };
+    auto shows = [](const Formula& f, std::string_view text) {
+        return std::any_of(f.texts.begin(), f.texts.end(), [&](const auto& t) { return t.text == text; });
+    };
+
+    // Whatever is typed, every position needs a sensible place.
+    const std::string samples[] = {
+        "y = x^2 + 1/2x", "f(x)=(x+1)/(x^2-1)", "x^{2+1}_1 + a_{max}/b_1", "sum_{n=1}^{10} 1/n^2 + 3", "∑_{i=1}^3 i",
+        "int_{0}^{x} sin(t)/t dt + 1", "int_0^1 int_0^y x y dx dy/2", "d/dx x^2", "d^2/dx^{2} sin(x)/x", "sqrt(1+sqrt(x))/cbrt x",
+        "|x|/|x+1|", "y={x<0:-x/2, x>=1: x^2^2, 5}", "1/x{x>0}{x<5}", "L[1...3]+[1,2,...,9]", "[a/b for a=[1,2],b=L]",
+        "(1/2,3/4)", "((1/((2))))", "sin^{-1}(x) log_{2}(8) log_2 x", "y_1~m x_1+b", "f\"(x)/f'(x)", "a/b/c/d", "2 / -x / 3",
+        ")](}{)(", "/^_/^_", "x__^^!!", "((((", "sqrt", "sqrt(", "sqrt()", "x^()", "x^{ }", "1/( )", "#$ é π/θ", "  a  ", "",
+        "x^", "x_", "x_{", "x_{a", "1/", "sum", "sum_", "sum_{", "sum_{n=1}^", "int_", "int^3", "d/d", "d/dx", "|", "||", "|a|b|c|",
+        "(x+1 with x=3)", "\" a note 1/2", "nCr(5,2)/3!", "e^(-x^2/2)/sqrt(2pi)", "x<=3", "P.x/2", "a=-1/2", "1/x{x>0"};
+    for (const std::string& s : samples) {
+        for (std::size_t n = 0; n <= s.size(); ++n) {
+            const std::string text = s.substr(0, n);
+            const Formula f = layout(text);
+            bool fine = f.stops.size() == n + 1 && f.width >= 0 && f.stops.front().reachable && f.stops.back().reachable;
+            for (const auto& stop : f.stops)
+                fine &= std::isfinite(stop.x) && stop.x >= -0.01f && stop.x <= f.width + 0.01f && stop.top < stop.bottom &&
+                        stop.top >= -f.ascent - 4 && stop.bottom <= f.descent + 4;
+            for (const auto& part : f.fractions)
+                fine &= 0 <= part.topBegin && part.topBegin <= part.topEnd && part.topEnd < part.bottomBegin &&
+                        part.bottomBegin <= part.bottomEnd && part.bottomEnd <= int(n);
+            for (int i = 0; i <= int(n); ++i) {
+                const auto& stop = f.stops[std::size_t(i)];
+                if (!stop.reachable) continue;
+                // Clicking at a position gets there, or to another one in the same place.
+                const auto& hit = f.stops[std::size_t(f.nearestStop(stop.x, (stop.top + stop.bottom) / 2))];
+                fine &= std::fabs(hit.x - stop.x) < 1 && std::fabs(hit.bottom - stop.bottom) < 8;
+            }
+            CHECK(fine, "layout of '%s'", text.c_str());
+        }
+    }
+
+    Formula f = layout("(x+1)/(y-2)+3");
+    CHECK(f.fractions.size() == 1 && f.lines.size() == 1 && !shows(f, "("), "parentheses around parts of a fraction aren't shown");
+    CHECK(f.stops[2].bottom < f.stops[13].bottom && f.stops[8].bottom > f.stops[13].bottom, "top and bottom of a fraction");
+    CHECK(!f.stops[5].reachable && !f.stops[6].reachable && f.stops[7].reachable && f.stops[11].reachable, "hidden positions");
+    CHECK(f.reachable(5, 1) == 7 && f.reachable(6, -1) == 4, "moving across hidden positions");
+    CHECK(f.nearestStop(f.stops[4].x, f.fractions[0].bottomBegin, f.fractions[0].bottomEnd) == 10, "down to the bottom");
+    f = layout("1/2x+3");
+    CHECK(f.stops[4].bottom > f.stops[6].bottom, "implicit products stay together, as in the parser");
+    f = layout("1/x{x>0}");
+    CHECK(near(f.stops[6].bottom, f.stops[0].bottom) && f.stops[6].bottom < f.stops[3].bottom, "a restriction isn't part of the fraction");
+    f = layout("(1,2)/3");
+    CHECK(shows(f, "("), "points keep their parentheses");
+    f = layout("x^{12}+x^2");
+    CHECK(!shows(f, "{") && f.stops[3].bottom < f.stops[6].bottom && near(f.stops[6].bottom, f.stops[7].bottom), "powers");
+    f = layout("theta<=2pi");
+    CHECK(shows(f, "θ") && shows(f, "≤") && shows(f, "π") && !f.stops[3].reachable && f.stops[5].reachable, "symbols");
+    CHECK(layout("d/dx x^2").fractions.size() == 1 && shows(layout("d/dx x^2"), "x"), "derivative");
+    CHECK(layout("sum_{n=1}^{5} n/2").fractions.size() == 1 && shows(layout("sum_{n=1}^{5} n"), "∑"), "sum");
+    CHECK(layout("a/b/c").fractions.size() == 2 && layout("a/b/c").fractions[0].bottomBegin == 2, "inner fractions first");
+
+    // Deep nesting may look plain, but it has to be quick.
+    const auto start = std::chrono::steady_clock::now();
+    for (const char* part : {"(", "1/(", "x^(", "x^{", "sqrt(", "|(", "sum_{", "{x<", "((1/", "-", "1/", "^", "int_0^1 "}) {
+        std::string s;
+        while (s.size() < 1000) s += part;
+        CHECK(layout(s).stops.size() == s.size() + 1, "deep nesting");
+    }
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2), "deep nesting is slow");
 }
 
 static Geometry plotOf(const char* s, const View& v) {
@@ -416,6 +716,29 @@ static void testPlots() {
     for (const Segment& s : root.segments) lowest = std::min({lowest, double(s.ay), double(s.by)});
     CHECK(lowest < 0.05, "sqrt starts %g px above the axis", lowest);
 
+    // Logarithmic axes: powers are straight lines there.
+    View logs{1, 2, 0.01, 0.01, 1000, 800};
+    logs.logX = logs.logY = true;
+    for (const char* s : {"y=x^2", "y^3=x^6", "(10^(4t),10^(8t))", "y=x^2{x>0}"}) {
+        const Geometry g = plotOf(s, logs);
+        double off = 0, longest = 0;
+        for (const Segment& e : g.segments) {
+            const double lx = g.originX + e.ax * g.unitsX, ly = g.originY + e.ay * g.unitsY;
+            off = std::max(off, std::fabs(ly - 2 * lx) / 0.01);
+            longest += std::hypot(e.bx - e.ax, e.by - e.ay);
+        }
+        CHECK(longest > 400 && off < 0.1, "%s on log axes: %g px long, off by %g", s, longest, off);
+    }
+    logs.logY = false;
+    const Geometry half = plotOf("y=2log(x)", logs);
+    worst = 0;
+    for (const Segment& e : half.segments)
+        worst = std::max(worst, std::fabs(half.originY + e.ay * half.unitsY - 2 * (half.originX + e.ax * half.unitsX)) / 0.01);
+    CHECK(!half.segments.empty() && worst < 0.1, "one log axis is off by %g", worst);
+    const auto near100 = nearestOnLine(half, 100, 4, 5);
+    CHECK(near100 && std::fabs(near100->x - 100) < 0.1, "nearest point on a log axis");
+    CHECK(plotOf("y=-x", View{0, 0, 0.01, 0.01, 1000, 800, true, true}).segments.empty(), "no negative values on a log axis");
+
     // Deep zoom keeps precision.
     const View deep{1, 1, 1e-11, 1e-11, 1000, 800};
     const Geometry d = plotOf("x^2", deep);
@@ -454,6 +777,7 @@ static void testRegions() {
     covers("x^2<y<4", 32.0 / 3);
     covers("|x|+|y|<3", 18);
     covers("0<y<sqrt(x){x<4}", 16.0 / 3);
+    covers("[0,5]<y<[1,7]{0<x<2}", 6);
     covers("x y>1{0<x<3}{0<y<3}", 9 - 1 - std::log(9.0));
 
     // Edges only appear where the other conditions hold.
@@ -569,11 +893,14 @@ static void testHistory() {
 static void testDocuments() {
     Document d;
     d.view = Document::View{1.0 / 3, -2e-9, 0.02, 1e5};
-    d.showMinorGrid = false;
+    d.settings.showMinorGrid = false;
+    d.settings.polarGrid = d.settings.degrees = true;
+    d.settings.x = {false, true, " time (s)", "pi/2"};
+    d.settings.y.label = "h";
     d.file = "/tmp/a b\\c\nd.desmic";
     RowData r;
     r.input = {" y = \\x {x<1} ", {"-pi", "2 pi"}};
-    r.style = {{0.1f, 0.2f, 1 / 3.f}, 0.5f, 7, LineStyle::Dotted, 0.75f, 20, PointStyle::Cross, true, "p  q"};
+    r.style = {-1, {0.1f, 0.2f, 1 / 3.f}, 0.5f, 7, LineStyle::Dotted, 0.75f, 20, PointStyle::Cross, true, "p  q", true};
     r.visible = false;
     d.rows.push_back(r);
     d.rows.emplace_back();
@@ -581,6 +908,11 @@ static void testDocuments() {
     Slider& slider = d.rows.back().slider;
     slider.text[0] = "0", slider.text[1] = "2 pi", slider.text[2] = "";
     CHECK(!slider.applyText() && near(slider.max, 2 * std::numbers::pi), "slider bounds");
+    d.rows.emplace_back().input.columns = {{"x_1", {"1", "", " 2"}}, {"y_1", {}}, {"x_1^2", {}}, {"", {"\\"}}};
+    d.rows.back().moreStyles.resize(2);
+    d.rows.back().style.swatch = 3;
+    d.rows.back().moreStyles[1].swatch = 4;
+    d.rows.back().moreStyles[1].connect = true;
 
     std::string error;
     const std::string text = writeDocument(d);
@@ -588,9 +920,17 @@ static void testDocuments() {
     CHECK(back && writeDocument(*back) == text, "document changed:\n%s", text.c_str());
     if (!back) return;
     CHECK(back->file == d.file && back->view->cx == 1.0 / 3 && back->view->unitsY == 1e5, "document settings");
-    CHECK(back->rows.size() == 3 && back->rows[0].input.text == r.input.text, "row text");
+    CHECK(back->rows.size() == 4 && back->rows[0].input.text == r.input.text, "row text");
     CHECK(back->rows[0].style.color == r.style.color && back->rows[0].style.labelText == "p  q", "row style");
-    CHECK(back->rows[2].slider.max == slider.max && back->rows[2].slider.custom, "saved slider");
+    CHECK(back->rows[2].slider.max == 2 * std::numbers::pi && back->rows[2].slider.custom, "saved slider");
+    CHECK(back->settings == d.settings && back->rows[0].style == r.style, "settings");
+    CHECK(back->rows[3].input == d.rows[3].input && back->rows[3].moreStyles == d.rows[3].moreStyles && back->rows[3].style.swatch == 3, "table");
+
+    Preferences p;
+    p.theme = kDarkTheme;
+    p.theme.colors[5] = {0.1f, 0.2f, 0.3f};
+    p.plainInput = true;
+    CHECK(readPreferences(writePreferences(p)) == p && readPreferences("junk\ngrid 1") == Preferences{}, "preferences");
 
     for (const char* bad : {"", "\n", "hello", "desmic", "desmic x", "PNG\r\n", "desmic 2\nrow x"}) {
         error.clear();
@@ -598,10 +938,12 @@ static void testDocuments() {
     }
     const auto odd = readDocument("desmic 1\r\nview 0 0 -1 nan\r\nwhat 3\r\nrow x\r\n color 5 x\r\n width 999\r\n"
                                   " slider-min 5\r\n slider-max 1\r\n line zigzag\r\n color 2 0 0", error);
+    const auto old = readDocument("desmic 1\nrow x\n color 0.18 0.44 0.7", error);
+    CHECK(old && old->rows[0].style.swatch == 1, "colors from before there were themes");
     CHECK(odd && !odd->view && odd->rows.size() == 1, "tolerant reading");
     if (odd && odd->rows.size() == 1) {
         const RowData& o = odd->rows[0];
-        CHECK(o.input.text == "x" && o.style.lineWidth == 12 && o.style.color[0] == 1, "damaged row");
+        CHECK(o.input.text == "x" && o.style.lineWidth == 12 && o.style.swatch == -1 && o.style.color[0] == 1, "damaged row");
         CHECK(!o.slider.custom && o.slider.max == 10, "impossible slider");
     }
 }
@@ -612,7 +954,8 @@ static void benchmark() {
     for (const char* s : {"x^2", "sin(x)", "tan(x)", "sin(1/x)", "sin(1000x)", "x^2+y^2=25",
                           "sin(x)+cos(y)=0.5", "sin(x y)=cos(x)+y/3",
                           "y<sin(x)", "x^2+y^2<25", "sin(x y)>0.2", "(cos(20t),sin(31t))", "r=5sin(7theta/3)",
-                          "r=theta"}) {
+                          "r=theta", "y=[1...20]sin(x)", "int_0^x sin(t^2) dt", "sum_{n=1}^{200} sin(n x)/n", "d/dx (x^3 sin(x)/(1+x^2))",
+                          "int_0^1 e^(-t x y) dt=0.5"}) {
         const Analysis a = one(s);
         double best = 1e9;
         std::size_t n = 0;
@@ -629,6 +972,10 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--bench") return benchmark(), 0;
     testExpressions();
     testPoints();
+    testLists();
+    testCalculus();
+    testTables();
+    testFormulas();
     testPlots();
     testRegions();
     testDocuments();

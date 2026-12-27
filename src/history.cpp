@@ -20,7 +20,7 @@ bool same(const History::State& a, const History::State& b) {
         const bool sliders = s.custom == t.custom &&
                              (!s.custom || (s.min == t.min && s.max == t.max && s.step == t.step));
         return x.id == y.id && x.data.input == y.data.input && x.data.style == y.data.style &&
-               x.data.visible == y.data.visible && sliders;
+               x.data.moreStyles == y.data.moreStyles && x.data.visible == y.data.visible && sliders;
     });
 }
 
