@@ -1,6 +1,6 @@
 # desmic
 
-An offline graphing calculator in the spirit of Desmos, built to respond instantly.
+vibecoded graphing calculator because I didn't like that it was online only and dragging a point is slow
 
 ## Build
 
