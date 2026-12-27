@@ -1,0 +1,96 @@
+// Turns the text of the expression list into things that can be drawn.
+#pragma once
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "program.h"
+
+namespace desmic {
+
+// A line where something holds with equality: a graph, or the edge of an inequality.
+struct Boundary {
+    enum Type {
+        YofX,     // y = function(x), undefined where it isn't drawn
+        XofY,     // x = function(y), likewise
+        Implicit, // function(x, y) = 0
+    } type;
+    Program function;
+    std::optional<Program> domain{}; // Implicit only: drawn where this is >= 0
+    bool strict = false;             // excluded from the region it bounds
+    bool operator==(const Boundary&) const = default;
+};
+
+// (x(t), y(t)). Programs take the parameter as their x input.
+struct Parametric {
+    Program x, y;
+    double from, to;
+    bool operator==(const Parametric&) const = default;
+};
+
+struct Curve {
+    std::vector<Boundary> boundaries;
+    std::optional<Program> region{}; // filled where this is >= 0
+    std::optional<Parametric> parametric{};
+    bool operator==(const Curve&) const = default;
+};
+
+// One coordinate of a point, and what to change in order to move it.
+struct Coordinate {
+    double value = 0;
+    // A plain number, at text[begin, end) of its line. Empty if it isn't one.
+    std::size_t begin = 0, end = 0;
+    std::string variable{}; // set if the coordinate is just a variable's name
+
+    bool isLiteral() const { return end > begin; }
+};
+
+struct Point {
+    Coordinate x, y;
+};
+
+enum class Kind {
+    Empty,
+    Error,
+    Definition, // a function that isn't itself drawn, e.g. f(a, b) = ...
+    Variable,   // a = ...
+    Value,      // an expression without x or y
+    Curve,
+    Points,     // a list of them, or the definition of one, e.g. A = (1, 2)
+};
+
+struct Analysis {
+    Kind kind = Kind::Empty;
+    std::string error;
+    std::string missing;                // with Error: the undefined variable that caused it
+    std::shared_ptr<const Curve> curve; // set for Kind::Curve
+    std::vector<Point> points;
+    double value = 0;      // Variable and Value
+    bool slider = false;   // Variable set to a plain number
+    std::string name;      // of a Variable, or of a point that has one
+    std::string parameter; // "t", "θ" etc. if the line uses Input::bounds, even with an Error
+};
+
+struct Input {
+    std::string text;
+    std::string bounds[2]{}; // range of the parameter; empty means defaultBound()
+    bool operator==(const Input&) const = default;
+};
+
+// Lines can refer to each other's definitions in any order.
+std::vector<Analysis> analyze(std::span<const Input> lines);
+std::vector<Analysis> analyze(const std::vector<std::string>& lines);
+
+// Lower (0) or upper (1) bound used when none is given.
+const char* defaultBound(const std::string& parameter, int which);
+
+// The value of a constant expression such as "2.5" or "-pi/2".
+std::optional<double> parseConstant(const std::string& text);
+
+// Shortest decimal text (never scientific notation) that the parser reads back.
+std::string formatNumber(double value);
+
+} // namespace desmic
