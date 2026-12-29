@@ -749,13 +749,15 @@ static void testFormulas() {
     Formula f = layout("(x+1)/(y-2)+3");
     CHECK(f.fractions.size() == 1 && f.lines.size() == 1 && !shows(f, "("), "parentheses around parts of a fraction aren't shown");
     CHECK(f.stops[2].bottom < f.stops[13].bottom && f.stops[8].bottom > f.stops[13].bottom, "top and bottom of a fraction");
-    CHECK(!f.stops[5].reachable && !f.stops[6].reachable && f.stops[7].reachable && f.stops[11].reachable, "hidden positions");
+    CHECK(!f.stops[5].reachable && !f.stops[6].reachable && f.stops[7].reachable && !f.stops[11].reachable, "hidden positions");
+    CHECK(f.stopAt({0, -1}).bottom == f.stops[13].bottom && f.stopAt({11, 1}).bottom == f.stops[13].bottom && f.stopAt({11, 1}).x > f.stops[10].x, "beside a fraction");
+    CHECK(f.nearestStop(-5, 0).outside == -1 && layout("1/2").nearestStop(99, 0).outside == 1, "clicking beside a fraction");
     CHECK(f.reachable(5, 1) == 7 && f.reachable(6, -1) == 4, "moving across hidden positions");
     CHECK(f.nearestStop(f.stops[4].x, f.fractions[0].bottomBegin, f.fractions[0].bottomEnd) == 10, "down to the bottom");
     f = layout("1/2x+3");
     CHECK(f.stops[4].bottom > f.stops[6].bottom, "implicit products stay together, as in the parser");
     f = layout("1/x{x>0}");
-    CHECK(near(f.stops[6].bottom, f.stops[0].bottom) && f.stops[6].bottom < f.stops[3].bottom, "a restriction isn't part of the fraction");
+    CHECK(near(f.stops[6].bottom, f.stopAt({0, -1}).bottom) && f.stops[6].bottom < f.stops[3].bottom, "a restriction isn't part of the fraction");
     f = layout("(1,2)/3");
     CHECK(shows(f, "("), "points keep their parentheses");
     f = layout("x^{12}+x^2");
@@ -808,6 +810,8 @@ static std::string typed(std::string_view keys, std::string text = {}) {
         } else if (key == '^' || key == 'v') {
             if (key == 'v' || !openIndex(text, caret, ghosts))
                 caret = moveVertically(f, caret, key == '^').value_or(caret);
+        } else if (key == 'h') {
+            caret = inFront(f, 0);
         } else {
             const int direction = key == 'b' ? -1 : 1, next = caret.position + direction;
             if (!eraseSpecial(text, caret, ghosts, direction) && next >= 0 && next <= int(text.size()))
@@ -879,8 +883,8 @@ static void testFormulaEditing() {
         {"", "\"(x", "\"(x"}, {"", "((((", "(((())))"}, {"", "()", "()"}, {"", "(x\\>)+1", "(x)+1"},
         // They take in what follows, up to the end of what they're in.
         {"x+1", "\\<\\<\\<(", "(x+1)"}, {"x+1", "\\<\\<\\<(\\>)", "(x)+1"}, {"x+1", "\\<\\<\\<(\\>)y", "(x)y+1"},
-        {"[x+1,2]", "\\<\\<\\<\\<(", "[x+(1,2)]"}, {"x^{2n}+1", "\\<\\<\\<\\<(", "x^{2(n)}+1"}, {"1/x+2", "\\<\\<\\<(3", "1/(3x)+2"},
-        {"1/x+2", "\\<\\<\\<\\<\\<(", "(1/x+2)"}, {"2x/3", "\\<\\<\\<(", "2(x)/3"}, {"d/dx x^2", "\\<\\<\\<\\<(", "d/dx (x^2)"},
+        {"[x+1,2]", "\\<\\<\\<\\<(", "[x+(1,2)]"}, {"x^{2n}+1", "\\<\\<\\<\\<(", "x^{2(n)}+1"}, {"1/x+2", "\\<\\<\\v\\<(3", "1/(3x)+2"},
+        {"1/x+2", "\\<\\<\\<\\<\\<(", "(1/x+2)"}, {"2x/3", "\\<\\<(", "2(x)/3"}, {"d/dx x^2", "\\<\\<\\<\\<(", "d/dx (x^2)"},
         {"sqrt(x)+1", "\\<\\<\\<\\<(", "sqrt((x))+1"}, {"|x|+1", "\\<\\<\\<\\<\\<(", "(|x|+1)"},
         // Closing ones do the same towards the left.
         {"", "x+1)", "(x+1)"}, {"", "x+1)/2", "(x+1)/2"}, {"", "2x+1)\\<\\<\\<\\<(", "2(x+1)"}, {"", "1/x)", "(1/x)"}, {"f(x+1)", "\\<\\<\\<)", "f((x)+1)"},
@@ -889,14 +893,69 @@ static void testFormulaEditing() {
         {"", "(\\b", ""}, {"", "2(x\\<\\b", "2x"}, {"", "(x)\\b+1", "(x+1)"}, {"(x)+1", "\\<\\<\\b", "(x+1)"}, {"(x)+1", "\\<\\<\\b\\>\\>)", "(x+1)"},
         {"(x)+1", "\\<\\<\\b\\<\\b", "x+1"}, {"2(x+1)", "\\<\\<\\<\\<\\b", "(2x+1)"}, {"2(x+1)", "\\<\\<\\<\\<\\b\\>\\>\\>\\>\\b\\b", "2x+"},
         {"2(x+1)", "\\<\\<\\<\\<\\<\\d", "(2x+1)"}, {"(x)+1", "\\<\\<\\<\\d", "(x+1)"}, {"((x))3", "\\<\\<\\b", "((x))3"}, {"(x^2)3", "\\<\\b", "(x^{2}3)"},
-        {"", "(x\\>\\by", "(xy)"}, {"1/(x+1)", "\\by", "1/(x+1y)"}, {"1/(x+1)", "\\<\\<\\<\\<\\b", "1x+1"}, {"|x|+1", "\\<\\<\\b", "|x+1|"},
+        {"", "(x\\>\\by", "(xy)"}, {"1/(x+1)", "\\by", "1/(x+1y)"}, {"1/(x+1)", "\\b\\<\\<\\<\\b", "1x+1"}, {"|x|+1", "\\<\\<\\b", "|x+1|"},
         {"()", "\\<\\b", ""}, {"2()", "\\b\\b", "2"}, {"[(x),2]", "\\<\\<\\<\\b", "[(x,2)]"},
+        // Left and Right leave a fraction from either part, and enter the top.
+        {"1/2", "\\<3", "13/2"}, {"1/2", "\\<\\<3", "31/2"}, {"1/2", "\\h\\>3", "31/2"}, {"1/2", "\\h\\>\\>\\>+3", "1/2+3"}, {"1/2", "\\v\\<\\<+", "+1/2"},
+        {"(x+1)/(x-1)", "\\<2", "(x+12)/(x-1)"}, {"(x+1)/(x-1)", "\\<\\>+2", "(x+1)/(x-1)+2"}, {"(x+1)/(x-1)", "\\h\\>2", "(2x+1)/(x-1)"},
+        {"(x+1)/(x-1)", "\\v\\>+2", "(x+1)/(x-1)+2"}, {"1/x+2", "\\<\\<\\<\\<\\<y=", "y=1/x+2"}, {"1/x^2", "\\v\\^\\>3", "1/x^{2}3"}, {"1/x^2", "\\v\\^\\>\\>+3", "1/x^2+3"},
+        {"x^{1/2}", "\\<x", "x^{1/2*x}"}, {"x^{1/2}", "\\<\\>\\>+3", "x^{1/2}+3"}, {"1/2/3", "\\<\\>\\>+x", "1/2/3+x"}, {"d/dx x^2", "\\h\\>\\>\\>\\>3", "d/dx 3x^2"},
+        {"y=(x)/2", "\\h\\>\\>3", "y=3*(x)/2"}, {"y=(x)/2", "\\h\\>\\>\\>3", "y=(3x)/2"}, {"(1)/(2)+3", "\\<\\<x", "(1)/(2)*x+3"}, {"(1)/(2)+3", "\\<\\<\\<x", "(1x)/(2)+3"},
+        // Up and Down go to either part from there.
+        {"1/2", "\\v3", "1/23"}, {"1/2", "\\h\\v3", "1/32"}, {"1/2", "\\h\\^3", "31/2"}, {"(1)/(2)", "\\h\\v3", "(1)/(32)"},
+        // What's typed outside stays outside.
+        {"", "1/2\\>x", "1/2*x"}, {"", "1/2\\>(x)+1", "1/2*(x)+1"}, {"", "1/2\\>=y", "1/2=y"}, {"", "1/2\\> x", "1/2*x"}, {"", "1/2\\>/3", "1/2/3"},
+        {"", "1/2\\>^2", "(1/2)^{2}"}, {"1/2", "!", "(1/2)!"}, {"1/2", "{x>0}", "1/2{x>0}"}, {"[1/2]", "\\<,3", "[1/2,3]"}, {"(1)/(2)", "x", "(1)/(2)*x"},
+        {"1/2/3", "\\<x", "(1/2*x)/3"}, {"1/2/3", "\\h\\>2+", "(2+1/2)/3"}, {"1/sum_{n=1}^{5}n", "x", "1/(sum_{n=1}^{5}n)*x"},
+        {"", "int_0^1\\> 1/2\\>dx", "int_{0}^{1} 1/2 dx"}, {"[n/2]", "\\<for", "[n/2 for]"}, {"d/dx", "x^2", "d/dxx^{2}"},
+        {"1/2", "\\h3", "3*1/2"}, {"1/2", "\\h34\\b\\b", "1/2"}, {"1/2", "\\hy=3", "y=3*1/2"}, {"y=1/2", "\\<\\<\\<\\bz", "yz*1/2"}, {"1/2", "\\h(", "(1/2)"},
+        {"1/2", "\\hsin", "sin(1/2)"}, {"1/2", "\\hsinh(3", "sinh(3*1/2)"}, {"1/2", "\\hsqrt3", "sqrt(3)*1/2"}, {"1/2", "\\hf(", "f(1/2)"}, {"1/2", "\\hx^2", "x^{2}*1/2"},
+        {"n/2", "\\hsum_n=1\\>^5\\>3", "sum_{n=1}^{5}3*n/2"}, {"1/2", "\\hd/dx", "d/dx1/2"}, {"1/2", "\\h3/4", "3/4*1/2"},
+        // Typed out as text, they still mean the same.
+        {"", "1/2x", "1/2x"}, {"", "1/(x+1)y", "1/(x+1)y"}, {"", "1/2 x", "1/2 x"}, {"", "(x+1)/(x-1)+2", "(x+1)/(x-1)+2"},
+        // Erasing beside a fraction goes into it.
+        {"1/2", "\\b3", "1/23"}, {"1/2", "\\h\\d3", "31/2"}, {"y=1/2", "\\<\\<\\b\\b", "y*1/2"}, {"1/2+3", "\\b\\b*4", "1/2*4"},
+        // Without what was in between, things still stay outside.
+        {"1/2+x", "\\<\\by", "1/2*y*x"}, {"1/2*x", "\\<\\b", "1/2x"}, {"2+1/2", "\\<\\<\\<\\b3", "23*1/2"}, {"1/2+x", "\\<\\<\\d", "1/2*x"}, {"1/2+", "\\b", "1/2"},
         // Existing ones are used, rather than a second one.
         {"x^{2}", "^3", "x^{23}"}, {"x^2", "^3", "x^{23}"},
     };
     for (const Case& c : cases) {
         const std::string result = typed(c.keys, c.start);
         CHECK(result == c.expected, "'%s' after '%s' gives '%s' instead of '%s'", c.keys, c.start, result.c_str(), c.expected);
+    }
+
+    // Holding Left or Right gets everywhere from one end to the other, without repeating a place.
+    for (const char* s : {"1/2", "(x+1)/(x-1)+3", "1/2/3", "(a)/b/c", "1/(2/3)", "x^{1/2}/y^2", "1/x^2", "1/sum_{n=1}^{5}n/2", "int_0^x1/2 dx",
+                          "sqrt(1/2)/(1+1/(1+x))", "d/dx x/2", "1/", "/2", "1/ 2 + 3", "y=[1/2,3/4]", "(1/2)^2", "a/-b"}) {
+        const Formula f = structureOf(s);
+        for (const int direction : {1, -1}) {
+            const Caret first = inFront(f, 0), last = outermost(f, int(f.stops.size()) - 1);
+            const Caret goal = direction > 0 ? last : first;
+            Caret caret = direction > 0 ? first : last;
+            float x = f.stopAt(caret).x;
+            bool forward = true;
+            std::size_t beside = 0; // both sides of each fraction
+            int moves = 0;
+            for (; moves < 60 && (caret.position != goal.position || caret.outside != goal.outside); ++moves) {
+                beside += caret.outside < 0 || caret.outside > int(f.endingAt(caret.position).size());
+                caret = moveSideways(f, caret, direction);
+                const float next = f.stopAt(caret).x;
+                forward &= (next - x) * float(direction) >= -0.01f;
+                x = next;
+            }
+            CHECK(moves < 60, "%s gets stuck at %d, %d in '%s'", direction > 0 ? "Right" : "Left", caret.position, caret.outside, s);
+            beside += caret.outside < 0 || caret.outside > int(f.endingAt(caret.position).size());
+            std::size_t expected = 0; // those at the bottom of another one are passed by
+            for (const auto& p : f.fractions)
+                expected += std::none_of(f.fractions.begin(), f.fractions.end(), [&](const auto& q) {
+                    return &p != &q && p.start >= q.bottomBegin && p.end <= q.end;
+                }) && f.endingAt(p.start).empty() ? 2 : 0;
+            if (std::string_view(s) != "int_0^x1/2 dx")
+                CHECK(beside == expected, "%zu places beside fractions in '%s', expected %zu", beside, s, expected);
+            if (std::string_view(s).find("sum") == std::string_view::npos && std::string_view(s).find("int") == std::string_view::npos)
+                CHECK(forward, "%s goes back in '%s'", direction > 0 ? "Right" : "Left", s);
+        }
     }
 
     CHECK(one("x^{}").error == "Expression is incomplete" && one("x^{2+}").error == "Expression is incomplete", "unfinished powers");

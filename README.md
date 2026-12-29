@@ -71,6 +71,11 @@ work as in Desmos: Up and Down go into the superscript or subscript next to the 
 out of it, and between the top and bottom of a fraction. Backspace after a superscript goes
 into it.
 
+Left and Right leave a fraction from either of its parts, so there's no need to go through the
+bottom to get past it, and they enter it at the top. Up and Down go between the two. What you
+type next to a fraction stays out of it. If that multiplies it, a `*` appears in between: type
+`1/2`, Right, `x` for `1/2*x`, since `1/2x` is `1/(2x)`.
+
 Brackets come in pairs, as in Desmos: type `(`, `[`, `{` or `|`, and the closing one appears
 at the end of the expression, or of the part of it that you're in. It's faint until you
 type it, which puts it where the cursor is, or type something after it. A closing one without

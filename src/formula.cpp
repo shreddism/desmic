@@ -22,7 +22,10 @@ struct Box : Formula {
         for (auto& s : b.shapes) s.x += dx, s.y += dy, shapes.push_back(s);
         for (auto& [i, s] : b.places)
             places.push_back({i, {s.x + dx, s.top + dy, s.bottom + dy, s.reachable}});
-        fractions.insert(fractions.end(), b.fractions.begin(), b.fractions.end());
+        for (Fraction& f : b.fractions) {
+            for (Stop* s : {&f.before, &f.after, &f.first, &f.last}) s->x += dx, s->top += dy, s->bottom += dy;
+            fractions.push_back(f);
+        }
         brackets.insert(brackets.end(), b.brackets.begin(), b.brackets.end());
         for (Script& s : b.scripts) {
             s.after.x += dx, s.after.top += dy, s.after.bottom += dy;
@@ -342,13 +345,15 @@ private:
         const bool bareBottom = piece.bare.has_value();
         Box below = std::move(bareBottom ? *piece.bare : piece.box);
         const int last = previousEnd();
+        Formula::Stop first = stop(0, small, !bareTop), final = stop(below.width, small, !bareBottom);
         const int bottomBegin = bareBottom ? below.places.front().first : slash + 1;
 
         const float width = std::max(above.width, below.width) + 2 * side;
         const float topX = (width - above.width) / 2, bottomX = (width - below.width) / 2;
         const float topY = -axis - margin - above.descent, bottomY = -axis + margin + below.ascent;
+        first.x += topX, first.top += topY, first.bottom += topY;
+        final.x += bottomX, final.top += bottomY, final.bottom += bottomY;
         Box b;
-        if (bareTop) b.places.push_back({start, stop(0, size)});
         hide(above, slash, slash + 1, above.width, small);
         b.include(std::move(above), topX, topY);
         if (bareBottom) {
@@ -361,7 +366,8 @@ private:
         b.width = width + 0.06f * size;
         b.places.push_back({last, stop(b.width, size)});
         b.fractions.push_back({start + bareTop, end - bareTop, bottomBegin, last - bareBottom, bareTop,
-                               bareBottom, isDerivative});
+                               bareBottom, isDerivative, start, last, stop(0, size),
+                               stop(b.width, size), first, final});
         return b;
     }
 
@@ -821,6 +827,11 @@ Formula layoutFormula(std::string_view text, float size, const MeasureText& meas
             f.stops[std::size_t(i)] = s;
     for (std::size_t i = 1; i < known.size(); ++i)
         if (!known[i]) f.stops[i] = f.stops[i - 1], f.stops[i].reachable = false;
+    // Where a fraction starts or ends, these are inside of it. The innermost one counts.
+    for (auto part = f.fractions.rbegin(); part != f.fractions.rend(); ++part) {
+        if (f.endingAt(part->start).empty()) f.stops[std::size_t(part->start)] = part->first;
+        if (part->bottomHidden) f.stops[std::size_t(part->end)] = part->last;
+    }
     // There's always a way to get to the ends.
     f.stops.front().reachable = f.stops.back().reachable = true;
     return f;
@@ -839,8 +850,11 @@ Caret Formula::nearestStop(float x, float y) const {
     };
     for (int i = 0; i < int(stops.size()); ++i) {
         consider(stops[std::size_t(i)], {i});
-        const std::vector<const Script*> ending = endingAt(i);
-        for (std::size_t n = 0; n < ending.size(); ++n) consider(ending[n]->after, {i, int(n) + 1});
+        int level = 0;
+        for (const Script* s : endingAt(i)) consider(s->after, {i, ++level});
+        for (const Fraction* f : fractionsTo(i)) consider(f->after, {i, ++level});
+        level = 0;
+        for (const Fraction* f : fractionsFrom(i)) consider(f->before, {i, --level});
     }
     return best;
 }
@@ -848,7 +862,13 @@ Caret Formula::nearestStop(float x, float y) const {
 const Formula::Stop& Formula::stopAt(Caret caret) const {
     if (caret.outside > 0) {
         const std::vector<const Script*> ending = endingAt(caret.position);
-        if (caret.outside <= int(ending.size())) return ending[std::size_t(caret.outside) - 1]->after;
+        const std::size_t n = std::size_t(caret.outside) - 1;
+        if (n < ending.size()) return ending[n]->after;
+        const std::vector<const Fraction*> parts = fractionsTo(caret.position);
+        if (n - ending.size() < parts.size()) return parts[n - ending.size()]->after;
+    } else if (caret.outside < 0) {
+        const std::vector<const Fraction*> parts = fractionsFrom(caret.position);
+        if (std::size_t(-caret.outside) <= parts.size()) return parts[std::size_t(-caret.outside) - 1]->before;
     }
     return stops[std::size_t(std::clamp(caret.position, 0, int(stops.size()) - 1))];
 }
@@ -857,6 +877,22 @@ std::vector<const Formula::Script*> Formula::endingAt(int position) const {
     std::vector<const Script*> result;
     for (const Script& s : scripts)
         if (!s.braces && s.begin < s.end && s.end == position && s.after.reachable) result.push_back(&s);
+    return result;
+}
+
+std::vector<const Formula::Fraction*> Formula::fractionsFrom(int position) const {
+    std::vector<const Fraction*> result;
+    // What ends there comes before them, as in int_0^x1/2 dx.
+    if (!endingAt(position).empty()) return result;
+    for (const Fraction& f : fractions)
+        if (f.start == position) result.push_back(&f);
+    return result;
+}
+
+std::vector<const Formula::Fraction*> Formula::fractionsTo(int position) const {
+    std::vector<const Fraction*> result;
+    for (const Fraction& f : fractions)
+        if (f.end == position) result.push_back(&f);
     return result;
 }
 
@@ -872,7 +908,11 @@ int Formula::nearestStop(float x, int begin, int end) const {
 
 int Formula::reachable(int position, int direction) const {
     int i = std::clamp(position, 0, int(stops.size()) - 1);
-    while (!stops[std::size_t(i)].reachable && i > 0 && i + 1 < int(stops.size())) i += direction;
+    // Beside a fraction there's a place even if the one inside, next to a hidden (, doesn't count.
+    auto skips = [&] {
+        return !stops[std::size_t(i)].reachable && fractionsFrom(i).empty() && fractionsTo(i).empty();
+    };
+    while (i > 0 && i + 1 < int(stops.size()) && skips()) i += direction;
     return i;
 }
 

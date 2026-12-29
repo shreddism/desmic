@@ -15,6 +15,8 @@ namespace desmic {
 // text like any other, but until something is typed after them, typing one moves them there.
 using Ghosts = std::vector<int>;
 
+// Next to a fraction, a * keeps what's typed out of it, as 1/2x would mean 1/(2x).
+//
 // Types one character. ^ and _ open a script, which takes in what follows until the caret
 // leaves it, or until something that can't belong to it, such as + at the end of a power.
 // The last letter of sqrt, cbrt or root opens a radical. Brackets come in pairs: the other one
@@ -42,8 +44,9 @@ std::optional<Caret> moveVertically(const Formula& formula, Caret caret, bool up
 // Up at the start of a radical without an index that can be edited: makes it root(3, x), or
 // root(, x) for a square root. Returns false, and does nothing, if the caret isn't there.
 bool openIndex(std::string& text, Caret& caret, Ghosts& ghosts);
-// After everything that ends at a position
+// After everything that ends at a position, and before everything that starts there
 Caret outermost(const Formula& formula, int position);
+Caret inFront(const Formula& formula, int position);
 // Just the structure of a formula, for text that isn't shown yet
 Formula structureOf(std::string_view text);
 

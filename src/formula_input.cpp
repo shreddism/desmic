@@ -179,9 +179,11 @@ int onEdit(ImGuiInputTextCallbackData* data) {
         caret = moveSideways(*hook.formula, before, rightKey ? 1 : -1);
     } else if (now != before.position) {
         now = hook.formula->reachable(now, now > before.position ? 1 : -1);
-        caret = rightKey ? Caret{now} : outermost(*hook.formula, now);
+        caret = rightKey || ImGui::IsKeyPressed(ImGuiKey_Home) ? inFront(*hook.formula, now)
+                                                               : outermost(*hook.formula, now);
     } else {
         if (ImGui::IsKeyPressed(ImGuiKey_End)) caret = outermost(*hook.formula, now);
+        if (ImGui::IsKeyPressed(ImGuiKey_Home)) caret = inFront(*hook.formula, now);
         return result;
     }
     if (data->CursorPos == caret.position) return result;
@@ -331,7 +333,7 @@ bool App::formulaInput(const char* label, std::string* text, ImGuiInputTextFlags
         const auto [a, b] = wholeScripts(f, std::min(start, end), std::max(start, end));
         const ImU32 color = ImGui::GetColorU32(ImGuiCol_TextSelectedBg);
         for (int i = a; i < b; ++i) {
-            const Formula::Stop &from = f.stops[std::size_t(i)], &to = f.stops[std::size_t(i) + 1];
+            const Formula::Stop &from = f.stopAt(outermost(f, i)), &to = f.stopAt(inFront(f, i + 1));
             // Not where the text jumps to another line, such as below a fraction.
             if (to.x <= from.x || std::fabs(to.bottom - from.bottom) > size * 0.3f) continue;
             dl->AddRectFilled({origin.x + from.x, origin.y + std::min(from.top, to.top)},

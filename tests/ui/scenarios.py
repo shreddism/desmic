@@ -262,7 +262,7 @@ def parameter(app):
 def formulas(app):
     """Editing inside fractions, roots and integrals."""
     app.type("y=(x+1)/(x-2)")
-    app.key("Left", "Up")  # into the bottom, then to the top
+    app.key("Up")  # from the end of the bottom
     app.type("7")
     app.expect_rows("y=(x+17)/(x-2)")
     app.key("Down")
@@ -343,6 +343,44 @@ def scripts(app):
     app.shot()
 
 
+@scenario()
+def fractions(app):
+    """Left and Right going past fractions, and typing next to them."""
+    app.type("1/2")
+    app.key("Right")
+    app.shot()
+    app.type("x")
+    app.expect_rows("1/2*x")
+    app.shot()
+    app.key("Left", "Left", "Left")  # to the end of the top
+    app.type("0")
+    app.key("Right")
+    app.type("+3")
+    app.expect_rows("10/2+3*x")
+    app.key("Home")
+    app.shot()
+    app.type("y=")
+    app.expect_rows("y=10/2+3*x")
+    app.key("Right", "Left")  # in and out again
+    app.type("4")
+    app.expect_rows("y=4*10/2+3*x")
+    app.shot()
+    app.ctrl("a")
+    app.key("BackSpace")
+    app.type("(x+1)/(x-1)")
+    app.key("Up", "Right")
+    app.type("sin x")
+    app.expect_rows("(x+1)/(x-1)*sin x")
+    app.shot()
+    app.ctrl("a")
+    app.key("BackSpace")
+    app.type("7/8")
+    app.click(250, 60)  # to the right of it
+    app.type("y")
+    app.expect_rows("7/8*y")
+    app.shot()
+
+
 @scenario("y=x")
 def radicals(app):
     """Typing in radicals, and changing which root they are."""
@@ -373,7 +411,7 @@ def radicals(app):
     app.type("=y")
     app.expect_rows("y=x", "1/root(4,x^{2})=y")
     app.shot()
-    app.key("Home", "Up")  # nothing to go to here but the row above
+    app.key("Home", "Up", "Up")  # to the top of the fraction, then the row above
     app.type("3")
     app.expect("the row above", lambda: "3" in app.rows()[0], True)
 

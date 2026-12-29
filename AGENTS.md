@@ -120,6 +120,9 @@ In the interface:
   Typed characters and anything near a superscript or subscript go through `formula_edit`.
 - `x^2` ends at the same place in the text as its exponent, so a position isn't enough to
   say where the caret is: `Caret::outside` tells. Braces are added once they're needed.
+- The same goes for fractions: `1/2` starts and ends where its parts do. `Caret::outside` counts
+  the scripts and then the fractions that the caret has left there, and is negative in front of
+  a fraction. `prepareNextTo` adds the `*` or parentheses that keep typed text out of it.
 - The parts of a radical are `Formula::Script`s too, with parentheses for braces, because the
   caret treats them alike. In `sqrt x`, from a file, the parentheses are added when needed.
   `formula_edit` turns `cbrt` into `root(3, ...)` as it's typed; the parser takes either.

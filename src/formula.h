@@ -8,8 +8,9 @@
 
 namespace desmic {
 
-// A place for the caret. Scripts without braces, as in x^2, end at the same place in the text
-// as what's around them. `outside` counts how many of those the caret has left.
+// A place for the caret. Scripts without braces, as in x^2, and fractions end at the same place
+// in the text as what's around them. `outside` counts how many of those the caret has left, from
+// the inside out. Fractions also start at the same place, and it's negative in front of them.
 struct Caret {
     int position = 0;
     int outside = 0;
@@ -42,6 +43,9 @@ struct Formula {
         int topBegin, topEnd, bottomBegin, bottomEnd;
         bool topHidden = false, bottomHidden = false; // whether it has parentheses that don't show
         bool derivative = false;                      // d/dx
+        int start = 0, end = 0; // of all of it, with its parentheses
+        Stop before, after;     // just outside
+        Stop first, last;       // at the start of the top and the end of the bottom
     };
     // A pair of ( ), [ ], { } or | |, but not the ones that belong to scripts
     struct Bracket {
@@ -76,6 +80,9 @@ struct Formula {
     const Stop& stopAt(Caret caret) const;
     // Scripts without braces, but not empty ones, that the caret can leave there, from the inside out
     std::vector<const Script*> endingAt(int position) const;
+    // Fractions that start or end there, from the inside out
+    std::vector<const Fraction*> fractionsFrom(int position) const;
+    std::vector<const Fraction*> fractionsTo(int position) const;
     // The nearest one in a part of the text.
     int nearestStop(float x, int begin, int end) const;
     // Moves on if `position` isn't reachable. `direction` is 1 or -1.

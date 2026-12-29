@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <initializer_list>
 #include <tuple>
 
 #include "parser.h"
@@ -11,6 +12,7 @@ namespace {
 
 using Script = Formula::Script;
 using Bracket = Formula::Bracket;
+using Fraction = Formula::Fraction;
 
 bool isLow(const Script& s) {
     return s.kind == Script::Subscript || s.kind == Script::LogBase || s.kind == Script::LowerLimit;
@@ -55,7 +57,9 @@ int endingInside(const Formula& f, const Script& s) {
     return int(std::find(ending.begin(), ending.end(), &s) - ending.begin());
 }
 
-Caret atEnd(const Formula& f, const Script& s) { return {s.end, endingInside(f, s)}; }
+Caret atEnd(const Formula& f, const Script& s) {
+    return s.braces ? outermost(f, s.end) : Caret{s.end, endingInside(f, s)};
+}
 
 // The closing braces of other scripts right before the end of `s`
 int bracesBefore(const Formula& f, const Script& s) {
@@ -102,10 +106,56 @@ const Script* scriptBefore(const Formula& f, Caret caret) {
 }
 
 const Script* scriptAfter(const Formula& f, Caret caret) {
+    if (caret.outside < 0) return nullptr;
     for (const Script& s : f.scripts)
         if (s.mark == caret.position && s.closed) return &s;
     return nullptr;
 }
+
+// ---------------------------------------------------------------- fractions
+
+// How many of the things that end there are scripts. Fractions come after those.
+int scriptsTo(const Formula& f, int position) { return int(f.endingAt(position).size()); }
+
+// The fraction that the caret is right after, or right in front of
+const Fraction* fractionBefore(const Formula& f, Caret caret) {
+    const int n = caret.outside - scriptsTo(f, caret.position) - 1;
+    const std::vector<const Fraction*> parts = f.fractionsTo(caret.position);
+    return caret.outside > 0 && n >= 0 && n < int(parts.size()) ? parts[std::size_t(n)] : nullptr;
+}
+const Fraction* fractionAfter(const Formula& f, Caret caret) {
+    const std::vector<const Fraction*> parts = f.fractionsFrom(caret.position);
+    const int n = -caret.outside - 1;
+    return n >= 0 && n < int(parts.size()) ? parts[std::size_t(n)] : nullptr;
+}
+
+int indexIn(const std::vector<const Fraction*>& parts, const Fraction& part) {
+    return int(std::find(parts.begin(), parts.end(), &part) - parts.begin());
+}
+Caret after(const Formula& f, const Fraction& part) {
+    return {part.end, scriptsTo(f, part.end) + indexIn(f.fractionsTo(part.end), part) + 1};
+}
+Caret before(const Formula& f, const Fraction& part) {
+    return {part.start, -indexIn(f.fractionsFrom(part.start), part) - 1};
+}
+Caret atTopStart(const Formula& f, const Fraction& part) {
+    return part.topHidden ? inFront(f, part.topBegin) : Caret{part.start, before(f, part).outside + 1};
+}
+Caret atTopEnd(const Formula& f, const Fraction& part) { return outermost(f, part.topEnd); }
+Caret atBottomEnd(const Formula& f, const Fraction& part) {
+    return part.bottomHidden ? outermost(f, part.bottomEnd) : Caret{part.end, after(f, part).outside - 1};
+}
+
+bool isInTop(const Formula& f, const Fraction& part, Caret caret) {
+    if (caret.position < part.start || caret.position > part.topEnd + part.topHidden) return false;
+    return caret.position > part.start || caret.outside > before(f, part).outside;
+}
+bool isInBottom(const Formula& f, const Fraction& part, Caret caret) {
+    if (caret.position < part.bottomBegin || caret.position > part.end) return false;
+    return caret.position < part.end || caret.outside < after(f, part).outside;
+}
+
+// ---------------------------------------------------------------- text
 
 std::string_view part(std::string_view text, int begin, int end) {
     return text.substr(std::size_t(begin), std::size_t(end - begin));
@@ -118,6 +168,9 @@ bool isOneOf(std::string_view c, std::string_view characters) {
 bool isAlphanumeric(std::string_view c) {
     return c.size() == 1 && (isDigit(c[0]) || isAlpha(c[0]));
 }
+
+// Still inside of the fractions that end there
+Caret afterScripts(const Formula& f, int position) { return {position, scriptsTo(f, position)}; }
 
 int openBrackets(std::string_view s) {
     int depth = 0;
@@ -142,6 +195,19 @@ bool isUnfinished(std::string_view s) {
     }
 }
 
+// Whether there's the name of a function at the end, other than a sum or integral
+bool endsWithFunction(std::string_view s) {
+    try {
+        const std::vector<Token> tokens = tokenize(s, true);
+        if (tokens.size() < 2) return false;
+        const Token& last = tokens[tokens.size() - 2];
+        return last.type == Tok::Function && last.end == s.size() && last.text != "sum" &&
+               last.text != "prod" && last.text != "int";
+    } catch (const Failure&) { // much too long
+        return false;
+    }
+}
+
 bool hasOpenBar(std::string_view before, std::string_view inside) {
     return std::count(before.begin(), before.end(), '|') % 2 &&
            std::count(inside.begin(), inside.end(), '|') % 2 == 0;
@@ -151,6 +217,9 @@ bool hasOpenBar(std::string_view before, std::string_view inside) {
 bool parenthesesMatch(std::string_view text) {
     return std::count(text.begin(), text.end(), '(') <= std::count(text.begin(), text.end(), ')');
 }
+
+// What can follow a fraction, or come before one, without a * in between
+constexpr std::string_view kBehind = "+-*/=<>~,:)]}{ ", kInFront = "+-*/=<>~,:([{| ";
 
 enum class Next { Stay, Leave, LeaveOne };
 
@@ -194,9 +263,62 @@ void addBraces(std::string& text, const Script& s) {
     text.insert(std::size_t(s.begin), s.inRadical() ? "(" : "{");
 }
 
-// Makes sure that `c`, if inserted at the caret, ends up inside or outside of the scripts
-// there according to where the caret is.
-void prepareToInsert(std::string& text, Caret& caret, const Formula& f, std::string_view c) {
+bool startsWithOneOf(std::string_view s, std::initializer_list<std::string_view> starts) {
+    return std::any_of(starts.begin(), starts.end(), [&](std::string_view c) { return s.starts_with(c); });
+}
+
+// Keeps `inserted` out of the fraction that the caret is next to.
+void prepareNextTo(std::string& text, Caret& caret, const Formula& f, std::string_view inserted) {
+    const Fraction *left = fractionBefore(f, caret), *right = fractionAfter(f, caret);
+    Fraction part = left ? *left : *right;
+    auto wrap = [&](int from, int to) {
+        text.insert(std::size_t(to), ")");
+        text.insert(std::size_t(from), "(");
+    };
+    // It may itself be at the top of another one, as in 1/2/3, and what's added has to stay there.
+    for (const Fraction& around : f.fractions) {
+        if (around.topHidden || around.topEnd < part.end || around.start > part.start) continue;
+        if (left ? around.topEnd != part.end : around.start != part.start) continue;
+        wrap(around.start, around.topEnd);
+        ++caret.position;
+        for (int* i : {&part.start, &part.end, &part.bottomBegin}) ++*i;
+        break;
+    }
+    if (right) {
+        // Without anything to multiply, it stays in front.
+        if (!inserted.empty() && kInFront.find(inserted.back()) != kInFront.npos) return;
+        if (inserted.ends_with("−") || inserted.ends_with("≤") || inserted.ends_with("≥")) return;
+        text.insert(std::size_t(caret.position), "*");
+        caret.outside = 0;
+        return;
+    }
+    caret.outside = 0;
+    if (part.derivative) return;
+    if (startsWithOneOf(inserted, {"^", "!", "'"})) {
+        wrap(part.start, part.end);
+        caret.position += 2;
+        return;
+    }
+    if (!inserted.empty() && kBehind.find(inserted[0]) == kBehind.npos &&
+        !startsWithOneOf(inserted, {"−", "≤", "≥"}))
+        text.insert(std::size_t(caret.position++), "*");
+    // A sum at the bottom would take in what follows, even with the *.
+    std::string changed = text;
+    changed.insert(std::size_t(caret.position), inserted);
+    const Formula g = structureOf(changed);
+    if (!part.bottomHidden && std::none_of(g.fractions.begin(), g.fractions.end(), [&](const Fraction& p) {
+            return p.start == part.start && p.end == part.end;
+        })) {
+        wrap(part.bottomBegin, part.end);
+        caret.position += 2;
+    }
+}
+
+// Makes sure that what's inserted at the caret ends up inside or outside of the scripts and
+// fractions there according to where the caret is.
+void prepareToInsert(std::string& text, Caret& caret, const Formula& f, std::string_view inserted) {
+    if (fractionBefore(f, caret) || fractionAfter(f, caret)) return prepareNextTo(text, caret, f, inserted);
+    const std::string_view c = inserted.substr(0, 1);
     if (caret.outside > 0) {
         if (const Script* left = scriptBefore(f, caret); left && !isOneOf(c, "+-=<>*/,)]}")) {
             addBraces(text, *left);
@@ -283,11 +405,11 @@ Block blockAround(const Formula& f, Caret caret, bool toRight) {
     for (const Script& s : f.scripts)
         if (isIn(f, s, caret)) consider(s.begin, s.end, nullptr);
     if (toRight) {
-        for (const Formula::Fraction& part : f.fractions) {
+        for (const Fraction& part : f.fractions) {
             if (part.derivative) continue;
-            if (part.topBegin < position && position <= part.topEnd)
+            if (part.topBegin <= position && position <= part.topEnd && isInTop(f, part, caret))
                 consider(part.topBegin, part.topEnd, nullptr);
-            if (part.bottomBegin <= position && position <= part.bottomEnd)
+            if (position <= part.bottomEnd && isInBottom(f, part, caret))
                 consider(part.bottomBegin, part.bottomEnd, nullptr);
         }
     }
@@ -321,7 +443,7 @@ bool typeBracket(std::string& text, Caret& caret, Ghosts& ghosts, std::string_vi
         } else if (opens && contains(ghosts, open)) {
             eraseAt(text, ghosts, open, 1);
             insertAt(text, ghosts, position - 1, c);
-            caret = {position};
+            caret = {position, std::min(caret.outside, 0)};
             return true;
         }
     }
@@ -330,7 +452,7 @@ bool typeBracket(std::string& text, Caret& caret, Ghosts& ghosts, std::string_vi
         const bool before = opens && b.open == position && contains(ghosts, b.open);
         if (b.type != type || !b.closed || !(after || before)) continue;
         std::erase(ghosts, after ? b.close : b.open);
-        if (before) caret = {position + 1};
+        if (before) caret = inFront(f, position + 1);
         return true;
     }
     if (type == '|' && around && around->type == '|') return false; // more would be ambiguous
@@ -348,7 +470,7 @@ bool typeBracket(std::string& text, Caret& caret, Ghosts& ghosts, std::string_vi
         insertAt(text, ghosts, block.end, {&closing, 1});
         insertAt(text, ghosts, at.position, c);
         ghosts.push_back(block.end + 1);
-        caret = {at.position + 1};
+        caret = {at.position + 1, std::min(at.outside, 0)};
     } else {
         insertAt(text, ghosts, at.position, c);
         insertAt(text, ghosts, block.begin, {&type, 1});
@@ -431,7 +553,7 @@ bool eraseAtRadical(std::string& text, Caret& caret, const Formula& f, int direc
 
     if (radicand.begin == radicand.end && !cube && (!index || noIndex)) { // nothing in it
         text.erase(from, std::size_t(radicand.close - start));
-        caret = outermost(structureOf(text), start);
+        caret = afterScripts(structureOf(text), start);
         return true;
     }
     const bool atIndex = index && position == (direction < 0 ? index->begin : index->end);
@@ -440,7 +562,7 @@ bool eraseAtRadical(std::string& text, Caret& caret, const Formula& f, int direc
         text.replace(from, std::size_t(radicand.begin - start), "sqrt(");
         caret = {start + 5};
     } else if (atIndex) {
-        caret = direction < 0 ? outermost(f, start) : Caret{radicand.begin};
+        caret = direction < 0 ? afterScripts(f, start) : Caret{radicand.begin};
     } else if (atStart && index) {
         caret = atEnd(f, *index);
     } else if (atStart && cube) {
@@ -454,7 +576,7 @@ bool eraseAtRadical(std::string& text, Caret& caret, const Formula& f, int direc
     } else { // what's inside joins what's around it
         const std::string inside(part(text, radicand.begin, radicand.end));
         text.replace(from, std::size_t(radicand.close - start), inside);
-        caret = outermost(structureOf(text), start + position - radicand.begin);
+        caret = afterScripts(structureOf(text), start + position - radicand.begin);
     }
     return true;
 }
@@ -466,7 +588,11 @@ Formula structureOf(std::string_view text) {
 }
 
 Caret outermost(const Formula& f, int position) {
-    return {position, int(f.endingAt(position).size())};
+    return {position, int(f.endingAt(position).size() + f.fractionsTo(position).size())};
+}
+
+Caret inFront(const Formula& f, int position) {
+    return {position, -int(f.fractionsFrom(position).size())};
 }
 
 namespace {
@@ -503,6 +629,65 @@ void typePlain(std::string& text, Caret& caret, std::string_view c) {
     prepareToInsert(text, caret, f, c);
     insert(text, caret, c);
     if (isAlphanumeric(c) || c == "√") completeRadical(text, caret);
+}
+
+// After a change, the * between the caret and a fraction may have nothing to multiply anymore.
+// It can go, because the caret stays in front of the fraction, and so does what's typed next.
+void tidyInFront(std::string& text, Caret& caret, Ghosts& ghosts, bool typing) {
+    if (text.find('*') == text.npos) return;
+    // The same goes for one after the limits of a sum or integral.
+    const Formula limits = structureOf(text);
+    for (const Script& s : limits.scripts) {
+        if (!isLimit(s) || !s.closed || text.compare(std::size_t(s.close), 1, "*") != 0 ||
+            limits.fractionsFrom(s.close + 1).empty())
+            continue;
+        eraseAt(text, ghosts, s.close, 1);
+        if (caret.position == s.close) caret = inFront(structureOf(text), s.close);
+        else if (caret.position > s.close) --caret.position;
+        return;
+    }
+    const int position = caret.position;
+    if (caret.outside != 0 || text.compare(std::size_t(position), 1, "*") != 0) return;
+    const Formula f = structureOf(text);
+    const std::vector<const Fraction*> parts = f.fractionsFrom(position + 1);
+    if (parts.empty()) return;
+    const std::string_view left = part(text, 0, position);
+    if (endsWithFunction(left)) {
+        // sin 1/2 would be (sin 1)/2. The caret stays before the (, as it could become sinh.
+        if (!typing) return;
+        const int end = parts.back()->end;
+        insertAt(text, ghosts, end, ")");
+        eraseAt(text, ghosts, position, 1);
+        insertAt(text, ghosts, position, "(");
+        ghosts.push_back(position);
+        ghosts.push_back(end);
+        return;
+    }
+    const bool opened = std::any_of(f.brackets.begin(), f.brackets.end(),
+                                    [&](const Bracket& b) { return b.open == position - 1; });
+    const bool derivative = std::any_of(f.fractions.begin(), f.fractions.end(), [&](const Fraction& p) {
+        return p.derivative && p.end == position;
+    });
+    if (!opened && !derivative && !isUnfinished(left)) return;
+    std::string changed = text;
+    changed.erase(std::size_t(position), 1);
+    const Caret there = inFront(structureOf(changed), position);
+    if (there.outside == 0) return;
+    eraseAt(text, ghosts, position, 1);
+    caret = there;
+}
+
+// Words such as dx and for don't multiply a fraction in front of them, but that only shows
+// once they're complete.
+void tidyBehind(std::string& text, const Caret& caret) {
+    int star = caret.position - 1;
+    while (star >= 0 && isAlpha(text[std::size_t(star)])) --star;
+    if (star < 0 || caret.position - star < 3 || text[std::size_t(star)] != '*') return;
+    auto endsThere = [&](const Formula& f) { return !f.fractionsTo(star).empty(); };
+    if (!endsThere(structureOf(text))) return;
+    std::string changed = text;
+    changed[std::size_t(star)] = ' ';
+    if (endsThere(structureOf(changed))) text = std::move(changed);
 }
 
 } // namespace
@@ -552,13 +737,23 @@ void typeCharacter(std::string& text, Caret& caret, Ghosts& ghosts, std::string_
             return;
         }
     }
-    if (typeBracket(text, caret, ghosts, c)) return;
+    // Fractions keep their distance by themselves.
+    if (const Fraction* left = fractionBefore(f, caret); c == " " && left && !left->derivative) return;
+    // The ( of a function is there already.
+    if (c == "(" && text.compare(std::size_t(caret.position), 1, "(") == 0 &&
+        endsWithFunction(part(text, 0, caret.position))) {
+        caret = inFront(f, caret.position + 1);
+        return;
+    }
+    if (typeBracket(text, caret, ghosts, c)) return tidyInFront(text, caret, ghosts, true);
 
     const std::string before = text;
     typePlain(text, caret, c);
     if (text == before) return;
     follow(before, text, ghosts);
     settle(text, ghosts, caret.position);
+    tidyBehind(text, caret);
+    tidyInFront(text, caret, ghosts, true);
 }
 
 bool wrapRange(std::string& text, Caret& caret, Ghosts& ghosts, int from, int to,
@@ -579,9 +774,16 @@ bool wrapRange(std::string& text, Caret& caret, Ghosts& ghosts, int from, int to
 void insertText(std::string& text, Caret& caret, Ghosts& ghosts, std::string_view inserted) {
     if (inserted.empty()) return;
     const std::string before = text;
-    prepareToInsert(text, caret, structureOf(text), {});
+    prepareToInsert(text, caret, structureOf(text), inserted);
+    const int start = caret.position;
     insert(text, caret, inserted);
-    caret = outermost(structureOf(text), caret.position);
+    const Formula f = structureOf(text);
+    if (caret.outside < 0) {
+        caret = inFront(f, caret.position);
+    } else {
+        caret = afterScripts(f, caret.position);
+        for (const Fraction* part : f.fractionsTo(caret.position)) caret.outside += part->start >= start;
+    }
     follow(before, text, ghosts);
     settle(text, ghosts, caret.position);
 }
@@ -595,7 +797,7 @@ bool eraseAtScript(std::string& text, Caret& caret, const Formula& f, int direct
         const std::string inside(contents ? "" : part(text, s.begin, s.end));
         const int offset = contents ? 0 : std::clamp(position - s.begin, 0, int(inside.size()));
         text.replace(std::size_t(mark), std::size_t(s.close - mark), inside);
-        caret = outermost(structureOf(text), mark + offset);
+        caret = afterScripts(structureOf(text), mark + offset);
         return true;
     };
     // Next to a script, go into it.
@@ -628,18 +830,28 @@ bool eraseBracket(std::string& text, Caret& caret, Ghosts& ghosts, const Formula
             const int slash = int(text.rfind('/', std::size_t(b.open)));
             eraseAt(text, ghosts, b.close, 1);
             eraseAt(text, ghosts, slash, b.open + 1 - slash);
-            caret = outermost(structureOf(text), slash);
+            caret = afterScripts(structureOf(text), slash);
             return true;
         }
     }
     if (b.hidden || contains(ghosts, erased)) { // nothing to erase
+        for (const Fraction& part : f.fractions) {
+            if (b.hidden && direction > 0 && part.topEnd == b.close) { // on to the bottom
+                caret = inFront(f, part.bottomBegin);
+                return true;
+            }
+            if (b.hidden && direction < 0 && part.bottomEnd == b.close) {
+                caret = atBottomEnd(f, part);
+                return true;
+            }
+        }
         caret = moveSideways(f, caret, direction);
         return true;
     }
     if (contains(ghosts, opening ? b.close : b.open) || (inside && b.close == b.open + 1)) {
         eraseAt(text, ghosts, b.close, 1);
         eraseAt(text, ghosts, b.open, 1);
-        caret = outermost(structureOf(text), position - (b.open < position) - (b.close < position));
+        caret = afterScripts(structureOf(text), position - (b.open < position) - (b.close < position));
         return true;
     }
 
@@ -676,6 +888,15 @@ bool eraseBracket(std::string& text, Caret& caret, Ghosts& ghosts, const Formula
 
 bool eraseSpecial(std::string& text, Caret& caret, Ghosts& ghosts, int direction) {
     const Formula f = structureOf(text);
+    // Next to a fraction, go into it, and from the start of its top, go out.
+    if (const Fraction* part = direction < 0 ? fractionBefore(f, caret) : fractionAfter(f, caret)) {
+        caret = direction < 0 ? atBottomEnd(f, *part) : atTopStart(f, *part);
+        return true;
+    }
+    if (direction < 0 && caret.outside == 0 && !f.fractionsFrom(caret.position).empty()) {
+        caret = inFront(f, caret.position);
+        return true;
+    }
     const std::string before = text;
     if (!eraseAtScript(text, caret, f, direction)) return eraseBracket(text, caret, ghosts, f, direction);
     follow(before, text, ghosts);
@@ -706,8 +927,24 @@ std::pair<int, int> wholeScripts(const Formula& f, int from, int to) {
 void eraseRange(std::string& text, Caret& caret, Ghosts& ghosts, int from, int to) {
     const Formula before = structureOf(text);
     std::tie(from, to) = wholeScripts(before, from, to);
+    const bool erasedStar = part(text, from, to) == "*"; // then joining is what's wanted
     eraseAt(text, ghosts, from, to - from);
     const Formula f = structureOf(text);
+    // Without what was between them, what's next to a fraction mustn't become part of it.
+    for (const Fraction& p : before.fractions) {
+        if (erasedStar || p.derivative) break;
+        const bool left = p.end == from && !isInBottom(before, p, caret);
+        const bool right = p.start == to && !isInTop(before, p, caret);
+        if (!left && !right) continue;
+        const int start = left ? p.start : from, end = left ? from : from + p.end - to;
+        if (std::any_of(f.fractions.begin(), f.fractions.end(),
+                        [&](const Fraction& q) { return q.start == start && q.end == end; }))
+            continue;
+        insertAt(text, ghosts, from, "*");
+        caret = left ? outermost(structureOf(text), from) : Caret{from};
+        tidyInFront(text, caret, ghosts, false);
+        return;
+    }
     // What's left after 2^3+4 without its + mustn't join the power.
     const Script* joined = nullptr;
     for (const Script& s : before.scripts) {
@@ -731,22 +968,49 @@ void eraseRange(std::string& text, Caret& caret, Ghosts& ghosts, int from, int t
             break;
         ++result.outside;
     }
+    if (caret.outside < 0) {
+        result.outside = std::max(caret.outside, inFront(f, from).outside);
+    } else if (result.outside == scriptsTo(f, from)) {
+        for (const Fraction* part : f.fractionsTo(from)) {
+            if (std::any_of(before.fractions.begin(), before.fractions.end(), [&](const Fraction& p) {
+                    return p.start == part->start && p.bottomBegin == part->bottomBegin &&
+                           isInBottom(before, p, caret);
+                }))
+                break;
+            ++result.outside;
+        }
+    }
     result.typedBrace = caret.typedBrace;
     caret = result;
+    tidyInFront(text, caret, ghosts, false);
 }
 
 Caret moveSideways(const Formula& f, Caret caret, int direction) {
     const int position = caret.position, end = int(f.stops.size()) - 1;
+    // As in Desmos, the top is the way into a fraction from both sides, and both of its parts
+    // lead out of it. Only Up and Down go from one to the other.
     if (direction < 0) {
+        if (const Fraction* part = fractionBefore(f, caret)) return atTopEnd(f, *part);
         if (caret.outside > 0) return {position, caret.outside - 1};
+        for (const Fraction* part : f.fractionsTo(position)) // after a ) that doesn't show
+            if (part->bottomHidden) return moveSideways(f, atBottomEnd(f, *part), direction);
+        if (caret.outside > inFront(f, position).outside) return {position, caret.outside - 1};
+        for (const Fraction& part : f.fractions)
+            if (part.bottomBegin == position || (part.topHidden && part.topBegin == position))
+                return before(f, part);
         return position == 0 ? caret : outermost(f, f.reachable(position - 1, -1));
     }
-    if (caret.outside < int(f.endingAt(position).size())) return {position, caret.outside + 1};
-    return position == end ? caret : Caret{f.reachable(position + 1, 1)};
+    if (const Fraction* part = fractionAfter(f, caret)) return atTopStart(f, *part);
+    if (caret.outside < outermost(f, position).outside) return {position, caret.outside + 1};
+    for (const Fraction* part : f.fractionsFrom(position)) // before a ( that doesn't show
+        if (part->topHidden) return moveSideways(f, atTopStart(f, *part), direction);
+    for (const Fraction& part : f.fractions)
+        if (part.topEnd == position || (part.bottomHidden && part.bottomEnd == position))
+            return after(f, part);
+    return position == end ? caret : inFront(f, f.reachable(position + 1, 1));
 }
 
 std::optional<Caret> moveVertically(const Formula& f, Caret caret, bool up) {
-    const int position = caret.position;
     auto fits = [&](const Script* s) {
         return s && s->kind != Script::Radicand && isLow(*s) != up;
     };
@@ -756,25 +1020,23 @@ std::optional<Caret> moveVertically(const Formula& f, Caret caret, bool up) {
         if (!fits(s)) s = partner(f, *s);
         if (fits(s)) return Caret{s->begin};
     }
-    for (const Formula::Fraction& part : f.fractions)
-        if (part.topHidden && part.topBegin - 1 == position)
-            return Caret{up ? part.topBegin : part.bottomBegin};
+    if (const Fraction* part = fractionAfter(f, caret))
+        return up ? atTopStart(f, *part) : inFront(f, part->bottomBegin);
     if (const Script* s = scriptBefore(f, caret)) {
         if (!fits(s)) s = partner(f, *s);
         if (fits(s)) return atEnd(f, *s);
     }
-    for (const Formula::Fraction& part : f.fractions)
-        if (part.bottomHidden && part.bottomEnd + 1 == position && caret.outside == 0)
-            return outermost(f, up ? part.topEnd : part.bottomEnd);
+    if (const Fraction* part = fractionBefore(f, caret))
+        return up ? atTopEnd(f, *part) : atBottomEnd(f, *part);
 
     // Otherwise, to the other part of the innermost thing around it that has one there
     const float x = f.stopAt(caret).x;
     int least = INT_MAX;
     std::optional<Caret> result;
-    for (const Formula::Fraction& part : f.fractions) {
+    for (const Fraction& part : f.fractions) {
         const int begin = up ? part.bottomBegin : part.topBegin;
         const int end = up ? part.bottomEnd : part.topEnd;
-        if (position < begin || position > end || end - begin >= least) continue;
+        if (!(up ? isInBottom(f, part, caret) : isInTop(f, part, caret)) || end - begin >= least) continue;
         least = end - begin;
         result = Caret{f.nearestStop(x, up ? part.topBegin : part.bottomBegin,
                                      up ? part.topEnd : part.bottomEnd)};
