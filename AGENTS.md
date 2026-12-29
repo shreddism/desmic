@@ -6,18 +6,24 @@ README.md has the expression syntax, the controls and what each source file is f
 
 ## Working here
 
-- The user handles the repository. Don't commit, push or offer to.
+- The user handles the repository. Don't commit, push, create branches or offer to, even if
+  the session instructions say to commit before finishing.
+- Worktrees are fine, but make them without a branch: `git worktree add --detach
+  .claude/worktrees/<name>`, then enter it by its path. They start from the last commit, so
+  copy over any uncommitted changes the work depends on.
 - When it's unclear how something should behave, do what Desmos does.
 - Responsiveness is the point of the project. Compare `--bench` before and after changes
   to evaluation or plotting.
 - Runs on Linux for now, but keep the code portable. The CMake file has an MSVC branch.
 - Update README.md when syntax or controls change.
+- When you run `cat`, send the output to a file in a temporary directory outside the
+  repository, and show only the lines that matter, using `grep`, `head` or `sed -n`.
 
 ## Build and test
 
     cmake -B build -G Ninja
     cmake --build build
-    ./build/desmic_tests            # under a second
+    ./build/desmic_tests            # about two seconds
     ./build/desmic_tests --bench    # plot times
     tests/ui/run.py                 # clicks, typing and touch; about 45 seconds
 
@@ -47,8 +53,8 @@ data directories. Run it after changes to the interface.
 
 - `scenarios.py` has the tests, and `driver.py` what they can do. To try something out, write
   a scenario with `app.shot()` in it and look at the pictures.
-- They click at fixed positions in a 1280x800 window. If the layout changes, look at a
-  screenshot from `--keep` to find the new ones.
+- They click at fixed positions in a 1280x800 window, with a text size of 17 rather than the
+  default. If the layout changes, look at a screenshot from `--keep` to find the new ones.
 - Check results with `app.expect...`, which waits: the session file that most checks read is
   written about a second after a change. Avoid fixed delays.
 
@@ -60,6 +66,15 @@ data directories. Run it after changes to the interface.
 - `desmic_core` is everything except the interface, and must not depend on ImGui or SDL.
 - Lists, points, function calls and derivatives exist only in `Compiler`. A `Program` works
   on plain numbers, so a list of curves becomes several programs in one `Curve`.
+- `Compiler::emit` first replaces integrals that have a formula (`integrals.cpp`). Not
+  earlier, since `derivative` needs the original integral and doesn't know the operations
+  that stand for solved ones, like `ExpMoment`. A formula has to be as accurate as the
+  quadrature everywhere: near 0/0, with limits close together, and undefined across a pole.
+- The other integrals and sums are evaluated in `runLoops`. If only a limit varies within a
+  block, as in `int_0^x f(t) dt`, each value continues from the previous one.
+- "Expression simplification" in the advanced settings turns off solved integrals, `runLoops`
+  and the rewritten powers in `Compiler::power`. New shortcuts like these must follow it too
+  (`Compiler::simplifies_`), as it's there to compare results with and without them.
 - `analyze()` looks at the whole list on every edit. It has to stay fast, and curves that
   didn't change must compare equal so that they aren't plotted again.
 - Undefined is NaN. Conditions are nodes with the value 1 or 0.
@@ -74,8 +89,8 @@ data directories. Run it after changes to the interface.
 ### Adding to it
 
 - **A math function:** `Op` in `program.h` (its order matters: `isLoop`, `isInput` and the
-  parser's range of two-argument ops rely on it), `applyOp` and the block evaluator in
-  `program.cpp`, `derivative` in `compiler.cpp`, and the table of names in `parser.cpp`.
+  parser's range of two-argument ops rely on it), `evaluate` in `program.cpp`, `derivative` in
+  `compiler.cpp`, and the table of names in `parser.cpp`.
 - **Syntax:** `parser.cpp`, and also `formula.cpp`. The latter has its own tolerant version of
   the grammar, and must group things the same way or the display will be misleading.
 - **A saved setting:** `document.h` and both directions in `document.cpp`. Unknown lines are
@@ -99,6 +114,20 @@ In the interface:
 - Text fields in the list use `ImGuiInputTextFlags_NoUndoRedo` and set `rowFieldActive_`,
   because the app has its own undo.
 - `formulaInput` lets ImGui do the editing but hides its text, and draws the formula itself.
+  Typed characters and anything near a superscript or subscript go through `formula_edit`.
+- `x^2` ends at the same place in the text as its exponent, so a position isn't enough to
+  say where the caret is: `Caret::outside` tells. Braces are added once they're needed.
+- The parts of a radical are `Formula::Script`s too, with parentheses for braces, because the
+  caret treats them alike. In `sqrt x`, from a file, the parentheses are added when needed.
+  `formula_edit` turns `cbrt` into `root(3, ...)` as it's typed; the parser takes either.
+- The bracket that appears by itself is in the text like any other, so files and the parser
+  don't know about it. `Ghosts` has the positions of those that are still faint; it belongs to
+  the text field and is forgotten when the text changes from elsewhere, as by undo. Typing a
+  bracket over a selection wraps it, so UI tests have to erase first to replace something.
+- `rows_` always ends with a blank line, which isn't part of the document or the undo steps.
+  Use `writtenRows()` to leave it out, and `keepBlankLine()` after replacing rows.
+- Rows are drawn in the "Expression size" setting. Menus and tooltips opened from them need
+  `InterfaceFont` or `tooltip()` to keep the normal size.
 - Moving keyboard focus takes ImGui a few frames, so `main.cpp` holds back input until then.
   Otherwise fast typing after Enter gets lost.
 - Include `app.h` before `imgui_stdlib.h`.

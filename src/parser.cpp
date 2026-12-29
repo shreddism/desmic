@@ -1,5 +1,6 @@
 #include "parser.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstring>
@@ -9,6 +10,11 @@ namespace desmic {
 
 void fail(std::string message) { throw Failure{std::move(message)}; }
 void failType(std::string message) { throw Failure{std::move(message), {}, true}; }
+void checkCount(const std::string& function, std::size_t given, std::size_t wanted) {
+    if (given != wanted)
+        fail("'" + function + "' takes " + std::to_string(wanted) +
+             (wanted == 1 ? " argument" : " arguments"));
+}
 
 // ---------------------------------------------------------------- builtins
 
@@ -36,7 +42,7 @@ constexpr Builtin kBuiltins[] = {
     {"arcsec", Op::Acos, nullptr, Reciprocal::Argument},
     {"arccsc", Op::Asin, nullptr, Reciprocal::Argument},
     {"arccot", Op::Atan, nullptr, Reciprocal::Argument},
-    {"sqrt", Op::Sqrt}, {"cbrt", Op::Cbrt}, {"exp", Op::Exp},
+    {"sqrt", Op::Sqrt}, {"cbrt", Op::Cbrt}, {"root", Op::Pow}, {"exp", Op::Exp},
     {"ln", Op::Ln}, {"log", Op::Log10}, {"abs", Op::Abs}, {"sign", Op::Sign}, {"sgn", Op::Sign},
     {"floor", Op::Floor}, {"ceil", Op::Ceil}, {"round", Op::Round}, {"erf", Op::Erf},
     {"mod", Op::Mod}, {"min", Op::Min}, {"max", Op::Max}, {"gcd", Op::Gcd}, {"lcm", Op::Lcm},
@@ -71,12 +77,24 @@ bool isConstantName(std::string_view s) {
 
 // ---------------------------------------------------------------- lexer
 
-namespace {
-
 bool isDigit(char c) { return c >= '0' && c <= '9'; }
 bool isAlpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
 
-} // namespace
+bool isNote(std::string_view line) {
+    const std::size_t start = line.find_first_not_of(' ');
+    return start != line.npos && line[start] == '"';
+}
+
+int nesting(const Token& t) {
+    if (t.type != Tok::Symbol) return 0;
+    if (t.text == "(" || t.text == "[" || t.text == "{") return 1;
+    return t.text == ")" || t.text == "]" || t.text == "}" ? -1 : 0;
+}
+
+bool endsOperand(const Token& t) {
+    return t.type == Tok::Number || t.type == Tok::Name || nesting(t) < 0 || t.text == "|" ||
+           t.text == "!";
+}
 
 std::vector<Token> tokenize(std::string_view s, bool tolerant) {
     static constexpr std::pair<std::string_view, std::string_view> kUnicode[] = {
@@ -182,7 +200,7 @@ bool isRelation(const Token& t) {
 // ---------------------------------------------------------------- parser
 
 NodePtr makeNumber(double v) {
-    auto n = std::make_unique<Node>(Node{Node::Number});
+    auto n = makeNode(Node::Number);
     n->number = v;
     return n;
 }
@@ -195,7 +213,7 @@ NodePtr makeNode(Node::Type type, std::string name) {
 namespace {
 
 NodePtr makeOp(Op op, NodePtr a, NodePtr b = nullptr) {
-    auto n = std::make_unique<Node>(Node{Node::Operation});
+    auto n = makeNode(Node::Operation);
     n->op = op;
     n->kids.push_back(std::move(a));
     if (b) n->kids.push_back(std::move(b));
@@ -277,7 +295,7 @@ private:
     NodePtr item() {
         NodePtr first = expression();
         if (!isRelation(peek())) return first;
-        auto n = std::make_unique<Node>(Node{Node::Comparison});
+        auto n = makeNode(Node::Comparison);
         n->kids.push_back(std::move(first));
         while (isRelation(peek())) {
             n->relations.push_back(peek().text);
@@ -291,7 +309,7 @@ private:
     // possibly a plain value for all other cases.
     NodePtr piecewise() {
         return enclosed([&] {
-            auto n = std::make_unique<Node>(Node{Node::Piecewise});
+            auto n = makeNode(Node::Piecewise);
             do {
                 NodePtr next = item();
                 const bool condition = next->type == Node::Comparison;
@@ -539,7 +557,11 @@ private:
     NodePtr primary() {
         DepthGuard guard(depth_);
         const Token t = peek();
-        if (t.type == Tok::End) fail("Expression is incomplete");
+        // Braces around an exponent don't show, so don't mention them.
+        const bool opened = at_ > 0 && (tokens_[at_ - 1].text == "(" || tokens_[at_ - 1].text == ",");
+        if (t.type == Tok::End || (at_ > 0 && isSymbol("}")) ||
+            (opened && (isSymbol(")") || isSymbol(","))))
+            fail("Expression is incomplete");
         if (t.type == Tok::Name && t.text == "d")
             if (NodePtr n = derivative()) return n;
         ++at_;
@@ -551,10 +573,8 @@ private:
         }
         if (t.type == Tok::Function) return builtin(t.text);
         if (t.type == Tok::Name) {
-            bool isParam = false;
-            for (const std::string& p : params_) isParam |= p == t.text;
-            auto n = std::make_unique<Node>(Node{Node::Name});
-            n->name = t.text;
+            const bool isParam = std::find(params_.begin(), params_.end(), t.text) != params_.end();
+            auto n = makeNode(Node::Name, t.text);
             if (!isParam && functions_.contains(t.text)) {
                 n->type = Node::Call;
                 while (accept("'")) ++n->count;
@@ -569,8 +589,8 @@ private:
             auto items = arguments();
             if (items.empty()) fail("Nothing between '(' and ')'");
             if (items.size() == 1) return std::move(items[0]);
-            auto n = std::make_unique<Node>(Node{Node::Tuple});
             if (items.size() != 2) fail("A point needs 2 coordinates");
+            auto n = makeNode(Node::Tuple);
             n->kids = std::move(items);
             return n;
         }
@@ -633,11 +653,7 @@ private:
 
     static NodePtr apply(const std::string& name, std::vector<NodePtr> args, NodePtr base) {
         if (args.empty()) fail("'" + name + "' needs an argument");
-        auto wants = [&](std::size_t count) {
-            if (args.size() != count)
-                fail("'" + name + "' takes " + std::to_string(count) +
-                     (count == 1 ? " argument" : " arguments"));
-        };
+        auto wants = [&](std::size_t count) { checkCount(name, args.size(), count); };
         const Builtin* b = findBuiltin(name);
         const bool folds = b && (b->op == Op::Min || b->op == Op::Max || b->op == Op::Gcd ||
                                  b->op == Op::Lcm);
@@ -659,6 +675,14 @@ private:
         if (name == "distance") {
             wants(2);
             return makeOp(Op::Abs, makeOp(Op::Sub, std::move(args[0]), std::move(args[1])));
+        }
+        if (name == "root") { // root(3, x)
+            if (args.size() != 2) fail("Write roots like root(3, x)");
+            const double index = args[0]->type == Node::Number ? args[0]->number : 0;
+            if (index == 2) return makeOp(Op::Sqrt, std::move(args[1]));
+            if (index == 3) return makeOp(Op::Cbrt, std::move(args[1]));
+            return makeOp(Op::Pow, std::move(args[1]),
+                          makeOp(Op::Div, makeNumber(1), std::move(args[0])));
         }
         if (name == "midpoint") {
             wants(2);

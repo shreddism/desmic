@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
-#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -20,7 +19,6 @@ using Val = Compiler::Val;
 using Env = Compiler::Env;
 using Tokens = std::span<const Token>;
 
-constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr std::size_t kMaxCurves = 500;
 
 struct Relation {
@@ -41,11 +39,6 @@ bool canDefine(const Token& t) {
     return t.type == Tok::Name && t.text != "x" && t.text != "y" && !isConstantName(t.text);
 }
 
-bool isNote(const std::string& line) {
-    const std::size_t start = line.find_first_not_of(' ');
-    return start != std::string::npos && line[start] == '"';
-}
-
 Statement readStatement(const std::string& line) {
     Statement s;
     if (isNote(line)) return s;
@@ -54,9 +47,7 @@ Statement readStatement(const std::string& line) {
         const auto& t = s.tokens;
         int depth = 0;
         for (std::size_t i = 0; i < t.size(); ++i) {
-            if (t[i].type != Tok::Symbol) continue;
-            if (t[i].text == "{" || t[i].text == "[" || t[i].text == "(") ++depth;
-            if (t[i].text == "}" || t[i].text == "]" || t[i].text == ")") --depth;
+            depth += nesting(t[i]);
             if (depth == 0 && (isRelation(t[i]) || t[i].text == "~"))
                 s.relations.push_back({i, t[i].text});
         }
@@ -100,16 +91,6 @@ Statement readStatement(const std::string& line) {
 
 bool isBlank(const std::string& text) { return text.find_first_not_of(' ') == std::string::npos; }
 
-// The name that a table's column defines, if it's that kind of column.
-std::string columnName(const std::string& header) {
-    try {
-        const auto tokens = tokenize(header);
-        if (tokens.size() == 2 && canDefine(tokens[0])) return tokens[0].text;
-    } catch (const Failure&) {
-    }
-    return {};
-}
-
 std::size_t usedRows(const Column& column) {
     std::size_t rows = column.cells.size();
     while (rows > 0 && isBlank(column.cells[rows - 1])) --rows;
@@ -126,10 +107,16 @@ void collectNames(const Node& n, std::set<std::string> bound, std::set<std::stri
     for (const NodePtr& kid : n.kids) collectNames(*kid, inner, names);
 }
 
+NodePtr parseSingle(Tokens tokens, const std::set<std::string>& functions) {
+    auto list = parseList(tokens, functions);
+    if (list.size() != 1) fail("Unexpected ','");
+    return std::move(list[0]);
+}
+
 struct Context {
     const Definitions& defs;
     const std::set<std::string>& functions;
-    bool degrees;
+    bool degrees, simplify;
 };
 
 // ---------------------------------------------------------------- one line
@@ -139,7 +126,7 @@ public:
     StatementAnalyzer(const Statement& s, const Input& input, const Context& context,
                       Analysis& result)
         : s_(s), input_(input), context_(context), defs_(context.defs), result_(result),
-          c_(defs_, context.degrees) {}
+          c_(defs_, context.degrees, context.simplify) {}
 
     void run() {
         if (!input_.columns.empty()) return table();
@@ -157,8 +144,7 @@ public:
             sides_.push_back(single(body.subspan(start, end - start)));
             start = end + 1;
         }
-        if (s_.relations[0].text == "=") equation();
-        else inequality();
+        relation();
     }
 
     // For y_1 ~ f(x_1, a, b): finds a and b. The definitions don't include them yet.
@@ -218,12 +204,7 @@ public:
     }
 
 private:
-    static NodePtr parseSingle(Tokens tokens, const Context& context) {
-        auto list = parseList(tokens, context.functions);
-        if (list.size() != 1) fail("Unexpected ','");
-        return std::move(list[0]);
-    }
-    NodePtr single(Tokens tokens) const { return parseSingle(tokens, context_); }
+    NodePtr single(Tokens tokens) const { return parseSingle(tokens, context_.functions); }
 
     // Fitting takes a while, and most edits elsewhere don't change the outcome.
     static const Fit& remembered(Compiler::Evaluator& evaluator, std::size_t residuals,
@@ -251,7 +232,7 @@ private:
                      const std::vector<std::string>& unknown) {
         if (left.type != Node::Name) return;
         std::string input;
-        Compiler c(defs_, context_.degrees);
+        Compiler c(defs_, context_.degrees, context_.simplify);
         Env env;
         for (std::size_t i = 0; i < unknown.size(); ++i)
             env.insert_or_assign(unknown[i], c.constant(result_.fitted[i].second));
@@ -291,11 +272,7 @@ private:
                 if (t == ":" && depth == 1) branches = true;
             } while (depth > 0);
             if (open == 0 || branches) return;
-            const Token& before = body[open - 1];
-            const bool closes = before.text == ")" || before.text == "}" || before.text == "]" ||
-                                before.text == "|" || before.text == "!";
-            if (before.type == Tok::Function || (before.type == Tok::Symbol && !closes))
-                return; // part of an expression, e.g. 1 + {x > 0}
+            if (!endsOperand(body[open - 1])) return; // part of an expression, e.g. 1 + {x > 0}
             restrictions_.push_back(parseConditions(
                 body.subspan(open + 1, body.size() - open - 2), context_.functions));
             body = body.first(open);
@@ -369,23 +346,10 @@ private:
             curve.boundaries.push_back({Boundary::Implicit, c_.emit(difference), {}, strict});
     }
 
-    void equation() {
-        const Val a = c_.lower(*sides_[0], {}), b = c_.lower(*sides_[1], {});
-        const std::size_t size = familySize({a, b, restriction({})});
-        Curve curve;
-        bool usesCoordinates = size == 0;
-        for (std::size_t i = 0; i < size; ++i) {
-            const int left = Compiler::number(c_.item(a, i)), right = Compiler::number(c_.item(b, i));
-            usesCoordinates |= !c_.isConstant(c_.binary(Op::Sub, left, right));
-            addBoundary(curve, left, right, false,
-                        [&](const Env& env) { return c_.item(restriction(env), i).x; });
-        }
-        if (!usesCoordinates) fail("There's no x or y to graph");
-        setCurve(std::move(curve));
-    }
-
-    void inequality() {
+    // Equations and inequalities. Only the latter fill a region.
+    void relation() {
         const auto& relations = s_.relations;
+        const bool isEquation = relations[0].text == "=";
         for (const Relation& r : relations)
             if (r.text[0] != relations[0].text[0])
                 fail("Chained inequalities must point the same way");
@@ -418,10 +382,10 @@ private:
                 region = c_.both(region, c_.compare(relation, a, b));
                 if (c_.isConstant(a) && c_.isConstant(b)) continue;
                 usesCoordinates = true;
-                addBoundary(curve, a, b, relation.size() == 1,
+                addBoundary(curve, a, b, !isEquation && relation.size() == 1,
                             [&](const Env& env) { return others(i, env); });
             }
-            curve.regions.push_back(c_.emitCondition(region));
+            if (!isEquation) curve.regions.push_back(c_.emitCondition(region));
         }
         if (!usesCoordinates) fail("There's no x or y to graph");
         setCurve(std::move(curve));
@@ -439,7 +403,7 @@ private:
         const std::string& typed = input_.bounds[which];
         const std::string text =
             isBlank(typed) ? defaultBound(result_.parameter, which, context_.degrees) : typed;
-        Compiler c(defs_, context_.degrees);
+        Compiler c(defs_, context_.degrees, context_.simplify);
         c.forbidCoordinates("The range of " + result_.parameter + " can't depend on x or y");
         const auto tokens = tokenize(text);
         const int v = Compiler::number(c.lower(*single(tokens), {}));
@@ -466,7 +430,7 @@ private:
         const int theta = c_.x(), angle = c_.angle(theta);
         const Val r = c_.lower(*single(body), {{"theta", theta}});
         std::vector<Val> members;
-        for (std::size_t i = 0; i < (r.isList() ? c_.length(r) : 1); ++i) {
+        for (std::size_t i = 0; i < c_.length(r); ++i) {
             const int radius = Compiler::number(c_.item(r, i));
             const int x = c_.binary(Op::Mul, radius, c_.unary(Op::Cos, angle));
             const int y = c_.binary(Op::Mul, radius, c_.unary(Op::Sin, angle));
@@ -479,10 +443,10 @@ private:
 
     // ------------------------------------------------------------ expressions
 
-    void setValue(const std::vector<int>& values, bool isList) {
-        result_.isList = isList;
-        for (int v : values) result_.values.push_back(c_.constantValue(v));
-        if (!isList) result_.value = result_.values[0];
+    void setValue(Val value) {
+        result_.isList = value.isList();
+        for (const Val& v : c_.items(value)) result_.values.push_back(c_.constantValue(v.x));
+        if (!result_.isList) result_.value = result_.values[0];
     }
 
     void plain(Tokens body) {
@@ -493,21 +457,18 @@ private:
         const Val shown = c_.broadcast({v, condition}, [&](const std::vector<Val>& i) -> Val {
             return restricted(i[1].x, Compiler::number(i[0]));
         });
-        std::vector<int> members;
-        for (std::size_t i = 0; i < (shown.isList() ? c_.length(shown) : 1); ++i)
-            members.push_back(c_.item(shown, i).x);
         if (c_.isConstant(shown)) {
             result_.kind = Kind::Value;
-            return setValue(members, shown.isList());
+            return setValue(shown);
         }
-        drawFunctions(members, "Add '=' to make this an equation");
+        drawFunctions(shown, "Add '=' to make this an equation");
     }
 
-    void drawFunctions(const std::vector<int>& members, const char* errorIfY) {
-        if (members.size() > kMaxCurves) fail("At most 500 curves fit on one line");
+    void drawFunctions(Val functions, const char* errorIfY) {
+        familySize({functions});
         Curve curve;
-        for (int v : members) {
-            Program p = c_.emit(v);
+        for (const Val& v : c_.items(functions)) {
+            Program p = c_.emit(v.x);
             if (p.usesY) fail(errorIfY);
             curve.boundaries.push_back({Boundary::YofX, std::move(p)});
         }
@@ -516,7 +477,7 @@ private:
 
     // A free t is the parameter of a curve, so it doesn't count as undefined here.
     bool isPoint(const Node& n) const {
-        Compiler c(defs_, context_.degrees);
+        Compiler c(defs_, context_.degrees, context_.simplify);
         Env env;
         if (!defs_.contains("t")) env.emplace("t", c.x());
         try {
@@ -559,13 +520,12 @@ private:
         std::vector<Val> curves;
         for (const NodePtr& item : list) {
             const Val value = c_.lower(*item, parameter);
-            if (!c_.holdsPoints(value) && !(value.isList() && c_.length(value) == 0))
+            if (!c_.holdsPoints(value) && c_.length(value) > 0)
                 fail("Expected a list of points like (1, 2), (3, 4)");
             std::vector<Val> shown;
-            const std::size_t size = value.isList() ? c_.length(value) : 1;
             bool moves = false;
             std::vector<char> visible;
-            for (std::size_t i = 0; i < size; ++i) {
+            for (std::size_t i = 0; i < c_.length(value); ++i) {
                 const Val p = c_.item(value, i);
                 Env env = parameter;
                 env.insert_or_assign("x", p.x);
@@ -609,16 +569,9 @@ private:
         } catch (const Failure&) {
             return;
         }
-        std::vector<Val> members;
-        for (std::size_t i = 0; i < (v->isList() ? c_.length(*v) : 1); ++i)
-            members.push_back(c_.item(*v, i));
-        if (!c_.holdsPoints(*v)) {
-            std::vector<int> numbers;
-            for (const Val& m : members) numbers.push_back(m.x);
-            return drawFunctions(numbers, "");
-        }
+        if (!c_.holdsPoints(*v)) return drawFunctions(*v, "");
         result_.parameter = s_.params[0] == "theta" ? "θ" : s_.params[0];
-        setParametric(members);
+        setParametric(c_.items(*v));
     }
 
     void variable(const Definition& def) {
@@ -639,10 +592,7 @@ private:
             return;
         }
         result_.kind = Kind::Variable;
-        std::vector<int> members;
-        for (std::size_t i = 0; i < (v.isList() ? c_.length(v) : 1); ++i)
-            members.push_back(c_.item(v, i).x);
-        setValue(members, v.isList());
+        setValue(v);
         if (body->type == Node::Operation && body->op == Op::Neg) body = body->kids[0].get();
         result_.slider = body->type == Node::Number;
     }
@@ -655,7 +605,7 @@ private:
         std::size_t combinations = 4;
         for (std::size_t i = 1; every && i < count; ++i) combinations *= 4;
         for (std::size_t k = 0; k < combinations; ++k) {
-            Compiler c(defs_, context_.degrees);
+            Compiler c(defs_, context_.degrees, context_.simplify);
             const Val one = c.constant(1), point{one.x, one.x};
             const Val numbers = c.makeList({one, c.constant(2), c.constant(3)});
             const Val examples[] = {one, point, numbers, c.makeList({point, point, point})};
@@ -690,7 +640,7 @@ private:
                     v = c_.expand(name, def, {});
                 } else {
                     const auto tokens = tokenize(column.header);
-                    v = c_.lower(*single(Tokens(tokens).first(tokens.size() - 1)), {});
+                    v = c_.lower(*single(tokens), {});
                 }
                 if (!c_.isConstant(v)) fail("Values in a table can't depend on x or y");
                 const std::size_t rows = v.isList() ? c_.length(v) : usedRows(columns[0]);
@@ -752,9 +702,7 @@ Definition columnDefinition(const Column& column, const std::set<std::string>& f
         }
         try {
             const auto tokens = tokenize(column.cells[i]);
-            auto cell = parseList(Tokens(tokens).first(tokens.size() - 1), functions);
-            if (cell.size() != 1) fail("Unexpected ','");
-            list->kids.push_back(std::move(cell[0]));
+            list->kids.push_back(parseSingle(tokens, functions));
         } catch (const Failure& f) {
             // Leave out just this one, which may still be being typed.
             list->kids.push_back(makeNumber(kNaN));
@@ -768,11 +716,20 @@ Definition columnDefinition(const Column& column, const std::set<std::string>& f
 
 } // namespace
 
+std::string columnName(const std::string& header) {
+    try {
+        const auto tokens = tokenize(header);
+        if (tokens.size() == 2 && canDefine(tokens[0])) return tokens[0].text;
+    } catch (const Failure&) {
+    }
+    return {};
+}
+
 bool isComputed(const Column& column) {
     return !isBlank(column.header) && columnName(column.header).empty();
 }
 
-std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees) {
+std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees, bool simplify) {
     std::vector<Statement> statements;
     bool definesTheta = false;
     for (const Input& line : lines) {
@@ -818,7 +775,7 @@ std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees) {
         defs[name].error = "'" + name + "' is defined more than once";
 
     std::vector<Analysis> results(lines.size());
-    const Context context{defs, functions, degrees};
+    const Context context{defs, functions, degrees, simplify};
     auto attempt = [&](std::size_t i, auto action) {
         Analysis& a = results[i];
         try {

@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
+#include <type_traits>
 #include <utility>
 
 namespace desmic {
@@ -19,13 +21,18 @@ double automaticStep(const Slider& s) {
     return std::pow(10, std::floor(std::log10(s.max - s.min)) - 2);
 }
 
-std::string shortNumber(double v, int digits = 4) {
+} // namespace
+
+std::string shortNumber(double v, int digits) {
     char buffer[32];
     std::snprintf(buffer, sizeof buffer, "%.*g", digits, v);
     return buffer;
 }
 
-} // namespace
+void tooltip(const char* text) {
+    const InterfaceFont font;
+    ImGui::SetItemTooltip("%s", text);
+}
 
 bool beginMenu(const char* id) {
     if (!ImGui::BeginPopup(id)) return false;
@@ -36,9 +43,7 @@ bool beginMenu(const char* id) {
 double roundTo(double value, double step) {
     const double rounded = std::round(value / step) * step;
     if (!std::isfinite(rounded)) return value;
-    char buffer[40];
-    std::snprintf(buffer, sizeof buffer, "%.15g", rounded);
-    return std::strtod(buffer, nullptr);
+    return std::strtod(shortNumber(rounded, 15).c_str(), nullptr);
 }
 
 void App::addRow(std::size_t at, std::string text) {
@@ -53,7 +58,21 @@ void App::addRow(std::size_t at, std::string text) {
 void App::removeRow(std::size_t index) {
     plotter_.remove(rows_[index].id);
     rows_.erase(rows_.begin() + std::ptrdiff_t(index));
-    if (rows_.empty()) addRow(0);
+    keepBlankLine();
+    changed_ = true;
+}
+
+void App::keepBlankLine() {
+    if (rows_.empty() || !rows_.back().isBlank()) addRow(rows_.size());
+}
+
+void App::dropBlankLine() {
+    if (writtenRows() == rows_.size()) return;
+    // The next line gets the color that this one didn't use.
+    const std::size_t count = preferences_.theme.colors.size();
+    if (nextColor_ > 0 && rows_.back().style.swatch == int((nextColor_ - 1) % count)) --nextColor_;
+    plotter_.remove(rows_.back().id);
+    rows_.pop_back();
     changed_ = true;
 }
 
@@ -61,7 +80,7 @@ void App::analyzeRows() {
     changed_ = false;
     std::vector<Input> lines;
     for (const Row& r : rows_) lines.push_back(r.input);
-    auto results = analyze(lines, settings_.degrees);
+    auto results = analyze(lines, settings_.degrees, preferences_.simplify);
     for (std::size_t i = 0; i < rows_.size(); ++i) {
         Row& r = rows_[i];
         // Curves that didn't change are kept as they are and needn't be replotted.
@@ -146,15 +165,31 @@ void App::restore(const History::State& state) {
         row.slider.direction = before.direction;
         rows.push_back(std::move(row));
     }
-    for (std::size_t i = 0; i < rows_.size(); ++i) {
+    const std::size_t written = writtenRows();
+    int blank = -1; // id for the blank line at the end
+    for (std::size_t i = 0; i < written; ++i) {
         if (std::any_of(rows.begin(), rows.end(),
                         [&](const Row& r) { return r.id == rows_[i].id; }))
             continue;
         plotter_.remove(rows_[i].id);
         removed = true;
-        if (focus < 0) focus = std::max(0, int(i) - 1);
+        // Without its text, the last line is the blank one again, and the caret stays there.
+        if (i + 1 == written) blank = int(i);
+        if (focus < 0) focus = i + 1 == written ? int(rows.size()) : std::max(0, int(i) - 1);
+    }
+    if (blank >= 0) {
+        Row line;
+        line.id = rows_[std::size_t(blank)].id;
+        line.style.swatch = std::max(0, rows_[std::size_t(blank)].style.swatch);
+        rows.push_back(std::move(line));
+        dropBlankLine();
+    } else if (written < rows_.size()) {
+        const bool taken = std::any_of(rows.begin(), rows.end(),
+                                       [&](const Row& r) { return r.id == rows_.back().id; });
+        if (!taken) rows.push_back(std::move(rows_.back()));
     }
     rows_ = std::move(rows);
+    keepBlankLine();
     if (added || removed || typing) focus_ = std::min(focus, int(rows_.size()) - 1);
     // An active field works on its own copy of the text.
     if (ImGuiInputTextState* text = ImGui::GetInputTextState(ImGui::GetActiveID()))
@@ -166,7 +201,7 @@ void App::restore(const History::State& state) {
 // Called at the end of every frame, so it catches changes from anywhere.
 void App::recordHistory() {
     History::State now;
-    for (const Row& r : rows_) now.push_back({r.id, r});
+    for (std::size_t i = 0; i < writtenRows(); ++i) now.push_back({rows_[i].id, rows_[i]});
     if (std::exchange(newHistory_, false)) return history_.reset(std::move(now));
 
     // A drag is one step, and so is typing in one field without a longer pause.
@@ -194,39 +229,73 @@ void App::drawPanel() {
                      ImGuiWindowFlags_NoCollapse);
     panelWidth_ = ImGui::GetWindowWidth();
 
+    const Item item = drawAddMenu();
+    ImGui::SameLine();
     drawFileMenu();
+    // As in Desmos, new items go to the end after clicking on the graph.
+    if (ImGui::IsMouseClicked(0) && ImGui::GetIO().MousePos.x > panelWidth_) selected_ = -1;
     RowChanges changes;
     const int focusNow = std::exchange(focus_, -1);
     rowFieldActive_ = false;
     holding_ = false;
+    ImGui::PushFont(nullptr, preferences_.expressionSize);
     for (int i = 0; i < int(rows_.size()); ++i) {
+        const bool before = std::exchange(rowFieldActive_, false);
         ImGui::PushID(rows_[i].id);
         drawRow(i, focusNow == i, changes);
         ImGui::PopID();
+        if (rowFieldActive_) selected_ = rows_[i].id;
+        rowFieldActive_ |= before;
     }
-    const float tableWidth = 90, spacing = ImGui::GetStyle().ItemSpacing.x;
-    if (ImGui::Button("+ Add expression", {-tableWidth - spacing, 0}))
-        changes.insertAt = int(rows_.size());
-    ImGui::SameLine();
-    const bool wantsTable = ImGui::Button("+ Table", {tableWidth, 0});
+    ImGui::PopFont();
     scrollByTouch();
     ImGui::End();
 
     // Applied after the loop, so indices stay valid inside it.
-    if (wantsTable) {
-        if (rows_.back().input == Input{}) makeTable(rows_.back());
-        else addTable(rows_.size());
+    if (item != Item::None) {
+        addItem(item);
     } else if (changes.removeAt >= 0) {
         removeRow(std::size_t(changes.removeAt));
     } else if (changes.insertAt >= 0) {
         if (changes.insertText.empty()) focus_ = changes.insertAt;
-        addRow(std::size_t(changes.insertAt), changes.insertText);
+        // Below the last line that's written, there's already one.
+        if (!changes.insertText.empty() || changes.insertAt != int(writtenRows()))
+            addRow(std::size_t(changes.insertAt), changes.insertText);
+    } else if (changes.cleared >= 0 && changes.cleared + 1 == int(writtenRows())) {
+        dropBlankLine(); // this one takes its place
     } else if (changes.moveFrom >= 0 && changes.moveFrom != changes.moveTo) {
         const auto from = rows_.begin() + changes.moveFrom, to = rows_.begin() + changes.moveTo;
         if (from < to) std::rotate(from, from + 1, to + 1);
         else std::rotate(to, from, from + 1);
         changed_ = true;
     }
+    keepBlankLine();
+}
+
+App::Item App::drawAddMenu() {
+    const float size = ImGui::GetFrameHeight();
+    if (ImGui::Button("+", {size, size})) ImGui::OpenPopup("add");
+    ImGui::SetItemTooltip("Add an expression, note or table");
+    ImGui::SetNextWindowPos({ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y + 4});
+    Item item = Item::None;
+    if (!beginMenu("add")) return item;
+    if (ImGui::MenuItem("Expression")) item = Item::Expression;
+    if (ImGui::MenuItem("Note", "\"")) item = Item::Note;
+    if (ImGui::MenuItem("Table")) item = Item::Table;
+    ImGui::EndPopup();
+    return item;
+}
+
+// Below the selected row, or in a blank line that's already there.
+void App::addItem(Item item) {
+    std::size_t at = rows_.size() - 1;
+    for (std::size_t i = 0; i < rows_.size(); ++i)
+        if (rows_[i].id == selected_) at = rows_[i].isBlank() ? i : i + 1;
+    if (!rows_[at].isBlank()) addRow(at);
+    if (item == Item::Table) return makeTable(rows_[at]);
+    if (item == Item::Note) rows_[at].input.text = "\"";
+    focus_ = int(at);
+    changed_ = true;
 }
 
 // Moving a finger up or down scrolls, if it isn't on something else that can be dragged.
@@ -267,8 +336,12 @@ void App::drawRow(int i, bool takeFocus, RowChanges& changes) {
         drawRowField(i, takeFocus, changes);
         ImGui::SameLine();
     }
-    if (ImGui::Button("x", {height, height})) changes.removeAt = i;
-    ImGui::SetItemTooltip("Delete");
+    if (r.isBlank()) {
+        ImGui::Dummy({height, height});
+    } else {
+        if (ImGui::Button("x", {height, height})) changes.removeAt = i;
+        tooltip("Delete");
+    }
 
     if (isTable) drawTable(i, takeFocus);
     ImGui::Indent(height + spacing);
@@ -308,6 +381,7 @@ void App::drawRowField(int i, bool takeFocus, RowChanges& changes) {
     if (ImGui::IsItemEdited()) {
         changed_ = true;
         r.slider.playing = false;
+        if (r.input.text.empty()) changes.cleared = i;
     }
     if (enter) changes.insertAt = i + 1;
     if (takeFocus) ImGui::SetScrollHereY();
@@ -315,7 +389,8 @@ void App::drawRowField(int i, bool takeFocus, RowChanges& changes) {
         if (ImGui::IsKeyPressed(ImGuiKey_UpArrow) && i > 0) focus_ = i - 1;
         if (ImGui::IsKeyPressed(ImGuiKey_DownArrow) && i + 1 < int(rows_.size())) focus_ = i + 1;
         if (wasEmpty && ImGui::IsKeyPressed(ImGuiKey_Backspace, false) && rows_.size() > 1) {
-            changes.removeAt = i;
+            // The blank line at the end stays, unless there's another one above it.
+            if (i + 1 < int(rows_.size()) || rows_[i - 1].isBlank()) changes.removeAt = i;
             focus_ = std::max(0, i - 1);
         }
     }
@@ -337,14 +412,18 @@ void App::drawRowHandle(int i, RowChanges& changes) {
     const ImVec2 center{pos.x + height / 2, pos.y + height / 2};
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
+    if (i + 1 == int(rows_.size())) { // the blank line, which stays at the end
+        ImGui::Dummy({height, height});
+        return acceptDroppedRow(i, changes);
+    }
     if (ImGui::InvisibleButton("handle", {height, height}) && drawable) r.visible = !r.visible;
     const bool hovered = ImGui::IsItemHovered();
     if (drawable) {
         ImGui::OpenPopupOnItemClick("style", ImGuiPopupFlags_MouseButtonRight);
         const ImGuiIO& io = ImGui::GetIO();
         if (io.MouseSource != ImGuiMouseSource_TouchScreen) {
-            ImGui::SetItemTooltip("Click to %s\nRight-click for color and style\nDrag to reorder",
-                                  r.visible ? "hide" : "show");
+            tooltip(r.visible ? "Click to hide\nRight-click for color and style\nDrag to reorder"
+                              : "Click to show\nRight-click for color and style\nDrag to reorder");
         } else if (ImGui::IsItemActive() && !ImGui::IsMouseDragging(0)) {
             // Holding a finger stands in for right-clicking.
             holding_ = true; // also gives the menu the extra frame it needs to appear
@@ -380,7 +459,7 @@ void App::acceptDroppedRow(int i, RowChanges& changes) {
     if (!ImGui::BeginDragDropTarget()) return;
     if (const ImGuiPayload* p = ImGui::AcceptDragDropPayload("row")) {
         changes.moveFrom = *static_cast<const int*>(p->Data);
-        changes.moveTo = i;
+        changes.moveTo = std::min(i, int(rows_.size()) - 2); // above the blank line
     }
     ImGui::EndDragDropTarget();
 }
@@ -389,6 +468,7 @@ void App::drawRowDetails(int i, RowChanges& changes) {
     Row& r = rows_[i];
     const Analysis& a = r.analysis;
     if (!a.error.empty()) {
+        const InterfaceFont font;
         ImGui::PushStyleColor(ImGuiCol_Text, kErrorColor);
         ImGui::TextWrapped("%s", a.error.c_str());
         ImGui::PopStyleColor();
@@ -422,11 +502,7 @@ void App::drawRowDetails(int i, RowChanges& changes) {
 }
 
 void App::drawValues(const Analysis& a) {
-    auto text = [](double v) {
-        char buffer[40];
-        std::snprintf(buffer, sizeof buffer, "%.10g", v);
-        return std::string(std::isnan(v) ? "undefined" : buffer);
-    };
+    auto text = [](double v) { return std::isnan(v) ? "undefined" : shortNumber(v, 10); };
     if (!a.isList) {
         ImGui::TextDisabled(std::isnan(a.value) ? "%s" : "= %s", text(a.value).c_str());
         return;
@@ -458,15 +534,19 @@ void App::drawValues(const Analysis& a) {
 // Two fields around the name: [0] ≤ t ≤ [1]
 void App::drawParameterRange(Row& r) {
     const std::string name = r.analysis.parameter; // editing may replace the analysis
+    const std::string between = "≤ " + name + " ≤";
+    const float space = ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(between.c_str()).x -
+                        2 * ImGui::GetStyle().ItemSpacing.x;
+    const float width = std::min(80 * ImGui::GetFontSize() / kInterfaceSize, space / 2);
     for (int i = 0; i < 2; ++i) {
         ImGui::PushID(i);
         if (i) {
             ImGui::SameLine();
             ImGui::AlignTextToFramePadding();
-            ImGui::Text("≤ %s ≤", name.c_str());
+            ImGui::TextUnformatted(between.c_str());
             ImGui::SameLine();
         }
-        ImGui::SetNextItemWidth(80);
+        ImGui::SetNextItemWidth(width);
         ImGui::InputTextWithHint("##range", defaultBound(name, i, settings_.degrees), &r.input.bounds[i],
                                  ImGuiInputTextFlags_AutoSelectAll |
                                      ImGuiInputTextFlags_NoUndoRedo);
@@ -534,29 +614,34 @@ void App::drawSlider(Row& r) {
         s.playing = !s.playing;
         s.position = std::clamp(value, s.min, s.max);
     }
-    ImGui::SetItemTooltip(s.playing ? "Pause" : "Play");
+    tooltip(s.playing ? "Pause" : "Play");
     const ImU32 color =
         ImGui::IsItemHovered() ? ImGui::GetColorU32(ImGuiCol_CheckMark) : blend(0.6f);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float x = pos.x + 3, y = pos.y + height / 2;
+    const float unit = ImGui::GetFontSize() / kInterfaceSize;
     if (s.playing) {
-        dl->AddRectFilled({x, y - 6}, {x + 4, y + 6}, color);
-        dl->AddRectFilled({x + 7, y - 6}, {x + 11, y + 6}, color);
+        dl->AddRectFilled({x, y - 6 * unit}, {x + 4 * unit, y + 6 * unit}, color);
+        dl->AddRectFilled({x + 7 * unit, y - 6 * unit}, {x + 11 * unit, y + 6 * unit}, color);
     } else {
-        dl->AddTriangleFilled({x, y - 7}, {x, y + 7}, {x + 12, y}, color);
+        dl->AddTriangleFilled({x, y - 7 * unit}, {x, y + 7 * unit}, {x + 12 * unit, y}, color);
     }
 
     // The bounds are buttons on either side; both open the slider's settings.
     int focusField = -1;
-    const std::string low = shortNumber(s.min), high = shortNumber(s.max);
-    ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32_BLACK_TRANS);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(3, ImGui::GetStyle().FramePadding.y));
+    const std::string low = shortNumber(s.min, 4), high = shortNumber(s.max, 4);
+    auto boundButton = [&](const std::string& name, int field) {
+        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32_BLACK_TRANS);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(3, ImGui::GetStyle().FramePadding.y));
+        ImGui::SameLine(0, spacing);
+        if (ImGui::Button(name.c_str())) focusField = field;
+        tooltip("Change bounds and step");
+        ImGui::PopStyleVar(2);
+        ImGui::PopStyleColor();
+    };
+    boundButton(low + "###min", 0);
     ImGui::SameLine(0, spacing);
-    if (ImGui::Button((low + "###min").c_str())) focusField = 0;
-    ImGui::SetItemTooltip("Change bounds and step");
-    ImGui::SameLine(0, spacing);
-    ImGui::PopStyleVar(2);
     const float right = ImGui::CalcTextSize(high.c_str()).x + 6 + spacing;
     ImGui::SetNextItemWidth(std::max(30.f, ImGui::GetContentRegionAvail().x - right));
     if (ImGui::SliderScalar("##slider", ImGuiDataType_Double, &value, &s.min, &s.max, "",
@@ -564,19 +649,14 @@ void App::drawSlider(Row& r) {
         s.playing = false;
         setSlider(r, value, automaticStep(s));
     }
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(3, ImGui::GetStyle().FramePadding.y));
-    ImGui::SameLine(0, spacing);
-    if (ImGui::Button((high + "###max").c_str())) focusField = 1;
-    ImGui::SetItemTooltip("Change bounds and step");
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor();
+    boundButton(high + "###max", 1);
 
     if (focusField >= 0) ImGui::OpenPopup("bounds");
     drawSliderSettings(r, focusField);
 }
 
 void App::drawSliderSettings(Row& r, int focusField) {
+    const InterfaceFont font;
     if (!beginMenu("bounds")) return;
     Slider& s = r.slider;
     static constexpr const char* kNames[] = {"Min", "Max", "Step"};
@@ -601,6 +681,7 @@ void App::drawSliderSettings(Row& r, int focusField) {
 // ---------------------------------------------------------------- style menu
 
 void App::drawStyleMenu(const Row& r, Style& s) {
+    const InterfaceFont font;
     if (!beginMenu("style")) return;
     for (std::size_t i = 0; i < preferences_.theme.colors.size(); ++i) {
         ImGui::PushID(int(i));
@@ -618,46 +699,39 @@ void App::drawStyleMenu(const Row& r, Style& s) {
         s.swatch = -1;
     }
 
-    float percent = s.opacity * 100;
-    ImGui::SetNextItemWidth(width);
-    if (ImGui::SliderFloat("Opacity", &percent, 10, 100, "%.0f%%", ImGuiSliderFlags_AlwaysClamp))
-        s.opacity = percent / 100;
+    auto slider = [&](const char* name, float& value, float min, float max, const char* format) {
+        ImGui::SetNextItemWidth(width);
+        return ImGui::SliderFloat(name, &value, min, max, format, ImGuiSliderFlags_AlwaysClamp);
+    };
+    auto percentage = [&](const char* name, float& value, float min) {
+        float percent = value * 100;
+        if (slider(name, percent, min, 100, "%.0f%%")) value = percent / 100;
+    };
+    auto choice = [](auto& current, std::initializer_list<const char*> names) {
+        for (int i = 0; const char* name : names) {
+            if (i) ImGui::SameLine();
+            const auto value = std::decay_t<decltype(current)>(i++);
+            if (ImGui::RadioButton(name, current == value)) current = value;
+        }
+    };
+    percentage("Opacity", s.opacity, 10);
     ImGui::Separator();
 
-    auto choice = [](const char* name, auto& current, auto value) {
-        if (ImGui::RadioButton(name, current == value)) current = value;
-    };
-    ImGui::SetNextItemWidth(width);
     if (r.analysis.kind == Kind::Points) {
-        ImGui::SliderFloat("Size", &s.pointSize, 4, 30, "%.0f px", ImGuiSliderFlags_AlwaysClamp);
-        choice("Filled", s.point, PointStyle::Filled);
-        ImGui::SameLine();
-        choice("Open", s.point, PointStyle::Open);
-        ImGui::SameLine();
-        choice("Cross", s.point, PointStyle::Cross);
+        slider("Size", s.pointSize, 4, 30, "%.0f px");
+        choice(s.point, {"Filled", "Open", "Cross"});
         ImGui::Checkbox("Label", &s.label);
         if (s.label) {
             ImGui::SetNextItemWidth(width);
             ImGui::InputTextWithHint("##label", "coordinates", &s.labelText);
         }
         ImGui::Checkbox("Connect with lines", &s.connect);
-        if (s.connect) {
-            ImGui::SetNextItemWidth(width);
-            ImGui::SliderFloat("Width", &s.lineWidth, 1, 12, "%.1f px", ImGuiSliderFlags_AlwaysClamp);
-        }
+        if (s.connect) slider("Width", s.lineWidth, 1, 12, "%.1f px");
     } else {
-        if (r.analysis.curve && !r.analysis.curve->regions.empty()) {
-            float fill = s.fillOpacity * 100;
-            if (ImGui::SliderFloat("Fill", &fill, 0, 100, "%.0f%%", ImGuiSliderFlags_AlwaysClamp))
-                s.fillOpacity = fill / 100;
-            ImGui::SetNextItemWidth(width);
-        }
-        ImGui::SliderFloat("Width", &s.lineWidth, 1, 12, "%.1f px", ImGuiSliderFlags_AlwaysClamp);
-        choice("Solid", s.line, LineStyle::Solid);
-        ImGui::SameLine();
-        choice("Dashed", s.line, LineStyle::Dashed);
-        ImGui::SameLine();
-        choice("Dotted", s.line, LineStyle::Dotted);
+        if (r.analysis.curve && !r.analysis.curve->regions.empty())
+            percentage("Fill", s.fillOpacity, 0);
+        slider("Width", s.lineWidth, 1, 12, "%.1f px");
+        choice(s.line, {"Solid", "Dashed", "Dotted"});
     }
     ImGui::EndPopup();
 }

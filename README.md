@@ -33,6 +33,7 @@ Add `-DDESMIC_NATIVE=ON` to optimize for your own CPU. Run the tests with
 | `a = 2` | variable with a slider |
 | `f(x) = x^2 + a`, then `f(3)` or `y = f(x - 1)` | function |
 | `5! / 3` | value |
+| `sqrt(x)`, `cbrt(x)`, `root(5, x)` | square root, cube root, fifth root, which is `x^(1/5)` |
 | `y = [1, 2, 3] sin(x)` | a curve for each item of the list |
 | `f'(x)`, `d/dx x^3`, `d^2/dx^2 sin(x)` | derivative |
 | `sum_{n=1}^{10} x^n/n!`, `prod_{k=1}^{5} k` | sum, product |
@@ -58,9 +59,32 @@ division: `1/2x` is `1/(2x)`. A sum or product takes everything up to the next `
 `-`. Angles are in radians, unless you pick degrees in the settings.
 
 Expressions are shown the way you'd write them by hand while you type them as text.
-Parentheses and braces that only group, as in `(x+1)/(x-1)` or `x^(2n)`, disappear from
-view. Up and Down move between the top and bottom of a fraction. To see the plain text
+Parentheses around the parts of a fraction, as in `(x+1)/(x-1)`, and braces around a
+superscript or subscript, as in `x^{2n}`, disappear from view. To see the plain text
 instead, turn off "Formatted math" in the settings.
+
+After `^` or `_`, what you type goes into the superscript or subscript until you leave it
+with Right or Down. So for x²/3, type `x^2`, Right, `/3`; without Right, the exponent is
+2/3. Typing `+`, `-`, `=`, a space or the closing bracket of something around it
+also leaves a superscript. If you type its braces yourself, only `}` does. The arrow keys
+work as in Desmos: Up and Down go into the superscript or subscript next to the cursor, back
+out of it, and between the top and bottom of a fraction. Backspace after a superscript goes
+into it.
+
+Brackets come in pairs, as in Desmos: type `(`, `[`, `{` or `|`, and the closing one appears
+at the end of the expression, or of the part of it that you're in. It's faint until you
+type it, which puts it where the cursor is, or type something after it. A closing one without
+an opening one works the same way to the left. Erasing one of a pair makes it faint again,
+and erasing the other one too removes both. With something selected, typing a bracket puts a
+pair around it.
+
+Typing `sqrt`, `cbrt` or `root` (or `nthroot`) opens a radical, and as in Desmos,
+everything goes into it until you leave it with Right or with a closing parenthesis. There's
+no need to type parentheses; if you do, they show. Which root it is can be edited: `cbrt`
+becomes `root(3, ...)`, and Up or Backspace at the start of what's under a radical goes to
+its small number. In a square root, Up there makes room for one, unless there's something
+else above, such as the top of a fraction. Erase the number, and Backspace again, to get a
+square root back.
 
 ### Lists
 
@@ -79,7 +103,7 @@ A list can have up to 10000 items, and a line up to 500 curves.
 
 ### Tables and regressions
 
-"+ Table" adds a table, and so does typing `table` and pressing Enter. The columns are
+The + menu at the top left adds a table, and so does typing `table` and pressing Enter. The columns are
 lists that you can use anywhere by the name at the top. Each column after the first is
 plotted against the first; click its dot for color, style and connecting lines. If the
 top of a column is an expression such as `x_1^2`, it fills in the values. You can drag
@@ -101,8 +125,10 @@ unsaved changes when you quit.
 
 ## Controls
 
-**Rows.** Enter adds a row, Backspace in an empty row deletes it, and Up/Down move
-between rows. Click the dot at the left to hide or show a graph, right-click it for
+**Rows.** There's always a blank line at the end to write in. Enter goes to a new line
+below, Backspace in an empty one deletes it, and Up/Down move between them. The + menu at
+the top left adds an expression, note or table below the line you were in, or at the end if
+you've clicked on the graph since. Click the dot at the left to hide or show a graph, right-click it for
 color, opacity, fill, line and point styles, and drag it to reorder.
 
 **Undo.** Ctrl+Z, and Ctrl+Y or Ctrl+Shift+Z to redo, or the arrows at the top. This
@@ -117,14 +143,14 @@ plays the slider back and forth.
 | Action | Effect |
 | --- | --- |
 | Drag / scroll | pan / zoom |
-| Shift+scroll | zoom the x axis, or the y axis when the mouse is over it |
-| Ctrl+scroll | zoom the y axis |
+| Shift+scroll | zoom only the axis that the mouse is close to |
 | Shift+drag | stretch whichever axis you drag along |
 | Drag a point | moves it, if its coordinates are numbers or slider variables; those have a ring |
 | Hover over a curve or point | shows coordinates, as `(t, (x, y))` on parametric curves |
 
-While you hold Shift over the graph, the axis that scrolling would zoom is blue. Once you
-start, it stays with that axis until you let go of Shift or move the mouse away.
+While you hold Shift close to an axis, it's blue, and scrolling zooms only that one. Away
+from both axes, Shift+scroll does nothing. Once you start, it stays with that axis until
+you let go of Shift or move the mouse away.
 
 **Touchscreen.** Pinch to zoom and pan with two fingers. With both fingers on an axis,
 only that axis stretches. One finger pans, or drags a point. In the list, slide a finger
@@ -136,15 +162,23 @@ to scroll, and hold it on a dot for color and style.
 range, label, logarithmic scale and the step between lines, which can be something like
 `pi/2`. These are saved with the graph. "Theme" sets the colors of the background, grid,
 text and the six graph colors for the whole app, starting from the light or dark ones.
+"Expression size" is the size of the text in the expression list, also for the whole app.
+
+"Advanced" has "Expression simplification", which is on unless you turn it off. It calculates
+integrals, sums and powers in faster ways where there are any, for example with
+`(e^(x y)-1)/(x y)` instead of `int_0^1 e^(t x y) dt`. Graphs should look the same without it,
+only slower, so turning it off is a way to check them. This is for the whole app too.
 
 ## Layout
 
 - `parser` turns text into a syntax tree, and `compiler` turns that into a `Program`; lists,
   derivatives and simplification happen there
+- `integrals` finds formulas for integrals, such as `(e^(x y)-1)/(x y)` for
+  `int_0^1 e^(t x y) dt`, which are much faster to plot than adding up the integrand
 - `expression` works out what each line means: a curve, points, a slider, a table...
 - `program` is the bytecode evaluator, which works on blocks of points
 - `regression` finds the best values for a regression
-- `formula` lays out expressions for display
+- `formula` lays out expressions for display, and `formula_edit` edits their text accordingly
 - `plot` turns a curve into line segments and triangles; `plotter` runs that on worker
   threads
 - `document` reads and writes files; `history` keeps the steps for undo

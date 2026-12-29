@@ -70,10 +70,14 @@ std::string writeDocument(const Document& document);
 // the text isn't a desmic document at all.
 std::optional<Document> readDocument(std::string_view text, std::string& error);
 
+constexpr float kMinExpressionSize = 14, kMaxExpressionSize = 36;
+
 // These belong to the app rather than to a graph.
 struct Preferences {
     Theme theme = kLightTheme;
     bool plainInput = false; // show expressions as they're typed
+    float expressionSize = 22; // of the text in the expression list, in pixels
+    bool simplify = true; // calculate with formulas for integrals and other shortcuts
     bool operator==(const Preferences&) const = default;
 };
 std::string writePreferences(const Preferences& preferences);

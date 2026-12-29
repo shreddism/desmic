@@ -281,15 +281,17 @@ void App::handleMouse(bool hovered) {
 void App::handleWheel(bool hovered) {
     const ImGuiIO& io = ImGui::GetIO();
     highlight_ = Axis::None;
-    if (!hovered || !(io.KeyShift || io.KeyCtrl) ||
+    if (!hovered || !io.KeyShift || io.KeyCtrl ||
         std::hypot(io.MousePos.x - scrollAt_.x, io.MousePos.y - scrollAt_.y) > 25)
         scrollAxis_ = Axis::None;
-    if (!hovered) return;
+    if (!hovered || io.KeyCtrl) return; // Ctrl+scroll is free for something else
 
     Axis axis = Axis::None; // both
-    if (io.KeyCtrl) axis = Axis::Y;
-    else if (scrollAxis_ != Axis::None) axis = scrollAxis_;
-    else if (io.KeyShift) axis = axisNear(io.MousePos, io.MousePos, 25) == Axis::Y ? Axis::Y : Axis::X;
+    if (scrollAxis_ != Axis::None) axis = scrollAxis_;
+    else if (io.KeyShift) {
+        axis = axisNear(io.MousePos, io.MousePos, 25);
+        if (axis == Axis::None) return;
+    }
 
     // Some systems turn Shift+scroll into horizontal scrolling.
     const float wheel = io.MouseWheel != 0 || !io.KeyShift ? io.MouseWheel : io.MouseWheelH;
@@ -299,8 +301,8 @@ void App::handleWheel(bool hovered) {
         scrollAxis_ = axis;
         scrollAt_ = io.MousePos;
     }
-    // Shift also types capitals, and Ctrl is part of shortcuts, so be sure it's meant.
-    if (scrollAxis_ != Axis::None || (io.KeyShift && !io.KeyCtrl && usingMouse_)) highlight_ = axis;
+    // Shift also types capitals, so be sure it's meant.
+    if (scrollAxis_ != Axis::None || (io.KeyShift && usingMouse_)) highlight_ = axis;
 }
 
 // ---------------------------------------------------------------- touch
@@ -351,7 +353,12 @@ App::Axis App::axisNear(ImVec2 a, ImVec2 b, float distance) const {
     const float axisY = std::clamp(origin.y, graphPos_.y, graphPos_.y + float(view_.height));
     const bool onX = std::max(std::fabs(a.y - axisY), std::fabs(b.y - axisY)) < distance;
     const bool onY = std::max(std::fabs(a.x - axisX), std::fabs(b.x - axisX)) < distance;
-    if (onX && onY) return std::fabs(a.x - b.x) > std::fabs(a.y - b.y) ? Axis::X : Axis::Y;
+    if (onX && onY) {
+        // Two fingers show a direction. The mouse is a single point, so it's the closer axis.
+        if (a.x == b.x && a.y == b.y)
+            return std::fabs(a.y - axisY) < std::fabs(a.x - axisX) ? Axis::X : Axis::Y;
+        return std::fabs(a.x - b.x) > std::fabs(a.y - b.y) ? Axis::X : Axis::Y;
+    }
     return onX ? Axis::X : onY ? Axis::Y : Axis::None;
 }
 
@@ -423,7 +430,7 @@ void App::drawButtons() {
         ImGui::SetItemTooltip("%s", tip);
         return pressed;
     };
-    if (button("+", "Zoom in\nShift+scroll: x axis only\nCtrl+scroll: y axis only"))
+    if (button("+", "Zoom in\nShift+scroll close to an axis: only that one"))
         zoom(0.5, 0.5, center);
     if (button("-", "Zoom out")) zoom(2, 2, center);
     if (button("Reset", "Back to the default view")) resetView();
@@ -498,11 +505,8 @@ std::vector<App::Tick> App::ticks(bool isX) const {
             std::string label;
             if (major && k != 0) {
                 if (pi) label = multipleOfPi(value).value_or("");
-                if (label.empty()) {
-                    char buffer[32]; // steps like 0.25 need more digits than their size says
-                    std::snprintf(buffer, sizeof buffer, "%.10g", value);
-                    label = chosen ? buffer : tickLabel(value, t.major);
-                }
+                // Steps like 0.25 need more digits than their size says.
+                if (label.empty()) label = chosen ? shortNumber(value, 10) : tickLabel(value, t.major);
             }
             result.push_back({value, major, std::move(label)});
         }
@@ -510,12 +514,7 @@ std::vector<App::Tick> App::ticks(bool isX) const {
     }
 
     const double decade = 1 / units; // in pixels
-    auto text = [](double value) {
-        char buffer[32];
-        const bool plain = value >= 1e-4 && value < 1e6;
-        std::snprintf(buffer, sizeof buffer, plain ? "%.12g" : "%.6g", value);
-        return std::string(buffer);
-    };
+    auto text = [](double value) { return shortNumber(value, value >= 1e-4 && value < 1e6 ? 12 : 6); };
     if (decade > 1200) {
         // Less than a decade fits, so evenly spaced numbers work better.
         const double from = std::pow(10, low), to = std::pow(10, high);
@@ -570,9 +569,8 @@ void App::drawPolarGrid(ImDrawList* dl) const {
         return ImVec2(float(ox + radius * std::cos(angle) / view_.unitsX),
                       float(oy - radius * std::sin(angle) / view_.unitsY));
     };
-    const Color& grid = preferences_.theme.grid;
-    const ImU32 strong = ImGui::ColorConvertFloat4ToU32({grid[0], grid[1], grid[2], 1});
-    const ImU32 faint = ImGui::ColorConvertFloat4ToU32({grid[0], grid[1], grid[2], 0.4f});
+    const ImU32 strong = toColor(preferences_.theme.grid, 1);
+    const ImU32 faint = toColor(preferences_.theme.grid, 0.4f);
 
     const Ticks t(std::max(view_.unitsX, view_.unitsY));
     const double every = std::round(t.major / t.minor);
@@ -611,11 +609,9 @@ void App::drawGrid(ImDrawList* dl) const {
     if (settings_.showGrid && settings_.polarGrid && !isLog) {
         drawPolarGrid(dl);
     } else if (settings_.showGrid) {
-        const Color& grid = preferences_.theme.grid;
         for (bool major : {false, true}) {
             if (!major && !settings_.showMinorGrid) continue;
-            const ImU32 color =
-                ImGui::ColorConvertFloat4ToU32({grid[0], grid[1], grid[2], major ? 1 : 0.35f});
+            const ImU32 color = toColor(preferences_.theme.grid, major ? 1 : 0.35f);
             for (const Tick& t : xTicks)
                 if (t.major == major) dl->AddLine({screenX(t.at), top}, {screenX(t.at), bottom}, color);
             for (const Tick& t : yTicks)
@@ -689,12 +685,9 @@ void App::drawGrid(ImDrawList* dl) const {
 
 // Shows as many digits as are meaningful when a pixel stands for `units`.
 static std::string readoutNumber(double v, double units) {
-    if (std::fabs(v) < units / 100) return std::string("0");
+    if (std::fabs(v) < units / 100) return "0";
+    if (std::fabs(v) >= 1e9 || (v != 0 && std::fabs(v) < 1e-5)) return shortNumber(v, 6);
     char buffer[400];
-    if (std::fabs(v) >= 1e9 || (v != 0 && std::fabs(v) < 1e-5)) {
-        std::snprintf(buffer, sizeof buffer, "%.6g", v);
-        return std::string(buffer);
-    }
     const int decimals = std::clamp(int(std::ceil(-std::log10(std::max(units, 1e-16)))) + 1, 0, 16);
     std::snprintf(buffer, sizeof buffer, "%.*f", decimals, v);
     std::string s = buffer;

@@ -1,9 +1,9 @@
 #include "program.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <deque>
-#include <limits>
 #include <numeric>
 #include <span>
 #include <utility>
@@ -12,8 +12,6 @@
 namespace desmic {
 
 namespace {
-
-constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
 double gcd(double a, double b) {
     a = std::fabs(std::round(a)), b = std::fabs(std::round(b));
@@ -43,9 +41,76 @@ double digamma(double x) {
            f * (1.0 / 12 - f * (1.0 / 120 - f * (1.0 / 252 - f * (1.0 / 240 - f / 132))));
 }
 
-} // namespace
+// The usual recurrences for the moments lose precision where z is small compared to n.
+bool needsSeries(double z, int n) { return n > 0 && std::fabs(z) < 1 + 0.5 * n; }
 
-double applyOp(Op op, double a, double b, double c, double imm) {
+double expMoment(double z, int n) {
+    if (z == 0) return 1.0 / (n + 1);
+    if (needsSeries(z, n)) {
+        // Two forms of the same series, so that the terms are always positive.
+        double sum = 0, term = 1;
+        if (z > 0) {
+            for (int k = 0; k < 60 && term > 1e-18 * sum; term *= z / ++k) sum += term / (k + n + 1);
+            return sum;
+        }
+        term = 1.0 / (n + 1);
+        for (int k = 0; k < 60 && term > 1e-18 * sum; term *= -z / (n + 1 + ++k)) sum += term;
+        return std::exp(z) * sum;
+    }
+    double result = std::expm1(z) / z;
+    if (n == 0) return result;
+    const double end = std::exp(z);
+    for (int k = 1; k <= n; ++k) result = (end - k * result) / z;
+    return result;
+}
+
+double trigMoment(double z, int n) {
+    if (z == 0) return n % 2 ? 0 : 1.0 / (n + 1);
+    if (needsSeries(z, n)) {
+        double sum = 0, term = n % 2 ? z : 1;
+        for (int k = n % 2; k < 60 && std::fabs(term) > 1e-18; k += 2) {
+            sum += term / (k + n + 1);
+            term *= -z * z / ((k + 1) * (k + 2));
+        }
+        return sum;
+    }
+    double result = std::sin(z) / z;
+    if (n == 0) return result;
+    const double sine = std::sin(z), cosine = std::cos(z);
+    for (int k = 1; k <= n; ++k)
+        result = (k % 2 ? k * result - cosine : sine - k * result) / z;
+    return result;
+}
+
+double meanPower(double a, double b, double p, Op power) {
+    const bool odd = power == Op::PowOdd;
+    if (a != a || b != b || (power == Op::Pow && (a < 0 || b < 0))) return kNaN;
+    if (a == b) return applyOp(power, a, p, 0, p);
+    const double q = p + 1, ratio = (b - a) / a;
+    // For limits close together, the difference of two powers would lose precision.
+    if (std::fabs(ratio) < 0.5) {
+        const double change = std::log1p(ratio);
+        const double mean = std::pow(std::fabs(a), p) *
+                            (q == 0 ? change : std::expm1(q * change) / q) / ratio;
+        return odd && a < 0 ? -mean : mean;
+    }
+    // Areas next to a pole are infinite.
+    if (q <= 0 && (a == 0 || b == 0 || (a < 0) != (b < 0))) return kNaN;
+    if (q == 0) return std::log(b / a) / (b - a) * (!odd && a < 0 ? -1 : 1);
+    auto integral = [&](double u) {
+        const double v = std::pow(std::fabs(u), q) / q;
+        return odd || u >= 0 ? v : -v;
+    };
+    return (integral(b) - integral(a)) / (b - a);
+}
+
+// Inlined even though it's long, because the loops below only vectorize if it is.
+#ifdef _MSC_VER
+__forceinline
+#else
+[[gnu::always_inline]] inline
+#endif
+double evaluate(Op op, double a, double b, double c, double imm) {
     switch (op) {
     case Op::Const: return imm;
     case Op::X: return a;
@@ -100,6 +165,11 @@ double applyOp(Op op, double a, double b, double c, double imm) {
     case Op::Factorial: return std::tgamma(a + 1);
     case Op::Digamma: return digamma(a);
     case Op::Erf: return std::erf(a);
+    case Op::ExpMoment: return expMoment(a, int(imm));
+    case Op::TrigMoment: return trigMoment(a, int(imm));
+    case Op::MeanPow: return meanPower(a, b, imm, Op::Pow);
+    case Op::MeanPowOdd: return meanPower(a, b, imm, Op::PowOdd);
+    case Op::MeanPowEven: return meanPower(a, b, imm, Op::PowEven);
     case Op::Sum:
     case Op::Product:
     case Op::Integral: break;
@@ -107,36 +177,19 @@ double applyOp(Op op, double a, double b, double c, double imm) {
     return kNaN;
 }
 
-namespace {
-
 constexpr std::size_t kBlock = 256;
 
 // `op` is a template argument, so each loop contains a single known operation.
 template <Op op>
 void loop(double* d, const double* a, const double* b, const double* c, double imm,
           std::size_t n) {
-    for (std::size_t i = 0; i < n; ++i) d[i] = applyOp(op, a[i], b[i], c[i], imm);
+    for (std::size_t i = 0; i < n; ++i) d[i] = evaluate(op, a[i], b[i], c[i], imm);
 }
 
-void run(const Instr& in, double* d, const double* a, const double* b, const double* c,
-         std::size_t n) {
-    switch (in.op) {
-#define DESMIC_OP(name) \
-    case Op::name: loop<Op::name>(d, a, b, c, in.imm, n); break;
-        DESMIC_OP(Gcd) DESMIC_OP(Lcm) DESMIC_OP(Choose) DESMIC_OP(Permute)
-        DESMIC_OP(Add) DESMIC_OP(Sub) DESMIC_OP(Mul) DESMIC_OP(Div) DESMIC_OP(Pow)
-        DESMIC_OP(Mod) DESMIC_OP(Min) DESMIC_OP(Max) DESMIC_OP(Atan2)
-        DESMIC_OP(Less) DESMIC_OP(LessEqual) DESMIC_OP(Equal) DESMIC_OP(Select)
-        DESMIC_OP(PowOdd) DESMIC_OP(PowEven) DESMIC_OP(Neg) DESMIC_OP(Abs) DESMIC_OP(Sign)
-        DESMIC_OP(Floor) DESMIC_OP(Ceil) DESMIC_OP(Round) DESMIC_OP(Sqrt) DESMIC_OP(Cbrt)
-        DESMIC_OP(Exp) DESMIC_OP(Ln) DESMIC_OP(Log10) DESMIC_OP(Sin) DESMIC_OP(Cos)
-        DESMIC_OP(Tan) DESMIC_OP(Asin) DESMIC_OP(Acos) DESMIC_OP(Atan) DESMIC_OP(Sinh)
-        DESMIC_OP(Cosh) DESMIC_OP(Tanh) DESMIC_OP(Asinh) DESMIC_OP(Acosh) DESMIC_OP(Atanh)
-        DESMIC_OP(Factorial) DESMIC_OP(Digamma) DESMIC_OP(Erf)
-#undef DESMIC_OP
-        default: break; // inputs and loops
-    }
-}
+// One for each op that isn't a loop
+constexpr auto kLoops = []<std::size_t... I>(std::index_sequence<I...>) {
+    return std::array{&loop<Op(I)>...};
+}(std::make_index_sequence<std::size_t(Op::Sum)>{});
 
 // Memory for evaluations, which nest when there are loops.
 struct Arena {
@@ -184,17 +237,17 @@ class Integrator {
 public:
     Integrator(LoopBody& f, double from, double to) : f_(f), from_(from), to_(to) {}
 
-    double run() {
+    // `start` is how many intervals to begin with.
+    double run(int start = 4) {
         double a = from_, b = to_;
         if (std::isinf(from_) || std::isinf(to_)) {
             a = std::isinf(from_) ? -1 : 0;
             b = std::isinf(to_) ? 1 : 0;
         }
         std::vector<Interval> done;
-        constexpr int kStart = 4;
         std::vector<std::pair<double, double>> todo;
-        for (int i = 0; i < kStart; ++i)
-            todo.emplace_back(a + (b - a) * i / kStart, a + (b - a) * (i + 1) / kStart);
+        for (int i = 0; i < start; ++i)
+            todo.emplace_back(a + (b - a) * i / start, a + (b - a) * (i + 1) / start);
         for (int pass = 0;; ++pass) {
             if (!add(todo, done)) return kNaN;
             double sum = 0, size = 0, error = 0;
@@ -303,28 +356,107 @@ private:
     double from_, to_;
 };
 
-} // namespace
+constexpr double kMostTerms = 1e6;
 
-double runLoop(Op op, const Program& body, const double* inputs, double from, double to) {
-    if (std::isnan(from) || std::isnan(to)) return kNaN;
-    if (op == Op::Integral) {
-        if (from == to) return 0;
-        LoopBody f(body, inputs, 120);
-        return from < to ? Integrator(f, from, to).run() : -Integrator(f, to, from).run();
-    }
-    double result = op == Op::Sum ? 0 : 1;
-    const double count = std::floor(to - from + 1e-9) + 1;
-    if (count <= 0) return result;
-    if (!(count <= 1e6)) return kNaN;
-    LoopBody f(body, inputs, std::size_t(std::min(count, double(kBlock))));
+double integrate(LoopBody& f, double from, double to, int start = 4) {
+    if (from == to) return 0;
+    return from < to ? Integrator(f, from, to).run(start) : -Integrator(f, to, from).run(start);
+}
+
+double termCount(double from, double to) {
+    return std::max(0.0, std::floor(to - from + 1e-9) + 1);
+}
+
+// Adds or multiplies the terms from number `at` up to `count` to the result so far.
+double addTerms(Op op, LoopBody& f, double from, double at, double count, double result) {
     double t[kBlock], v[kBlock];
-    for (double at = 0; at < count; at += double(kBlock)) {
+    for (; at < count; at += double(kBlock)) {
         const std::size_t n = std::size_t(std::min(double(kBlock), count - at));
         for (std::size_t i = 0; i < n; ++i) t[i] = from + at + double(i);
         f(t, v, n);
         for (std::size_t i = 0; i < n; ++i) op == Op::Sum ? result += v[i] : result *= v[i];
     }
     return result;
+}
+
+// Integrals from `anchor` to each of the ends, in the given order, which leads away from
+// it. That way the total only gets larger, so its error stays as small as if each had been
+// calculated on its own.
+void integrateOutward(LoopBody& f, double anchor, const double* ends,
+                      std::span<const std::size_t> order, double* out) {
+    double at = anchor, total = 0;
+    for (const std::size_t i : order) {
+        const double end = ends[i];
+        if (end != at && !std::isnan(total)) {
+            // A short step beyond a longer way is already sampled more finely than usual.
+            const bool isShort = std::fabs(end - at) < 0.125 * std::fabs(at - anchor);
+            const double step = integrate(f, at, end, isShort && std::isfinite(end) ? 1 : 4);
+            // Past something undefined, all the rest is undefined too.
+            total = std::isfinite(step) ? total + step : integrate(f, anchor, end);
+            at = end;
+        }
+        out[i] = total;
+    }
+}
+
+} // namespace
+
+double applyOp(Op op, double a, double b, double c, double imm) {
+    return evaluate(op, a, b, c, imm);
+}
+
+double runLoop(Op op, const Program& body, const double* inputs, double from, double to) {
+    if (std::isnan(from) || std::isnan(to)) return kNaN;
+    if (op == Op::Integral) {
+        if (from == to) return 0;
+        LoopBody f(body, inputs, kBlock);
+        return integrate(f, from, to);
+    }
+    const double count = termCount(from, to);
+    if (count == 0) return op == Op::Sum ? 0 : 1;
+    if (!(count <= kMostTerms)) return kNaN;
+    LoopBody f(body, inputs, std::size_t(std::min(count, double(kBlock))));
+    return addTerms(op, f, from, 0, count, op == Op::Sum ? 0 : 1);
+}
+
+void runLoops(Op op, const Program& body, const double* inputs, const double* from,
+              const double* to, double* out, std::size_t n) {
+    auto allEqual = [n](const double* v) {
+        return std::all_of(v, v + n, [&](double other) { return other == v[0]; });
+    };
+    const bool sameFrom = allEqual(from), sameTo = op == Op::Integral && allEqual(to);
+    if (n < 2 || (!sameFrom && !sameTo)) {
+        for (std::size_t i = 0; i < n; ++i) out[i] = runLoop(op, body, inputs, from[i], to[i]);
+        return;
+    }
+    const double anchor = sameFrom ? from[0] : to[0];
+    const double* ends = sameFrom ? to : from;
+    std::vector<std::size_t> order;
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] = kNaN;
+        if (!std::isnan(ends[i])) order.push_back(i);
+    }
+    std::sort(order.begin(), order.end(),
+              [&](std::size_t a, std::size_t b) { return ends[a] < ends[b]; });
+    if (op == Op::Integral) {
+        LoopBody f(body, inputs, kBlock);
+        const auto after = std::partition_point(
+            order.begin(), order.end(), [&](std::size_t i) { return ends[i] < anchor; });
+        std::reverse(order.begin(), after);
+        integrateOutward(f, anchor, ends, {order.begin(), after}, out);
+        integrateOutward(f, anchor, ends, {after, order.end()}, out);
+        if (!sameFrom)
+            for (std::size_t i = 0; i < n; ++i) out[i] = -out[i];
+        return;
+    }
+    LoopBody f(body, inputs, kBlock);
+    double done = 0, result = op == Op::Sum ? 0 : 1;
+    for (const std::size_t i : order) {
+        const double count = termCount(anchor, ends[i]);
+        if (!(count <= kMostTerms)) break;
+        if (count > done) result = addTerms(op, f, anchor, done, count, result), done = count;
+        out[i] = result;
+    }
 }
 
 bool Program::operator==(const Program& o) const {
@@ -356,16 +488,32 @@ void Program::evalInputs(const double* const* in, double* out, std::size_t n) co
             if (in[i]) regs[i] = const_cast<double*>(in[i] + at);
         for (const Instr& i : code) {
             if (!isLoop(i.op)) {
-                run(i, regs[i.dst], regs[i.a], regs[i.b], regs[i.c], count);
+                kLoops[std::size_t(i.op)](regs[i.dst], regs[i.a], regs[i.b], regs[i.c], i.imm, count);
                 continue;
             }
             const Loop& loop = loops[i.c];
             loopInputs.resize(2 + loop.outer.size());
-            for (std::size_t k = 0; k < count; ++k) {
-                loopInputs[0] = usesX ? regs[0][k] : 0;
-                loopInputs[1] = usesY ? regs[1][k] : 0;
+            auto setInputs = [&](std::size_t k) {
+                loopInputs[0] = loop.body.usesX ? regs[0][k] : 0;
+                loopInputs[1] = loop.body.usesY ? regs[1][k] : 0;
                 for (std::size_t o = 0; o < loop.outer.size(); ++o)
                     loopInputs[2 + o] = regs[loop.outer[o]][k];
+            };
+            auto same = [&](const double* v) {
+                return std::all_of(v, v + count, [&](double other) { return other == v[0]; });
+            };
+            const bool sameInputs =
+                (!loop.body.usesX || same(regs[0])) && (!loop.body.usesY || same(regs[1])) &&
+                std::all_of(loop.outer.begin(), loop.outer.end(),
+                            [&](std::uint16_t r) { return same(regs[r]); });
+            if (loop.continues && sameInputs) {
+                setInputs(0);
+                runLoops(i.op, loop.body, loopInputs.data(), regs[i.a], regs[i.b], regs[i.dst],
+                         count);
+                continue;
+            }
+            for (std::size_t k = 0; k < count; ++k) {
+                setInputs(k);
                 regs[i.dst][k] =
                     runLoop(i.op, loop.body, loopInputs.data(), regs[i.a][k], regs[i.b][k]);
             }

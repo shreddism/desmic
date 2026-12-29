@@ -18,6 +18,8 @@ struct Failure {
 };
 [[noreturn]] void fail(std::string message);
 [[noreturn]] void failType(std::string message);
+// Fails unless a function got as many arguments as it takes.
+void checkCount(const std::string& function, std::size_t given, std::size_t wanted);
 
 // ---------------------------------------------------------------- tokens
 
@@ -36,6 +38,11 @@ struct Token {
 std::vector<Token> tokenize(std::string_view line, bool tolerant = false);
 bool isRelation(const Token& t);
 bool isConstantName(std::string_view s); // e, pi, ...
+int nesting(const Token& t);             // 1 for ( [ {, -1 for ) ] }, otherwise 0
+bool endsOperand(const Token& t);        // whether something that has a value can end with it
+bool isDigit(char c);
+bool isAlpha(char c);
+bool isNote(std::string_view line); // starts with a quotation mark
 
 // ---------------------------------------------------------------- syntax tree
 

@@ -281,6 +281,9 @@ std::string writePreferences(const Preferences& p) {
     for (std::size_t i = 0; i < p.theme.colors.size(); ++i)
         w.put("", "color-" + std::to_string(i + 1), color(p.theme.colors[i]));
     if (p.plainInput) w.put("", "plain-input");
+    if (p.expressionSize != Preferences{}.expressionSize)
+        w.put("", "expression-size", number(p.expressionSize));
+    if (!p.simplify) w.put("", "no-simplification");
     return w.text;
 }
 
@@ -293,6 +296,9 @@ Preferences readPreferences(std::string_view text) {
         for (std::size_t i = 0; i < p.theme.colors.size(); ++i)
             if (key == "color-" + std::to_string(i + 1)) readColor(value, p.theme.colors[i]);
         if (key == "plain-input") p.plainInput = true;
+        if (key == "expression-size")
+            readClamped(value, p.expressionSize, kMinExpressionSize, kMaxExpressionSize);
+        if (key == "no-simplification") p.simplify = false;
         return true;
     });
     return p;

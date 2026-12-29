@@ -93,7 +93,7 @@ App::App(Plotter& plotter, CurveRenderer& renderer, SDL_Window* window, std::fun
 // `complete` includes the view, and where the document is saved.
 Document App::document(bool complete) const {
     Document d;
-    d.rows.assign(rows_.begin(), rows_.end());
+    d.rows.assign(rows_.begin(), rows_.begin() + std::ptrdiff_t(writtenRows()));
     d.settings = settings_;
     if (complete) {
         d.file = path_;
@@ -112,7 +112,8 @@ void App::load(const Document& d) {
         rows_.push_back(std::move(row));
     }
     nextColor_ = rows_.size();
-    if (rows_.empty()) addRow(0);
+    keepBlankLine();
+    selected_ = -1;
     settings_ = d.settings;
     view_.logX = settings_.x.isLog;
     view_.logY = settings_.y.isLog;
@@ -177,6 +178,7 @@ void App::startWithExpressions(const std::vector<std::string>& expressions) {
         nextColor_ = 0;
     }
     for (const std::string& e : expressions) addRow(rows_.size(), e);
+    keepBlankLine();
     focus_ = int(rows_.size()) - 1;
     markSaved();
 }

@@ -13,7 +13,7 @@
 #include "curve_renderer.h"
 #include "document.h"
 #include "expression.h"
-#include "formula.h"
+#include "formula_edit.h"
 #include "history.h"
 #include "plotter.h"
 
@@ -21,12 +21,17 @@ struct SDL_Window;
 
 namespace desmic {
 
+// Size of the text outside the expression list, which has a setting of its own.
+constexpr float kInterfaceSize = 17;
+
 struct Row : RowData {
     int id = 0;
     Analysis analysis{};
     // What was last sent to the plotter.
     std::shared_ptr<const Curve> plotted{};
     View plottedView{};
+
+    bool isBlank() const { return input.text.empty() && input.columns.empty(); }
 };
 
 class App {
@@ -79,6 +84,10 @@ private:
 
     // Expression list (panel.cpp)
     void addRow(std::size_t at, std::string text = {});
+    // The list always ends with a blank line to write in. It isn't saved or part of undo.
+    std::size_t writtenRows() const { return rows_.size() - (!rows_.empty() && rows_.back().isBlank()); }
+    void keepBlankLine();
+    void dropBlankLine();
     void analyzeRows();
     void removeRow(std::size_t index);
     void handleUndoKeys();
@@ -86,9 +95,13 @@ private:
     void restore(const History::State& state);
     void recordHistory();
     void drawPanel();
+    enum class Item { None, Expression, Note, Table };
+    Item drawAddMenu();
+    void addItem(Item item);
     void scrollByTouch();
     struct RowChanges {
         int insertAt = -1, removeAt = -1, moveFrom = -1, moveTo = -1;
+        int cleared = -1; // everything in it was just deleted
         std::string insertText;
     };
     void drawRow(int index, bool takeFocus, RowChanges& changes);
@@ -111,7 +124,6 @@ private:
     void formulaText(const std::string& text); // like ImGui::TextDisabled
 
     // Tables (table.cpp)
-    void addTable(std::size_t at);
     void makeTable(Row& row);
     void addColumn(Row& row);
     std::string unusedName(char letter) const;
@@ -129,6 +141,7 @@ private:
     void drawSettings();
     void drawAxisSettings(bool isX);
     void drawTheme();
+    void drawAdvanced();
 
     // Graph (graph.cpp)
     void drawGraph();
@@ -180,6 +193,7 @@ private:
     std::size_t nextColor_ = 0;
     int focus_ = -1;      // row that takes keyboard focus in the next frame
     int caretToEnd_ = -1; // id of the row whose caret should move once it's active
+    int selected_ = -1;   // id of the row that was typed in last; new items go below it
     struct Cell {
         int row = -1; // id
         int column = 0, line = 0;
@@ -199,7 +213,8 @@ private:
         float size = 0;
         Formula formula;
         float scroll = 0;
-        int caret = 0;
+        Caret caret{};
+        Ghosts ghosts{};
     };
     std::unordered_map<ImGuiID, CachedFormula> formulas_;
     bool formulaDrag_ = false;    // selecting with the mouse
@@ -254,8 +269,20 @@ private:
     double seenAt_ = 0;
 };
 
+// The interface's own text size, for as long as this exists. For what belongs to the
+// expression list but isn't part of it, such as menus.
+struct InterfaceFont {
+    InterfaceFont() { ImGui::PushFont(nullptr, kInterfaceSize); }
+    ~InterfaceFont() { ImGui::PopFont(); }
+    InterfaceFont(const InterfaceFont&) = delete;
+};
+// ImGui::SetItemTooltip in that size.
+void tooltip(const char* text);
 // ImGui::BeginPopup, for popups that Escape should close.
 bool beginMenu(const char* id);
+// With at most that many digits, like "%.*g".
+std::string shortNumber(double value, int digits);
+ImU32 toColor(const Color& color, float opacity);
 // Rounds to a multiple of `step`, without leftovers like 0.30000000000000004.
 double roundTo(double value, double step);
 // Keeps the scale where doubles can still tell neighboring pixels apart.

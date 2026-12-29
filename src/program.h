@@ -3,9 +3,12 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace desmic {
+
+inline constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
 enum class Op : std::uint8_t {
     // inputs; Param is the variable of a loop, or a placeholder while compiling
@@ -20,6 +23,11 @@ enum class Op : std::uint8_t {
     Neg, Abs, Sign, Floor, Ceil, Round, Sqrt, Cbrt, Exp, Ln, Log10,
     Sin, Cos, Tan, Asin, Acos, Atan, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Factorial, Digamma,
     Erf,
+    // Parts of solved integrals, accurate also where the textbook formulas become 0/0.
+    // The moments are integrals of s^imm f(a s) for s from 0 to 1, where f is exp, or
+    // cos for even imm and sin for odd. The means are averages of u^imm for u from a to b,
+    // where the power is that of Pow, PowOdd or PowEven.
+    ExpMoment, TrigMoment, MeanPow, MeanPowOdd, MeanPowEven,
     // loops from a to b over another program
     Sum, Product, Integral,
 };
@@ -71,10 +79,15 @@ public:
 struct Program::Loop {
     Program body;
     std::vector<std::uint16_t> outer; // registers with the values of its other variables
+    bool continues = true; // results may continue from each other, see runLoops
     bool operator==(const Loop&) const = default;
 };
 
 // `inputs` has the values of all the body's inputs but the last.
 double runLoop(Op op, const Program& body, const double* inputs, double from, double to);
+// For many limits with the same inputs. If they have an end in common, each result
+// continues from the one before instead of starting over.
+void runLoops(Op op, const Program& body, const double* inputs, const double* from,
+              const double* to, double* out, std::size_t n);
 
 } // namespace desmic

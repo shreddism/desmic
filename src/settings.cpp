@@ -5,7 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
+#include <cstdlib>
 
 namespace desmic {
 namespace {
@@ -19,6 +19,10 @@ bool isDark(const Color& c) { return 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2] <
 
 } // namespace
 
+ImU32 toColor(const Color& c, float opacity) {
+    return ImGui::ColorConvertFloat4ToU32({c[0], c[1], c[2], opacity});
+}
+
 ImU32 App::blend(float amount, float alpha) const {
     return ImGui::ColorConvertFloat4ToU32(
         mix(preferences_.theme.background, preferences_.theme.text, amount, alpha));
@@ -29,10 +33,7 @@ Color App::baseColor(const Style& s) const {
     return s.swatch >= 0 && s.swatch < int(colors.size()) ? colors[std::size_t(s.swatch)] : s.color;
 }
 
-ImU32 App::color(const Style& s) const {
-    const Color c = baseColor(s);
-    return ImGui::ColorConvertFloat4ToU32({c[0], c[1], c[2], s.opacity});
-}
+ImU32 App::color(const Style& s) const { return toColor(baseColor(s), s.opacity); }
 
 // Everything around the graph takes its colors from the background and the text.
 void App::applyTheme() {
@@ -122,6 +123,15 @@ void App::drawSettings() {
     bool formulas = !preferences_.plainInput;
     if (ImGui::Checkbox("Formatted math", &formulas)) preferences_.plainInput = !formulas;
     ImGui::SetItemTooltip("Show fractions, powers and symbols the way they're written by hand");
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Expression size");
+    ImGui::SameLine(half);
+    ImGui::SetNextItemWidth(150);
+    ImGui::SliderFloat("##size", &preferences_.expressionSize, kMinExpressionSize,
+                       kMaxExpressionSize, "%.0f px", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::Separator();
+    if (ImGui::Button("Advanced...")) ImGui::OpenPopup("advanced");
+    drawAdvanced();
     ImGui::EndPopup();
     ImGui::PopStyleVar();
 }
@@ -144,14 +154,10 @@ void App::drawAxisSettings(bool isX) {
         const int id = (isX ? 0 : 2) + i;
         // Follow the view, except in the field being typed in.
         if (editedRange_ != id) {
-            char buffer[40];
-            std::snprintf(buffer, sizeof buffer, "%.6g", shown[i]);
+            rangeText_[id] = shortNumber(shown[i], 6);
             // The parser reads "e" as a constant, so scientific notation won't do.
-            rangeText_[id] = buffer;
-            if (rangeText_[id].find('e') != std::string::npos) {
-                std::snprintf(buffer, sizeof buffer, "%.6g", shown[i]);
-                rangeText_[id] = formatNumber(std::strtod(buffer, nullptr));
-            }
+            if (rangeText_[id].find('e') != std::string::npos)
+                rangeText_[id] = formatNumber(std::strtod(rangeText_[id].c_str(), nullptr));
         }
         ImGui::PushID(i);
         if (i) ImGui::SameLine();
@@ -212,6 +218,15 @@ void App::drawTheme() {
         ImGui::ColorEdit3(("Graph color " + std::to_string(i + 1)).c_str(), t.colors[i].data(), flags);
     ImGui::PopItemWidth();
     if (!(t == before)) applyTheme();
+    ImGui::EndPopup();
+}
+
+void App::drawAdvanced() {
+    if (!beginMenu("advanced")) return;
+    if (ImGui::Checkbox("Expression simplification", &preferences_.simplify)) changed_ = true;
+    ImGui::SetItemTooltip("Use formulas and other shortcuts for integrals, sums and powers.\n"
+                          "Turn this off to compare with calculating them step by step,\n"
+                          "which can be much slower.");
     ImGui::EndPopup();
 }
 

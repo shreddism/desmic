@@ -7,7 +7,8 @@ import math
 import os
 import time
 
-from driver import (ADD_TABLE_EMPTY, REDO, RESET, SETTINGS, UNDO, Failed, handle)
+from driver import (ADD, ADD_EXPRESSION, ADD_NOTE, ADD_TABLE, ADVANCED, REDO, RESET, SETTINGS,
+                    SIMPLIFICATION, UNDO, Failed, handle)
 
 ALL = {}
 
@@ -37,9 +38,9 @@ def undo(app):
     app.type("y=x")
     app.expect_rows("a=1", "(a,2)", "y=x")
     app.ctrl("z")
-    app.expect_rows("a=1", "(a,2)", "")
-    app.ctrl("z")
     app.expect_rows("a=1", "(a,2)")
+    app.ctrl("z")
+    app.expect_rows("a=1")
     app.ctrl("y")
     app.ctrl("z", shift=True)
     app.expect_rows("a=1", "(a,2)", "y=x")
@@ -55,7 +56,7 @@ def undo(app):
     app.expect_rows("a = 5", "(a,6)", "y=x")
     for _ in range(12):
         app.ctrl("z")
-    app.expect_rows("")
+    app.expect_rows()
     for _ in range(12):
         app.ctrl("y")
     app.expect_rows("a = 5", "(a,6)", "y=x")
@@ -77,6 +78,123 @@ def fast_typing(app):
     app.ctrl("z")
     app.type("c=1", 0.005)
     app.expect_rows(*["a=3", "y=x"] * 5, "a=3", "y=x+7", "c=1")
+
+
+@scenario()
+def blank_line(app):
+    """The list always ends with one blank line, which isn't saved."""
+    app.shot()
+    app.type("y=x")
+    app.expect_rows("y=x")
+    app.shot()
+    app.click(200, handle(1)[1])
+    app.type("a")
+    app.key("BackSpace")  # leaves only one blank line, so this is the one below the first
+    app.key("BackSpace")  # to the end of the first
+    app.type("+1")
+    app.expect_rows("y=x+1")
+    app.key("Return")  # to the line that's there already
+    app.type("b=2")
+    app.key("Up", "Return")  # a new one in between
+    app.type("c=3")
+    app.expect_rows("y=x+1", "c=3", "b=2")
+    app.drag(handle(0), (22, 250))  # onto the blank line, so to the end
+    app.expect_rows("c=3", "b=2", "y=x+1")
+    app.shot()
+    app.click(317, 57)
+    app.click(317, 57)
+    app.click(317, 57)
+    app.expect_rows()
+    app.click(317, 57)  # the blank line has no button
+    app.settle()
+    app.shot()
+    app.click(200, 57)
+    app.key("Return")  # blank lines can still be made, and removed again
+    app.key("Return")
+    app.type("d=4")
+    app.expect_rows("", "", "d=4")
+    app.key(*["BackSpace"] * 5)
+    app.expect_rows()
+    app.type("e=5")
+    app.expect_rows("e=5")
+
+
+@scenario("a=1", "b=2")
+def add_menu(app):
+    """Adding things below the selected line, or at the end."""
+    app.click(200, 57)
+    app.click(*ADD)
+    app.shot()
+    app.click(*ADD_EXPRESSION)
+    app.type("c=3")
+    app.expect_rows("a=1", "c=3", "b=2")
+    app.click(*ADD)
+    app.click(*ADD_NOTE)
+    app.type("hello")
+    app.expect_rows("a=1", "c=3", '"hello', "b=2")
+    app.click(1100, 700)
+    app.click(*ADD)
+    app.click(*ADD_TABLE)
+    app.type("7")
+    app.expect("the table", lambda: app.lines("row", "cell"),
+               ["row a=1", "row c=3", 'row "hello', "row b=2", "row", "cell 7"])
+    app.shot()
+    app.ctrl("z")
+    app.ctrl("z")
+    app.expect_rows("a=1", "c=3", '"hello', "b=2")
+
+
+@scenario("y=int_0^1 e^(-t x) dt")
+def advanced(app):
+    """Turning off simplification, which stays after a restart, and turning it on again."""
+    def off():
+        with open(app.path("preferences")) as f:
+            return "no-simplification\n" in f
+    app.settle()
+    app.click(*SETTINGS)
+    app.shot()
+    app.click(*ADVANCED)
+    app.shot()
+    app.click(*SIMPLIFICATION)
+    app.expect("whether simplification is off", off, True)
+    app.shot()
+    app.key("Escape", "Escape")
+    app.settle()
+    app.quit()
+    app.start()
+    app.click(*SETTINGS)
+    app.click(*ADVANCED)
+    app.shot()
+    app.click(*SIMPLIFICATION)
+    app.expect("whether simplification is off", off, False)
+
+
+@scenario("y=x^2/4-(x+1)/(x-2)", "a=2", "(5cos t,3sin t)", "y=sin(q x)+B", "L=[1...30]")
+def text_size(app):
+    """The size of the expressions, which stays after a restart."""
+    def sizes():
+        with open(app.path("preferences")) as f:
+            return [line for line in f if line.startswith("expression-size")]
+    app.shot()
+    app.click(*SETTINGS)
+    app.drag((1160, 652), (1300, 652))
+    app.expect("the size", sizes, ["expression-size 36\n"])
+    app.shot()
+    app.key("Escape")
+    app.settle()
+    app.quit()
+    app.start()
+    app.expect("the size", sizes, ["expression-size 36\n"])
+    app.shot()
+    app.quit()
+    os.remove(app.path("preferences"))
+    app.start()
+    app.click(200, 70)
+    app.key("End")
+    app.type("+1")
+    app.wait(lambda: app.rows()[0] == "y=x^2/4-(x+1)/(x-2)+1", "typing at the default size")
+    app.click(24, 60, 3)  # the menu keeps its size
+    app.shot()
 
 
 @scenario("a=2", "y=a sin(x)")
@@ -165,7 +283,138 @@ def formulas(app):
     app.type("d/dx x^3")
     app.key("Up")  # the caret isn't in the fraction, so this goes to the row above
     app.type("+1")
-    app.expect_rows("int_0^x sin(t) dt+1", "d/dx x^3")
+    app.expect_rows("int_{0}^{x} sin(t) dt+1", "d/dx x^{3}")
+    app.shot()
+
+
+@scenario("y=x^2", "a=x^(2n)+x_(1)")
+def scripts(app):
+    """Getting in and out of superscripts and subscripts, and editing around them."""
+    app.shot()  # with parentheses
+    app.click(200, 57)
+    app.key("Down", "Up")  # out of the row and back, to its end
+    app.key("Left")  # into the power, without changing the text
+    app.shot()
+    app.type("n")
+    app.key("Right")
+    app.shot()
+    app.type("2x")
+    app.expect_rows("y=x^{2n}2x", "a=x^(2n)+x_(1)")
+    app.replace("y^2")
+    app.key("Right")
+    app.type("2x")
+    app.expect_rows("y^{2}2x", "a=x^(2n)+x_(1)")
+    app.key("Left", "Left", "Up")
+    app.type("3")
+    app.key("Down")
+    app.type("+x_1^2")
+    app.key("Down")  # to the subscript
+    app.type("5")
+    app.key("Up")
+    app.type("7", 0.005)
+    app.expect_rows("y^{23}+x_{15}^{27}2x", "a=x^(2n)+x_(1)")
+    app.shot()
+    app.key("End", "BackSpace", "BackSpace", "BackSpace", "BackSpace", "BackSpace")
+    app.expect_rows("y^{23}+x_{15}^{}", "a=x^(2n)+x_(1)")
+    app.shot()
+    app.key("BackSpace")
+    app.expect_rows("y^{23}+x_{15}", "a=x^(2n)+x_(1)")
+    app.ctrl("z")
+    app.wait(lambda: app.rows()[0] != "y^{23}+x_{15}", "undo")
+    app.replace("x^23")
+    with app.holding("Shift"):
+        app.key("Left")
+    app.ctrl("c")
+    app.key("End")
+    app.ctrl("v")
+    app.expect_rows("x^{23}3", "a=x^(2n)+x_(1)")
+    with app.holding("Shift"):
+        app.key("Left", "Left", "Left")  # part of the power, so all of it
+    app.shot()
+    app.ctrl("x")
+    app.expect_rows("x", "a=x^(2n)+x_(1)")
+    app.ctrl("v")
+    app.type("+1")
+    app.expect_rows("x^{23}3+1", "a=x^(2n)+x_(1)")
+    app.replace("e^x^2")
+    app.key("Return")
+    app.type("sum_{n=1}^{5} n x", 0.005)
+    app.expect_rows("e^{x^{2}}", "sum_{n=1}^{5} n x", "a=x^(2n)+x_(1)")
+    app.shot()
+
+
+@scenario("y=x")
+def radicals(app):
+    """Typing in radicals, and changing which root they are."""
+    app.click(200, 57)
+    app.key("Down")
+    app.type("sqrt", 0.005)
+    app.expect_rows("y=x", "sqrt()")
+    app.shot()
+    app.type("x+1", 0.005)
+    app.key("Right")
+    app.type("+cbrtx", 0.005)
+    app.expect_rows("y=x", "sqrt(x+1)+root(3,x)")
+    app.shot()
+    app.key("Left", "Up", "BackSpace")
+    app.shot()
+    app.type("n+1")
+    app.key("Down")
+    app.type("2")
+    app.expect_rows("y=x", "sqrt(x+1)+root(n+1,2x)")
+    app.shot()
+    app.key("Home", "Right", "Up")  # room for an index
+    app.type("5")
+    app.expect_rows("y=x", "root(5,x+1)+root(n+1,2x)")
+    app.shot()
+    app.ctrl("a")
+    app.type("1/nthroot4,x^2", 0.005)
+    app.key("Right", "Right")
+    app.type("=y")
+    app.expect_rows("y=x", "1/root(4,x^{2})=y")
+    app.shot()
+    app.key("Home", "Up")  # nothing to go to here but the row above
+    app.type("3")
+    app.expect("the row above", lambda: "3" in app.rows()[0], True)
+
+
+@scenario("y=x")
+def brackets(app):
+    """The other bracket appears by itself, and stays a ghost until it's settled."""
+    app.click(200, 57)
+    app.key("Down")
+    app.type("2(x+1", 0.005)
+    app.expect_rows("y=x", "2(x+1)")
+    app.shot()  # with a faint one
+    app.type(")3", 0.005)
+    app.expect_rows("y=x", "2(x+1)3")
+    app.shot()
+    app.key("Left", "BackSpace")  # it moves to the end
+    app.expect_rows("y=x", "2(x+13)")
+    app.shot()
+    app.key("BackSpace", "BackSpace")
+    app.type(")")  # and here it goes back to where it's typed
+    app.expect_rows("y=x", "2(x)3")
+    app.ctrl("z")
+    app.expect("undo", lambda: "2(x)3" in app.rows(), False)
+    app.ctrl("y")
+    app.expect_rows("y=x", "2(x)3")
+    app.click(200, 57)
+    app.key("Down")
+    app.replace("x+1")
+    with app.holding("Shift"):
+        app.key("Left", "Left", "Left")
+    app.type("(")
+    app.expect_rows("y=x", "(x+1)")
+    app.key("End")
+    app.type("/[(x,2", 0.005)
+    app.expect_rows("y=x", "(x+1)/[(x,2)]")
+    app.shot()
+    app.ctrl("a")
+    app.key("BackSpace")  # or they'd go around what's selected
+    app.type("{x>0:|x|,1/(x+2")
+    app.expect_rows("y=x", "{x>0:|x|,1/(x+2)}")
+    app.key("Up")
     app.shot()
 
 
@@ -173,7 +422,8 @@ def formulas(app):
 
 
 def fill_table(app):
-    app.click(*ADD_TABLE_EMPTY)
+    app.click(*ADD)
+    app.click(*ADD_TABLE)
     for value in "123":
         app.type(value)
         app.key("Return")
@@ -203,9 +453,11 @@ def tables(app):
                ["cell 5", "cell 6", "cell 3", "cell 7", "cell 8.5", "cell 5"])
     app.click(313, 92)
     app.click(260, 92)
-    app.replace("x_1^2/4")
+    app.replace("x_1^2")
+    app.key("Right")
+    app.type("/4")
     app.expect("the new column", lambda: app.lines("column"),
-               ["column x_1", "column y_1", "column x_1^2/4"])
+               ["column x_1", "column y_1", "column x_{1}^{2}/4"])
     app.shot()
 
 
@@ -217,7 +469,7 @@ def regression(app):
     app.type("y_1~m x_1+b")
     app.key("Return")
     app.type("(1,m+b)")  # follows the line, and shows what was found
-    app.expect_rows("", "y_1~m x_1+b", "(1,m+b)")
+    app.expect_rows("", "y_{1}~m x_{1}+b", "(1,m+b)")
     app.shot()
     app.drag(app.at(2, 4), app.at(2, 7))
     app.expect("the point to move", lambda: app.lines("cell")[4:5], ["cell 7"])
@@ -235,20 +487,35 @@ def zoom(app):
     app.click(*RESET)
     app.expect_view(0, 0, unit, unit)
     app.move(900, 200)
-    with app.holding("Shift"):
+    with app.holding("Shift"):  # does nothing away from the axes
+        app.scroll(-5)
+        time.sleep(0.5)
+        if is_blue(app.pixel(*axis)):
+            raise Failed("Shift highlights an axis that's far away")
+        app.settle()
+        app.expect_view(0, 0, unit, unit)
+        app.move(817, 404)  # close to both, but closer to x
         app.wait(lambda: is_blue(app.pixel(*axis)), "the x axis to turn blue")
-        app.move(860, 200)
+        app.move(814, 300)
+        app.wait(lambda: not is_blue(app.pixel(*axis)), "the y axis to take over")
+        app.scroll(-3)
+        app.expect_view(0, None, unit, unit / 0.88 ** 3)
+    app.click(*RESET)
+    app.expect_view(0, 0, unit, unit)
+    app.move(860, 420)
+    with app.holding("Shift"):
+        app.wait(lambda: is_blue(app.pixel(*axis)), "the x axis to turn blue again")
         # The y axis comes close to the mouse, but it has to stay with x.
         app.scroll(-10)
         app.expect_view(None, 0, unit / 0.88 ** 10, unit)
     app.wait(lambda: not is_blue(app.pixel(*axis)), "the axis to turn black")
     app.click(*RESET)
     app.move(1000, 600)
-    with app.holding("Ctrl"):
-        app.scroll(3)
-        app.expect_view(0, None, unit, unit * 0.88 ** 3)
-    app.click(*RESET)
     app.expect_view(0, 0, unit, unit)
+    with app.holding("Ctrl"):  # does nothing
+        app.scroll(3)
+        app.settle()
+        app.expect_view(0, 0, unit, unit)
     app.click(200, 57)
     app.type("+1")
     with app.holding("Shift"):  # as for typing a capital
@@ -389,13 +656,15 @@ def theme(app):
 @scenario()
 def files(app):
     """The session after a crash, then saving, a new graph, and opening again."""
-    app.type("y=x^2/4")
+    app.type("y=x^2")
+    app.key("Right")
+    app.type("/4")
     app.key("Return")
     app.type("a=3")
-    app.expect_rows("y=x^2/4", "a=3")
+    app.expect_rows("y=x^{2}/4", "a=3")
     app.kill()
     app.start()
-    app.expect_rows("y=x^2/4", "a=3")
+    app.expect_rows("y=x^{2}/4", "a=3")
     app.ctrl("s")
     time.sleep(0.4)
     app.shot()
@@ -406,22 +675,22 @@ def files(app):
     app.click(200, 105)
     app.key("End")
     app.type("7")
-    app.expect_rows("y=x^2/4", "a=37")
+    app.expect_rows("y=x^{2}/4", "a=37")
     app.ctrl("n")
     time.sleep(0.4)
     app.shot()  # asks about the change
     app.key("Escape")
     app.settle()
-    app.expect_rows("y=x^2/4", "a=37")
+    app.expect_rows("y=x^{2}/4", "a=37")
     app.ctrl("s")
     app.wait(lambda: "row a=37\n" in open(saved), "the change to be saved")
     app.ctrl("n")
-    app.expect_rows("")
+    app.expect_rows()
     app.ctrl("o")
     time.sleep(0.4)
     app.replace("graph.desmic")
     app.key("Return")
-    app.expect_rows("y=x^2/4", "a=37")
+    app.expect_rows("y=x^{2}/4", "a=37")
 
 
 @scenario("L=[1...5]", "y=L sin(x)", "int_0^x sin(t^2) dt", "r=theta")

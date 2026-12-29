@@ -37,20 +37,26 @@ bool History::record(State now, std::uint64_t gesture) {
     if (same(now, states_[at_])) return false;
     states_.resize(at_ + 1);
     const bool sameList = sameRows(now, states_[at_]);
-    if (sameList && at_ > 0 && gesture == gesture_) {
-        states_[at_] = std::move(now);
+    // The first character in the blank line at the end adds a row, and the rest of what's
+    // typed belongs to the same step.
+    const bool startsLine = now.size() == states_[at_].size() + 1 && !now.back().data.input.text.empty();
+    if (at_ > 0 && gesture == gesture_) {
         // Back where it started: not a step after all.
-        if (same(states_[at_], states_[at_ - 1])) {
+        if (same(now, states_[at_ - 1])) {
             states_.pop_back();
             --at_;
             gesture_ = 0;
+            return true;
         }
-        return true;
+        if (sameList) {
+            states_[at_] = std::move(now);
+            return true;
+        }
     }
     states_.push_back(std::move(now));
     if (states_.size() > kMaxSteps + 1) states_.erase(states_.begin());
     at_ = states_.size() - 1;
-    gesture_ = sameList ? gesture : 0;
+    gesture_ = sameList || startsLine ? gesture : 0;
     return true;
 }
 

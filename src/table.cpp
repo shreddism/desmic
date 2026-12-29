@@ -6,13 +6,12 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <utility>
 
 namespace desmic {
 namespace {
 
-constexpr float kMinColumnWidth = 58;
+constexpr float kMinColumnWidth = 3.4f; // relative to the size of the text
 constexpr std::size_t kMaxColumns = 50, kMaxLines = 10000;
 
 std::size_t usedLines(const Input& input) {
@@ -25,11 +24,6 @@ std::size_t usedLines(const Input& input) {
 
 } // namespace
 
-void App::addTable(std::size_t at) {
-    addRow(at);
-    makeTable(rows_[at]);
-}
-
 // The first name like y_1 that's still free.
 std::string App::unusedName(char letter) const {
     for (int i = 1;; ++i) {
@@ -38,7 +32,7 @@ std::string App::unusedName(char letter) const {
             const auto& columns = r.input.columns;
             return r.analysis.name == name ||
                    std::any_of(columns.begin(), columns.end(),
-                               [&](const Column& c) { return c.header == name; });
+                               [&](const Column& c) { return columnName(c.header) == name; });
         });
         if (!used) return name;
     }
@@ -106,7 +100,8 @@ void App::drawTable(int index, bool takeFocus) {
     // Columns share the width. If they don't fit, the table scrolls sideways.
     const float buttonWidth = height;
     const float available = ImGui::GetContentRegionAvail().x - buttonWidth - 4;
-    const float width = std::max(kMinColumnWidth, std::floor(available / float(columns)));
+    const float width = std::max(std::floor(kMinColumnWidth * ImGui::GetFontSize()),
+                                 std::floor(available / float(columns)));
     const bool scrolls = width * float(columns) > available + 1;
     const float shownLines = float(std::min(lines, 14));
     // Formulas in the header can make it taller, which is known once it's drawn.
@@ -126,15 +121,18 @@ void App::drawTable(int index, bool takeFocus) {
             if (c) ImGui::SameLine();
             ImGui::SetNextItemWidth(cellWidth);
             drawHeader(r, c);
-            if (columns > 2 && ImGui::BeginPopupContextItem("column")) {
-                if (ImGui::MenuItem("Delete column")) remove = c;
-                ImGui::EndPopup();
+            if (columns > 2) {
+                const InterfaceFont font;
+                if (ImGui::BeginPopupContextItem("column")) {
+                    if (ImGui::MenuItem("Delete column")) remove = c;
+                    ImGui::EndPopup();
+                }
             }
             ImGui::PopID();
         }
         ImGui::SameLine();
         if (ImGui::Button("+", {buttonWidth, height})) addColumn(r);
-        ImGui::SetItemTooltip("Add a column");
+        tooltip("Add a column");
         headerHeight = ImGui::GetCursorPosY() - top;
 
         ImGuiListClipper clipper;
@@ -169,7 +167,7 @@ void App::drawHeader(Row& r, int c) {
     if (c >= 1) {
         // The dot shows the column's color and opens its style menu.
         if (ImGui::InvisibleButton("dot", {height * 0.7f, height})) ImGui::OpenPopup("style");
-        ImGui::SetItemTooltip("Color and style");
+        tooltip("Color and style");
         const ImVec2 center{at.x + height * 0.38f, at.y + height / 2};
         Style& style = r.columnStyle(c);
         ImGui::GetWindowDrawList()->AddCircleFilled(center, height * 0.2f, color(style));
@@ -195,9 +193,7 @@ void App::drawCell(Row& r, int c, int line) {
         std::string text;
         if (c < int(r.analysis.columns.size()) && l < r.analysis.columns[c].size()) {
             const double v = r.analysis.columns[c][l];
-            char buffer[40];
-            std::snprintf(buffer, sizeof buffer, "%.6g", v);
-            text = std::isnan(v) ? "" : buffer;
+            text = std::isnan(v) ? "" : shortNumber(v, 6);
         }
         ImGui::BeginDisabled();
         ImGui::InputText("##cell", &text, ImGuiInputTextFlags_ReadOnly);

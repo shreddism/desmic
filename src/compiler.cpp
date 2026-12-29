@@ -12,7 +12,6 @@ namespace desmic {
 namespace {
 
 constexpr std::size_t kMaxNodes = 400000, kMaxItems = 10000;
-constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr double kDegree = std::numbers::pi / 180;
 
 } // namespace
@@ -26,9 +25,10 @@ int Compiler::number(Val v) {
 }
 
 bool Compiler::isConstant(Val v) const {
-    if (v.isList())
-        return std::all_of(lists_[v.list].begin(), lists_[v.list].end(),
-                           [&](Val i) { return isConstant(i); });
+    if (v.isList()) {
+        const auto& list = lists_[v.list];
+        return std::all_of(list.begin(), list.end(), [&](Val i) { return isConstant(i); });
+    }
     return isConstant(v.x) && (!v.isPoint() || isConstant(v.y));
 }
 
@@ -105,16 +105,18 @@ int Compiler::add(Op op, int a, int b, double imm, int c) {
 }
 
 int Compiler::power(int a, int b) {
+    if (simplifies_ && isValue(a, std::numbers::e)) return add(Op::Exp, b);
     if (!isConstant(b) || (isConstant(a) && constantValue(a) >= 0)) return add(Op::Pow, a, b);
     const double e = constantValue(b);
     if (e == std::floor(e)) {
-        if (e < 1 || e > 16) return add(Op::Pow, a, b);
+        if (e < (simplifies_ ? -4 : 1) || e == 0 || e > 16) return add(Op::Pow, a, b);
         int result = -1;
-        for (int n = int(e), square = a;; square = add(Op::Mul, square, square)) {
+        for (int n = std::abs(int(e)), square = a;; square = add(Op::Mul, square, square)) {
             if (n & 1) result = result < 0 ? square : add(Op::Mul, result, square);
-            if (!(n >>= 1)) return result;
+            if (!(n >>= 1)) return e < 0 ? add(Op::Div, constant(1), result) : result;
         }
     }
+    if (simplifies_ && e == 0.5) return add(Op::Sqrt, a);
     // x^(1/3) is real for negative x: look for a fraction with an odd denominator.
     for (int q = 3; q < 100 && std::fabs(e) < 1e6; q += 2) {
         const double p = std::round(e * q);
@@ -124,29 +126,28 @@ int Compiler::power(int a, int b) {
     return add(Op::Pow, a, b);
 }
 
-template <class F> void Compiler::eachKid(const Value& v, F f) const {
-    if (isInput(v.op)) return;
-    f(v.a);
-    if (v.b >= 0) f(v.b);
-    if (isLoop(v.op)) f(loops_[v.c].body);
-    else if (v.c >= 0) f(v.c);
+int Compiler::plus(int a, int b) { return isValue(a, 0) ? b : isValue(b, 0) ? a : add(Op::Add, a, b); }
+int Compiler::minus(int a, int b) {
+    return isValue(b, 0) ? a : isValue(a, 0) ? add(Op::Neg, b) : add(Op::Sub, a, b);
+}
+int Compiler::times(int a, int b) {
+    if (isValue(a, 0) || isValue(b, 0)) return constant(0);
+    return isValue(a, 1) ? b : isValue(b, 1) ? a : add(Op::Mul, a, b);
+}
+int Compiler::over(int a, int b) {
+    return isValue(a, 0) ? constant(0) : isValue(b, 1) ? a : add(Op::Div, a, b);
 }
 
 // Marks what `root` depends on. Children always precede parents, so one backwards pass
 // finds everything.
-std::vector<char> Compiler::reachable(int root, bool intoLoops) const {
-    std::vector<char> marked(root + 1);
-    marked[root] = true;
-    for (int i = root; i >= 0; --i) {
-        if (!marked[i]) continue;
-        const Value& v = nodes_[i];
-        if (isLoop(v.op) && !intoLoops) {
-            marked[v.a] = marked[v.b] = true;
-            for (int input : loops_[v.c].free) marked[input] = true;
-        } else {
-            eachKid(v, [&](int kid) { marked[kid] = true; });
-        }
-    }
+std::vector<char> Compiler::reachable(int root, bool intoLoops, int first) const {
+    std::vector<char> marked(root - first + 1);
+    marked[root - first] = true;
+    for (int i = root; i >= first; --i)
+        if (marked[i - first])
+            eachKid(nodes_[i], intoLoops, [&](int kid) {
+                if (kid >= first) marked[kid - first] = true;
+            });
     return marked;
 }
 
@@ -157,6 +158,9 @@ int Compiler::loop(Op op, int from, int to, int body, int parameter) {
         if (used[i] && i != parameter && isInput(nodes_[i].op) && nodes_[i].op != Op::Const)
             l.free.push_back(i);
     if (l.free.empty() && isConstant(from) && isConstant(to)) {
+        body = simplify(body);
+        if (simplifies_)
+            if (const auto solved = solve(op, from, to, body, parameter)) return *solved;
         const double none[2] = {0, 0};
         return constant(runLoop(op, emit(body, {parameter}), none, constantValue(from),
                                 constantValue(to)));
@@ -166,58 +170,70 @@ int Compiler::loop(Op op, int from, int to, int body, int parameter) {
     return add(op, from, to, 0, it->second);
 }
 
-int Compiler::substitute(int in, int parameter, int value) {
-    const auto used = reachable(in, true);
-    if (parameter > in || !used[parameter]) return in;
-    std::vector<int> result(in + 1);
-    for (int i = 0; i <= in; ++i) {
-        if (!used[i]) continue;
+int Compiler::rebuild(int root, int parameter, int value, bool solving) {
+    // Nodes older than the parameter can't depend on it.
+    const int first = std::max(parameter, 0);
+    const auto used = reachable(root, true, first);
+    std::vector<int> results(root - first + 1);
+    auto now = [&](int node) { return node < first ? node : results[node - first]; };
+    for (int i = first; i <= root; ++i) {
+        if (!used[i - first]) continue;
         const Value v = nodes_[i]; // a copy, as the vector grows
-        result[i] = i;
+        int& result = results[i - first];
+        result = i;
         if (i == parameter) {
-            result[i] = value;
+            result = value;
         } else if (isLoop(v.op)) {
             const Loop l = loops_[v.c];
-            if (result[v.a] != v.a || result[v.b] != v.b || result[l.body] != l.body)
-                result[i] = loop(v.op, result[v.a], result[v.b], result[l.body], l.parameter);
+            const int a = now(v.a), b = now(v.b), body = now(l.body);
+            const auto solved =
+                solving ? solve(v.op, a, b, body, l.parameter) : std::optional<int>();
+            if (solved) result = *solved;
+            else if (a != v.a || b != v.b || body != l.body)
+                result = loop(v.op, a, b, body, l.parameter);
         } else if (!isInput(v.op)) {
-            const int a = result[v.a], b = v.b < 0 ? -1 : result[v.b],
-                      c = v.c < 0 ? -1 : result[v.c];
+            const int a = now(v.a), b = now(v.b), c = now(v.c);
             if (a == v.a && b == v.b && c == v.c) continue;
-            if (v.op == Op::Select) result[i] = select(a, b, c);
-            else result[i] = add(v.op, a, b, v.imm, c);
+            if (v.op == Op::Select) result = select(a, b, c);
+            else result = add(v.op, a, b, v.imm, c);
         }
     }
-    return result[in];
+    return now(root);
+}
+
+int Compiler::substitute(int in, int parameter, int value) {
+    return parameter > in ? in : rebuild(in, parameter, value, false);
+}
+
+int Compiler::simplify(int root) {
+    if (!simplifies_) return root;
+    const auto used = reachable(root, true);
+    for (int i = 0; i <= root; ++i)
+        if (used[i] && isLoop(nodes_[i].op)) return rebuild(root, -1, -1, true);
+    return root;
 }
 
 int Compiler::derivative(int of, int parameter) {
-    const auto used = reachable(of, true);
     const int zero = constant(0), one = constant(1);
-    std::vector<int> result(of + 1, zero);
-    if (parameter > of || !used[parameter]) return zero;
+    if (parameter > of) return zero;
+    // Nodes older than the parameter can't depend on it.
+    const auto used = reachable(of, true, parameter);
+    if (!used[0]) return zero;
+    std::vector<int> results(of - parameter + 1, zero);
+    auto derived = [&](int node) { return node < parameter ? zero : results[node - parameter]; };
 
-    // Leaving out zeros keeps results small, and defined wherever they should be.
-    auto plus = [&](int a, int b) { return a == zero ? b : b == zero ? a : add(Op::Add, a, b); };
-    auto minus = [&](int a, int b) {
-        return b == zero ? a : a == zero ? add(Op::Neg, b) : add(Op::Sub, a, b);
-    };
-    auto times = [&](int a, int b) {
-        return a == zero || b == zero ? zero : a == one ? b : b == one ? a : add(Op::Mul, a, b);
-    };
-    auto over = [&](int a, int b) { return a == zero ? zero : b == one ? a : add(Op::Div, a, b); };
     auto square = [&](int a) { return add(Op::Mul, a, a); };
 
-    for (int i = 0; i <= of; ++i) {
-        if (!used[i]) continue;
+    for (int i = parameter; i <= of; ++i) {
+        if (!used[i - parameter]) continue;
         const Value v = nodes_[i];
-        if (i == parameter) result[i] = one;
+        if (i == parameter) results[0] = one;
         if (isInput(v.op)) continue;
-        const int a = v.a, b = v.b, da = result[a], db = b < 0 ? zero : result[b];
-        int& d = result[i];
+        const int a = v.a, b = v.b, da = derived(a), db = derived(b);
+        int& d = results[i - parameter];
         if (isLoop(v.op)) {
             const Loop l = loops_[v.c];
-            const int inner = result[l.body];
+            const int inner = derived(l.body);
             if (v.op == Op::Product) {
                 // (f g h)' = f g h (f'/f + g'/g + h'/h)
                 if (inner != zero)
@@ -231,7 +247,7 @@ int Compiler::derivative(int of, int parameter) {
             }
             continue;
         }
-        if (da == zero && db == zero && (v.c < 0 || result[v.c] == zero)) continue;
+        if (da == zero && db == zero && derived(v.c) == zero) continue;
         switch (v.op) {
         case Op::Add: d = plus(da, db); break;
         case Op::Sub: d = minus(da, db); break;
@@ -256,7 +272,7 @@ int Compiler::derivative(int of, int parameter) {
         case Op::Atan2:
             d = over(minus(times(b, da), times(a, db)), add(Op::Add, square(a), square(b)));
             break;
-        case Op::Select: d = select(a, db, result[v.c]); break;
+        case Op::Select: d = select(a, db, derived(v.c)); break;
         case Op::Neg: d = add(Op::Neg, da); break;
         case Op::Abs: d = times(add(Op::Sign, a), da); break;
         case Op::Sqrt: d = over(da, add(Op::Mul, constant(2), i)); break;
@@ -295,7 +311,7 @@ int Compiler::derivative(int of, int parameter) {
         default: break; // steps: zero wherever it's defined
         }
     }
-    return result[of];
+    return derived(of);
 }
 
 // ---------------------------------------------------------------- lowering
@@ -372,12 +388,10 @@ Compiler::Val Compiler::lower(const Node& n, const Env& env) {
     case Node::Name: return lowerName(n.name, env);
     case Node::Call: return lowerCall(n, env);
     case Node::Tuple:
-        return broadcast({lower(*n.kids[0], env), lower(*n.kids[1], env)},
-                         [&](const std::vector<Val>& v) -> Val {
-                             if (v[0].isPoint() || v[1].isPoint())
-                                 failType("A point's coordinates must be numbers");
-                             return {v[0].x, v[1].x};
-                         });
+        return broadcast(lowerAll(n.kids, env), [&](const std::vector<Val>& v) -> Val {
+            if (v[0].isPoint() || v[1].isPoint()) failType("A point's coordinates must be numbers");
+            return {v[0].x, v[1].x};
+        });
     case Node::Member:
         return broadcast({lower(*n.kids[0], env)}, [&](const std::vector<Val>& v) -> Val {
             if (!v[0].isPoint()) failType("Only points have ." + n.name);
@@ -407,10 +421,14 @@ Compiler::Val Compiler::lower(const Node& n, const Env& env) {
     fail("Can't evaluate this expression");
 }
 
+std::vector<Compiler::Val> Compiler::lowerAll(const std::vector<NodePtr>& nodes, const Env& env) {
+    std::vector<Val> values;
+    for (const NodePtr& node : nodes) values.push_back(lower(*node, env));
+    return values;
+}
+
 Compiler::Val Compiler::lowerComparison(const Node& n, const Env& env) {
-    std::vector<Val> sides;
-    for (const NodePtr& kid : n.kids) sides.push_back(lower(*kid, env));
-    return broadcast(sides, [&](const std::vector<Val>& v) -> Val {
+    return broadcast(lowerAll(n.kids, env), [&](const std::vector<Val>& v) -> Val {
         int result = always();
         for (std::size_t i = 0; i < n.relations.size(); ++i)
             result = both(result, compare(n.relations[i], number(v[i]), number(v[i + 1])));
@@ -419,9 +437,7 @@ Compiler::Val Compiler::lowerComparison(const Node& n, const Env& env) {
 }
 
 Compiler::Val Compiler::lowerPiecewise(const Node& n, const Env& env) {
-    std::vector<Val> parts;
-    for (const NodePtr& kid : n.kids) parts.push_back(lower(*kid, env));
-    return broadcast(parts, [&](const std::vector<Val>& v) -> Val {
+    return broadcast(lowerAll(n.kids, env), [&](const std::vector<Val>& v) -> Val {
         const bool otherwise = v.size() % 2 != 0;
         std::optional<Val> result;
         if (otherwise) result = v.back();
@@ -453,23 +469,12 @@ Compiler::Val Compiler::lowerName(const std::string& name, const Env& env) {
 Compiler::Val Compiler::lowerCall(const Node& n, const Env& env) {
     const Definition& def = defs_.at(n.name);
     if (!def.error.empty()) fail("'" + n.name + "' has an error");
-    if (n.kids.size() != def.params.size())
-        fail("'" + n.name + "' takes " + std::to_string(def.params.size()) + " argument" +
-             (def.params.size() == 1 ? "" : "s"));
-    std::vector<Val> args;
-    for (const NodePtr& kid : n.kids) args.push_back(lower(*kid, env));
+    checkCount(n.name, n.kids.size(), def.params.size());
+    std::vector<Val> args = lowerAll(n.kids, env);
     if (n.count == 0) return expand(n.name, def, args);
     if (args.size() != 1) fail("' only works for functions of one variable");
     const int p = parameter();
-    const Val value = expand(n.name, def, {p});
-    return broadcast({args[0], value}, [&](const std::vector<Val>& v) -> Val {
-        auto derived = [&](int of) {
-            for (int i = 0; i < n.count; ++i) of = derivative(of, p);
-            return substitute(of, p, number(v[0]));
-        };
-        if (v[1].isPoint()) return {derived(v[1].x), derived(v[1].y)};
-        return derived(v[1].x);
-    });
+    return derivativeAt(expand(n.name, def, {p}), p, n.count, args[0]);
 }
 
 Compiler::Val Compiler::expand(const std::string& name, const Definition& def,
@@ -493,10 +498,13 @@ Compiler::Val Compiler::lowerDerivative(const Node& n, const Env& env) {
     Env inner = env;
     inner.insert_or_assign(n.name, p);
     const Val value = lower(*n.kids[0], inner);
-    const Val at = lowerName(n.name, env);
+    return derivativeAt(value, p, n.count, lowerName(n.name, env));
+}
+
+Compiler::Val Compiler::derivativeAt(Val value, int p, int count, Val at) {
     return broadcast({value, at}, [&](const std::vector<Val>& v) -> Val {
         auto derived = [&](int of) {
-            for (int i = 0; i < n.count; ++i) of = derivative(of, p);
+            for (int i = 0; i < count; ++i) of = derivative(of, p);
             return substitute(of, p, number(v[1]));
         };
         if (v[0].isPoint()) return {derived(v[0].x), derived(v[0].y)};
@@ -638,8 +646,8 @@ Compiler::Val Compiler::lowerIndex(const Node& n, const Env& env) {
 
 std::vector<double> Compiler::constants(Val list, const std::string& what) const {
     std::vector<double> values;
-    for (std::size_t i = 0; i < length(list); ++i) {
-        const int v = number(item(list, i));
+    for (const Val& i : items(list)) {
+        const int v = number(i);
         if (!isConstant(v)) fail("'" + what + "' can't depend on x or y");
         values.push_back(constantValue(v));
     }
@@ -648,33 +656,27 @@ std::vector<double> Compiler::constants(Val list, const std::string& what) const
 
 Compiler::Val Compiler::lowerListFunction(const Node& n, const Env& env) {
     const std::string& name = n.name;
-    std::vector<Val> args;
-    for (const NodePtr& kid : n.kids) args.push_back(lower(*kid, env));
-    auto wants = [&](std::size_t count) {
-        if (args.size() != count)
-            fail("'" + name + "' takes " + std::to_string(count) +
-                 (count == 1 ? " argument" : " arguments"));
-    };
+    std::vector<Val> args = lowerAll(n.kids, env);
+    auto wants = [&](std::size_t count) { checkCount(name, args.size(), count); };
 
     if (name == "join") {
-        std::vector<Val> items;
-        for (const Val& v : args)
-            for (std::size_t i = 0; i < (v.isList() ? length(v) : 1); ++i)
-                items.push_back(item(v, i));
-        return makeList(items);
+        std::vector<Val> joined;
+        for (const Val& arg : args)
+            for (const Val& v : items(arg)) joined.push_back(v);
+        return makeList(joined);
     }
     if (name == "repeat") {
         wants(2);
         const int times = number(args[1]);
         if (!isConstant(times) || !(constantValue(times) <= double(kMaxItems)))
             fail("'repeat' needs a number of times");
-        std::vector<Val> items;
+        std::vector<Val> repeated;
         for (int k = 0; k < int(constantValue(times)); ++k)
-            for (std::size_t i = 0; i < (args[0].isList() ? length(args[0]) : 1); ++i) {
-                items.push_back(item(args[0], i));
-                if (items.size() > kMaxItems) fail("Lists can have at most 10000 items");
+            for (const Val& v : items(args[0])) {
+                repeated.push_back(v);
+                if (repeated.size() > kMaxItems) fail("Lists can have at most 10000 items");
             }
-        return makeList(items);
+        return makeList(repeated);
     }
 
     const bool pairs = name == "cov" || name == "covp" || name == "corr";
@@ -704,17 +706,17 @@ Compiler::Val Compiler::lowerListFunction(const Node& n, const Env& env) {
         std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
             return std::isnan(keys[b]) ? !std::isnan(keys[a]) : keys[a] < keys[b];
         });
-        std::vector<Val> items;
-        for (std::size_t i : order) items.push_back(item(list, i));
-        return makeList(items);
+        std::vector<Val> sorted;
+        for (std::size_t i : order) sorted.push_back(item(list, i));
+        return makeList(sorted);
     }
     if (name == "unique") {
         wants(1);
-        std::vector<Val> items;
+        std::vector<Val> different;
         std::set<Val> seen;
-        for (std::size_t i = 0; i < size; ++i)
-            if (seen.insert(item(list, i)).second) items.push_back(item(list, i));
-        return makeList(items);
+        for (const Val& v : items(list))
+            if (seen.insert(v).second) different.push_back(v);
+        return makeList(different);
     }
     if (name == "median" || name == "quantile") {
         wants(name == "median" ? 1 : 2);
@@ -765,19 +767,9 @@ Compiler::Val Compiler::lowerListFunction(const Node& n, const Env& env) {
 Program Compiler::emit(int root, const std::vector<int>& parameters) const {
     std::vector<int> lastUse(root + 1, -1);
     lastUse[root] = root + 1;
-    auto dependencies = [&](const Value& v, auto f) {
-        if (isInput(v.op)) return;
-        f(v.a);
-        if (v.b >= 0) f(v.b);
-        if (isLoop(v.op)) {
-            for (int input : loops_[v.c].free) f(input);
-        } else if (v.c >= 0) {
-            f(v.c);
-        }
-    };
     for (int i = root; i >= 0; --i) {
         if (lastUse[i] < 0) continue;
-        dependencies(nodes_[i], [&](int kid) {
+        eachKid(nodes_[i], false, [&](int kid) {
             if (lastUse[kid] < 0) lastUse[kid] = i;
         });
     }
@@ -811,6 +803,7 @@ Program Compiler::emit(int root, const std::vector<int>& parameters) const {
             if (isLoop(v.op)) {
                 const Loop& l = loops_[v.c];
                 Program::Loop loop;
+                loop.continues = simplifies_;
                 std::vector<int> inner;
                 for (int input : l.free) {
                     if (nodes_[input].op != Op::Param) continue;
@@ -827,7 +820,7 @@ Program Compiler::emit(int root, const std::vector<int>& parameters) const {
             }
             // Other ops work elementwise, so a result may reuse an operand's register.
             std::vector<int> freed;
-            dependencies(v, [&](int kid) {
+            eachKid(v, false, [&](int kid) {
                 if (lastUse[kid] != i || isInput(nodes_[kid].op)) return;
                 if (std::find(freed.begin(), freed.end(), kid) == freed.end()) freed.push_back(kid);
             });
@@ -847,25 +840,21 @@ Program Compiler::emit(int root, const std::vector<int>& parameters) const {
     return p;
 }
 
-Compiler::Evaluator::Evaluator(const Compiler& c, std::vector<int> roots,
-                               std::vector<int> parameters)
+Compiler::Evaluator::Evaluator(Compiler& c, std::vector<int> roots, std::vector<int> parameters)
     : c_(c), roots_(std::move(roots)), parameters_(std::move(parameters)) {
+    for (int& r : roots_) r = c.simplify(r);
     const int last = roots_.empty() ? -1 : *std::max_element(roots_.begin(), roots_.end());
     std::vector<char> used(last + 1);
     for (int r : roots_) used[r] = true;
     for (int i = last; i >= 0; --i) {
         if (!used[i]) continue;
         const Value& v = c.nodes_[i];
-        if (isLoop(v.op)) {
-            const Loop& l = c.loops_[v.c];
-            used[v.a] = used[v.b] = true;
-            for (int input : l.free) used[input] = true;
-            std::vector<int> inputs = l.free;
-            inputs.push_back(l.parameter);
-            loops_.emplace(i, c.emit(l.body, inputs));
-        } else {
-            c.eachKid(v, [&](int kid) { used[kid] = true; });
-        }
+        c.eachKid(v, false, [&](int kid) { used[kid] = true; });
+        if (!isLoop(v.op)) continue;
+        const Loop& l = c.loops_[v.c];
+        std::vector<int> inputs = l.free;
+        inputs.push_back(l.parameter);
+        loops_.emplace(i, c.emit(l.body, inputs));
     }
     values_.resize(last + 1);
     for (int i = 0; i <= last; ++i) {
@@ -901,7 +890,7 @@ void addProgram(const Program& p, std::vector<double>& key) {
     for (const Instr& i : p.code)
         for (double part : {double(i.op), double(i.dst), double(i.a), double(i.b), double(i.c), i.imm})
             key.push_back(part);
-    for (const Program::Loop& l : p.loops) addProgram(l.body, key);
+    for (const Program::Loop& l : p.loops) key.push_back(l.continues), addProgram(l.body, key);
 }
 
 } // namespace

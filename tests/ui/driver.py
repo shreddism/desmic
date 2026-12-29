@@ -15,10 +15,14 @@ import zlib
 WIDTH, HEIGHT = 1280, 800
 PANEL = 340  # width of the expression list
 
-# Where things are in a window of that size, with rows that are one line high.
-UNDO, REDO = (74, 23), (110, 23)
+# Where things are in a window of that size, with rows that are one line high and text of
+# the size below. The app's own default is bigger; there's a scenario for that.
+TEXT_SIZE = 17
+UNDO, REDO = (111, 23), (147, 23)
+ADD = (22, 23)
+ADD_EXPRESSION, ADD_NOTE, ADD_TABLE = (50, 62), (50, 85), (50, 108)  # in its menu
 RESET, SETTINGS = (1230, 107), (1230, 150)
-ADD_TABLE_EMPTY = (290, 98)  # with a single empty row
+ADVANCED, SIMPLIFICATION = (1003, 685), (1029, 712)  # from the settings
 
 
 def handle(i):
@@ -148,6 +152,8 @@ class App:
         self.data = os.path.join(folder, "data", "desmic")
         os.makedirs(self.data)
         os.makedirs(os.path.join(folder, "runtime"), mode=0o700)
+        with open(self.path("preferences"), "w") as f:
+            f.write(f"expression-size {TEXT_SIZE}\n")
         self.shots = 0
         self.pipe = None
         if document:

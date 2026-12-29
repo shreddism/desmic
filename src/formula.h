@@ -8,12 +8,21 @@
 
 namespace desmic {
 
+// A place for the caret. Scripts without braces, as in x^2, end at the same place in the text
+// as what's around them. `outside` counts how many of those the caret has left.
+struct Caret {
+    int position = 0;
+    int outside = 0;
+    int typedBrace = -1; // the start of a script for which the user typed the { as well
+};
+
 struct Formula {
     // Positions are in pixels, from the left end of the baseline, with y down.
     struct Text {
         float x, y; // of its baseline
         float size;
         std::string text;
+        int bracket = -1; // where it is in the text, if it's a bracket
     };
     struct Line {
         float x0, y0, x1, y1, width;
@@ -22,6 +31,7 @@ struct Formula {
     struct Shape {
         char type;
         float x, y, width, height;
+        int bracket = -1;
     };
     struct Stop {
         float x = 0, top = 0, bottom = 0;
@@ -30,6 +40,27 @@ struct Formula {
     // Where Up and Down go in the text.
     struct Fraction {
         int topBegin, topEnd, bottomBegin, bottomEnd;
+        bool topHidden = false, bottomHidden = false; // whether it has parentheses that don't show
+        bool derivative = false;                      // d/dx
+    };
+    // A pair of ( ), [ ], { } or | |, but not the ones that belong to scripts
+    struct Bracket {
+        char type;       // the opening one
+        int open, close; // if there's no closing one, `close` is where its inside ends
+        bool closed = true;
+        bool hidden = false; // around a part of a fraction
+    };
+    // What's raised by ^ or lowered by _, and the parts of a radical, which work much the same.
+    // Their braces are ( and ), or ( and , for the index.
+    struct Script {
+        enum Kind { Power, Subscript, LogBase, LowerLimit, UpperLimit, Index, Radicand } kind{};
+        int mark = 0;           // position of the ^ or _, the radical, or the comma after its index
+        int begin = 0, end = 0; // of what's inside, without its braces
+        int close = 0;          // after everything
+        bool braces = false, closed = true;
+        Stop after; // just outside; not reachable if another script follows
+
+        bool inRadical() const { return kind == Index || kind == Radicand; }
     };
 
     float width = 0, ascent = 0, descent = 0;
@@ -38,13 +69,22 @@ struct Formula {
     std::vector<Shape> shapes;
     std::vector<Stop> stops; // for each position in the text, in bytes, including the end
     std::vector<Fraction> fractions; // outer ones come after the ones inside them
+    std::vector<Script> scripts;     // likewise
+    std::vector<Bracket> brackets;   // likewise
 
-    int nearestStop(float x, float y) const;
+    Caret nearestStop(float x, float y) const;
+    const Stop& stopAt(Caret caret) const;
+    // Scripts without braces, but not empty ones, that the caret can leave there, from the inside out
+    std::vector<const Script*> endingAt(int position) const;
     // The nearest one in a part of the text.
     int nearestStop(float x, int begin, int end) const;
     // Moves on if `position` isn't reachable. `direction` is 1 or -1.
     int reachable(int position, int direction) const;
 };
+
+// The two of a pair are at the same position.
+inline constexpr std::string_view kOpening = "([{|", kClosing = ")]}|";
+const char& closingOf(char opening);
 
 // Gives the width of some text at some size.
 using MeasureText = std::function<float(std::string_view text, float size)>;

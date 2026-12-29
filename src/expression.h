@@ -99,8 +99,10 @@ struct Input {
     bool operator==(const Input&) const = default;
 };
 
-// Lines can refer to each other's definitions in any order.
-std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees = false);
+// Lines can refer to each other's definitions in any order. `simplify` uses faster ways to
+// calculate the same thing, such as formulas for integrals.
+std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees = false,
+                              bool simplify = true);
 std::vector<Analysis> analyze(const std::vector<std::string>& lines);
 
 // Lower (0) or upper (1) bound used when none is given.
@@ -108,6 +110,8 @@ const char* defaultBound(const std::string& parameter, int which, bool degrees =
 
 // Whether a table's column gets its values from its header instead of its cells.
 bool isComputed(const Column& column);
+// The name that a table's column defines, if it's that kind of column.
+std::string columnName(const std::string& header);
 
 // The value of a constant expression such as "2.5" or "-pi/2".
 std::optional<double> parseConstant(const std::string& text);

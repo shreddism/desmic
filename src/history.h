@@ -17,9 +17,9 @@ public:
     using State = std::vector<Entry>;
 
     void reset(State now);
-    // Adds a step if anything changed. Changes to the same rows with the same `gesture`
-    // become a single step, such as everything that happens during one drag. Returns
-    // whether there was a change.
+    // Adds a step if anything changed. Changes with the same `gesture` become a single
+    // step, such as everything that happens during one drag, except that
+    // adding or removing rows is separate. Returns whether there was a change.
     bool record(State now, std::uint64_t gesture);
     // Applies a change of text that isn't a step of its own, so that undoing something
     // else leaves it alone.

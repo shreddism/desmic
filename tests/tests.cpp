@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "document.h"
-#include "formula.h"
+#include "formula_edit.h"
 #include "history.h"
 #include "plot.h"
 
@@ -27,6 +27,11 @@ static int failures = 0;
     } while (0)
 
 static Analysis one(const std::string& s) { return analyze(std::vector{s})[0]; }
+// Without the shortcuts that the advanced settings can turn off.
+static Analysis unsimplified(const std::string& s) {
+    const Input in[] = {{s, {}, {}}};
+    return analyze(in, false, false)[0];
+}
 static Analysis withBounds(const std::string& s, const char* from, const char* to) {
     const Input in[] = {{s, {from, to}}};
     return analyze(in)[0];
@@ -97,6 +102,13 @@ static void testExpressions() {
     value("max(1,5,3)", 5);
     value("mod(-1,3)", 2);
     value("(-8)^(1/3)", -2);
+    value("root(3,-8)", -2);
+    value("root(5,-32)", -2);
+    value("root(2,9)", 3);
+    value("root(4,81)", 3);
+    value("root(-2,4)", 0.5);
+    value("root(1/2,3)", 9);
+    value("2root(1+2,27)^2", 18);
     value("sec(0)+cot(pi/4)", 2);
     value("arctan(1,-1)", 3 * pi / 4);
     value("2π−τ", 0);
@@ -110,6 +122,12 @@ static void testExpressions() {
     at("x^(1/3)", -27, -3);
     at("x^(2/3)", -27, 9);
     at("x^0.5", -1, NAN);
+    at("root(3,x)", -27, -3);
+    at("root(5,x)", -32, -2);
+    at("root(4,x)", -1, NAN);
+    at("root(x,16)", 4, 2);
+    at("d/dx root(4,x)", 16, 1.0 / 32);
+    at("d/dx root(3,x)", -8, 1.0 / 12);
     at("e^x", 1, std::numbers::e);
     at("min(x,sqrt(x))", -1, NAN);
     at("min(sqrt(x),x)", -1, NAN);
@@ -137,6 +155,11 @@ static void testExpressions() {
     error(std::string(100000, '(').c_str());
     error(("1" + std::string(100000, '+')).c_str());
     one("0" + [] { std::string s; for (int i = 0; i < 20000; ++i) s += "+x"; return s; }());
+
+    for (const char* s : {"root(,x)", "root(3,)", "root(,)", "1+sqrt(1+(x,))"})
+        CHECK(one(s).error == "Expression is incomplete", "'%s' is incomplete: %s", s, one(s).error.c_str());
+    for (const char* s : {"root(3)", "root 3", "root(1,2,3)"})
+        CHECK(one(s).error == "Write roots like root(3, x)", "'%s' isn't a root: %s", s, one(s).error.c_str());
 
     CHECK(one("a=-2.5").slider && one("a=-2.5").value == -2.5, "negative slider");
     CHECK(!one("a=1+1").slider, "computed value isn't a slider");
@@ -376,6 +399,7 @@ static void testLists() {
     list("[1,2,3]+[10,20]", {11, 22});
     list("2[1,2]", {2, 4});
     list("sqrt([4,9])", {2, 3});
+    list("root([2,4],16)", {4, 2});
     list("{[1,2,3]>1:5,0}", {0, 5, 5});
     list("[5,6,7][[3,1]]", {7, 5});
     list("[5,6,7][2...]", {6, 7});
@@ -494,13 +518,107 @@ static void testCalculus() {
     CHECK(std::fabs((*programOf(one("int_0^x cos(t) dt")))(1.2, 0) - std::sin(1.2)) < 1e-10, "integral with a variable limit");
     CHECK(std::fabs((*programOf(one("int_0^1 x t dt")))(3, 0) - 1.5) < 1e-10, "integral with x inside");
 
+    // Integrals with a formula, against the antiderivatives written out
+    auto graph = [](const char* s, double x, double y, double expected) {
+        for (const Analysis& a : {one(s), unsimplified(s)}) {
+            const Program* p = programOf(a);
+            CHECK(p, "%s: %s", s, a.error.c_str());
+            if (!p) return;
+            const double v = (*p)(x, y);
+            CHECK(std::isnan(expected) ? !std::isfinite(v) : near(v, expected), "%s at (%g, %g) = %.17g, expected %.17g", s, x, y, v, expected);
+        }
+    };
+    const char* growth = "int_0^1 e^(t x y) dt=0";
+    graph(growth, 2, 1.5, std::expm1(3.0) / 3);
+    graph(growth, 0, 5, 1); // where the formula is 0/0
+    graph(growth, 1e-9, 1, 1 + 0.5e-9);
+    graph(growth, -100, 100, 1e-4);
+    graph("int_{-1000}^x e^t dt", 1, 0, std::exp(1.0));
+    graph("int_0^x t e^(-t) dt", 2, 0, 1 - 3 * std::exp(-2.0));
+    graph("int_0^x t e^(-t) dt", 1e-4, 0, 0.5e-8 - 1e-12 / 3 + 1e-16 / 8);
+    graph("int_0^1 2^(x t) dt", 3, 0, 7 / (3 * std::log(2.0)));
+    graph("int_0^1 (e^(x t)+1)^2 dt", 1, 0, std::expm1(2.0) / 2 + 2 * std::expm1(1.0) + 1);
+    graph("int_0^infty t^2 e^(-x t) dt", 2, 0, 0.25);
+    graph("int_0^infty t^2 e^(-x t) dt", -2, 0, kNaN);
+    graph("int_{-infty}^x e^(t/2) dt", 2, 0, 2 * std::exp(1.0));
+    graph("int_0^1 cos(x t+y) dt=0", 3, 1, (std::sin(4.0) - std::sin(1.0)) / 3);
+    graph("int_0^1 cos(x t+y) dt=0", 0, 1, std::cos(1.0));
+    graph("int_0^1 t sin(x t) dt", 4, 0, std::sin(4.0) / 16 - std::cos(4.0) / 4);
+    graph("int_0^1 t sin(x t) dt", 1e-3, 0, 1e-3 / 3 - 1e-9 / 30);
+    graph("int_0^x sin(t)^2 dt", 5, 0, 2.5 - std::sin(10.0) / 4);
+    graph("int_0^1 sin(2t) cos(x t) dt", 5, 0, (1 - std::cos(7.0)) / 14 - (1 - std::cos(3.0)) / 6);
+    graph("int_x^y (t-1)^3 dt=0", 2, 4, 20);
+    graph("int_0^1 (x t+1)^20 dt", 1, 0, (std::pow(2.0, 21) - 1) / 21);
+    graph("int_x^y 1/t dt=0", -1, -4, std::log(4.0));
+    graph("int_x^y 1/t dt=0", -1, 4, kNaN);
+    graph("int_0^1 1/(x t+2) dt", 0, 0, 0.5);
+    graph("int_x^y 1/t^2 dt=0", 2, 4, 0.25);
+    graph("int_x^y 1/t^2 dt=0", -2, 4, kNaN);
+    graph("int_0^1 sqrt(x t+y) dt=0", 0, 4, 2);
+    graph("int_0^x t/sqrt(t) dt", 4, 0, 16.0 / 3);
+    graph("int_0^x 1/sqrt(t) dt", 0, 0, 0);
+    graph("int_x^y t^(-1/3) dt=0", -8, 1, -4.5);
+    graph("int_0^x int_0^t s e^(-s) ds dt", 1, 0, 3 * std::exp(-1.0) - 1);
+    graph("d/dx int_0^1 e^(-x t) dt", 0, 0, -0.5);
+    graph("d^2/dx^2 int_0^1 e^(-x t) dt", 0, 0, 1.0 / 3);
+    // Those without one, where a factor or term can still be taken out
+    graph("int_0^infty x e^(-t^2) dt", 3, 0, 1.5 * std::sqrt(pi));
+    graph("int_0^1 x t+y e^(-t^2) dt=0", 4, 2, 2 + std::sqrt(pi) * std::erf(1.0));
+    graph("sum_{n=1}^{100} (x n+y)=0", 2, 3, 10400);
+    // Refining these evaluates many places at once, which once mixed up x and y.
+    for (double x : {30.0, 60.0, 200.0})
+        graph("int_0^1 t cos(x t^2)+0y dt=0", x, 3, std::sin(x) / (2 * x));
+
+    // Points evaluated together continue from each other, in whatever order they are.
+    auto together = [](const char* s, auto expected) {
+        std::vector<double> x, v(300);
+        for (int i = 0; i < 300; ++i) x.push_back(i == 7 ? kNaN : i == 9 ? x[8] : (i * 137 % 300 - 100) * 0.031);
+        for (const Analysis& a : {one(s), unsimplified(s)}) {
+            const Program* p = programOf(a);
+            CHECK(p, "%s: %s", s, a.error.c_str());
+            if (!p) return;
+            p->eval(x.data(), x.data(), v.data(), x.size());
+            for (std::size_t i = 0; i < x.size(); ++i) {
+                const double e = expected(x[i]);
+                CHECK(std::isnan(e) ? std::isnan(v[i]) : near(v[i], e), "%s at %g = %.17g, expected %.17g", s, x[i], v[i], e);
+            }
+        }
+    };
+    const double root = std::sqrt(pi) / 2;
+    together("int_0^x e^(-t^2) dt", [&](double x) { return root * std::erf(x); });
+    together("int_{-infty}^x e^(-t^2) dt", [&](double x) { return root * std::erfc(-x); });
+    together("int_x^infty e^(-t^2) dt", [&](double x) { return root * std::erfc(x); });
+    together("int_0^x 2t e^(t^2) dt", [&](double x) { return std::expm1(x * x); });
+    together("int_1^x ln(t) dt", [&](double x) { return x < 0 ? kNaN : x == 0 ? 1 : x * std::log(x) - x + 1; });
+    together("sum_{n=1}^x n^3", [&](double x) {
+        const double n = std::max(0.0, std::floor(x + 1e-9));
+        return std::isnan(x) ? kNaN : n * n * (n + 1) * (n + 1) / 4;
+    });
+
+    // Turning simplification off really does, and is noticed by the plotter.
+    auto uses = [](const Analysis& a, Op op) {
+        const Program* p = programOf(a);
+        return p && std::ranges::any_of(p->code, [op](const Instr& i) { return i.op == op; });
+    };
+    CHECK(!uses(one(growth), Op::Integral) && uses(unsimplified(growth), Op::Integral), "unsolved integral");
+    CHECK(!uses(one("x^(-2)"), Op::Pow) && uses(unsimplified("x^(-2)"), Op::Pow), "power as it's written");
+    CHECK(uses(one("e^x"), Op::Exp) && uses(unsimplified("e^x"), Op::Pow) && uses(unsimplified("x^0.5"), Op::Pow), "e^x and x^0.5 as they're written");
+    for (const char* s : {growth, "x^(-2)", "int_0^x sin(t^2) dt", "sum_{n=1}^x n^3"})
+        CHECK(!(*one(s).curve == *unsimplified(s).curve), "%s is plotted again", s);
+    CHECK(near(unsimplified("int_0^1 e^x dx").value, std::numbers::e - 1), "a number without simplification");
+
+    at("x^(-1)", -4, -0.25);
+    at("x^(-3)", -2, -0.125);
+    at("x^0.5", 9, 3);
+    at("x^0.5", -9, kNaN);
+
     // Derivatives against differences
     for (const char* f : {"x^2", "x^3-2x", "sin(x)", "cos(x)", "tan(x)", "arcsin(x/3)", "arccos(x/3)", "arctan(x)", "sinh(x)",
                           "cosh(x)", "tanh(x)", "arcsinh(x)", "arccosh(x+1)", "arctanh(x/3)", "e^x", "2^x", "x^x", "ln(x)",
-                          "log(x)", "log_2(x)", "sqrt(x)", "cbrt(x)", "x^(1/3)", "x^(2/3)", "1/x", "x/(1+x^2)", "|x-3|",
+                          "log(x)", "log_2(x)", "sqrt(x)", "cbrt(x)", "root(4,x)", "x^(1/3)", "x^(2/3)", "1/x", "x/(1+x^2)", "|x-3|",
                           "x!", "erf(x)", "max(x,x^2)", "min(x,x^2)", "mod(x,3)", "floor(x)", "{x<1:x^2,x^3}", "sec(x)", "coth(x)",
                           "arctan(x,x^2+1)", "sum_{n=1}^{5} x^n", "sum_{n=1}^{60} sin(n x)/n^2", "prod_{n=1}^{50} (1+x/n^2)",
-                          "int_0^x sin(t^2) dt", "int_x^{x^2} cos(t x) dt", "d/dx x^4", "[1,2,3][2]x^2", "total([x,x^2])"}) {
+                          "int_0^x sin(t^2) dt", "int_x^{x^2} cos(t x) dt", "int_0^1 t e^(x t) dt", "int_1^x 1/(t+x) dt", "x^(-2)", "d/dx x^4", "[1,2,3][2]x^2", "total([x,x^2])"}) {
         const Analysis a = one(f), d = one("d/dx (" + std::string(f) + ")");
         const Program *p = programOf(a), *q = programOf(d);
         CHECK(p && (q || d.kind == Kind::Value), "%s: %s", f, d.error.c_str());
@@ -598,7 +716,9 @@ static void testFormulas() {
         "(1/2,3/4)", "((1/((2))))", "sin^{-1}(x) log_{2}(8) log_2 x", "y_1~m x_1+b", "f\"(x)/f'(x)", "a/b/c/d", "2 / -x / 3",
         ")](}{)(", "/^_/^_", "x__^^!!", "((((", "sqrt", "sqrt(", "sqrt()", "x^()", "x^{ }", "1/( )", "#$ é π/θ", "  a  ", "",
         "x^", "x_", "x_{", "x_{a", "1/", "sum", "sum_", "sum_{", "sum_{n=1}^", "int_", "int^3", "d/d", "d/dx", "|", "||", "|a|b|c|",
-        "(x+1 with x=3)", "\" a note 1/2", "nCr(5,2)/3!", "e^(-x^2/2)/sqrt(2pi)", "x<=3", "P.x/2", "a=-1/2", "1/x{x>0"};
+        "(x+1 with x=3)", "\" a note 1/2", "nCr(5,2)/3!", "e^(-x^2/2)/sqrt(2pi)", "x<=3", "P.x/2", "a=-1/2", "1/x{x>0",
+        "root(3,x)", "2root(n+1/2, x^2)/3", "root(,)", "root( , )", "root(|a|,|b|)+1", "root((1,2),3)", "root([,2),3)", "root(|2,3)",
+        "root(root(2,3),root(,x))", "root(1,2,3)", "root 3", "sqrt -x", "sqrt 2 sin x", "x^root(3,x)^2", "root(x^2,3)"};
     for (const std::string& s : samples) {
         for (std::size_t n = 0; n <= s.size(); ++n) {
             const std::string text = s.substr(0, n);
@@ -614,7 +734,7 @@ static void testFormulas() {
                 const auto& stop = f.stops[std::size_t(i)];
                 if (!stop.reachable) continue;
                 // Clicking at a position gets there, or to another one in the same place.
-                const auto& hit = f.stops[std::size_t(f.nearestStop(stop.x, (stop.top + stop.bottom) / 2))];
+                const auto& hit = f.stopAt(f.nearestStop(stop.x, (stop.top + stop.bottom) / 2));
                 fine &= std::fabs(hit.x - stop.x) < 1 && std::fabs(hit.bottom - stop.bottom) < 8;
             }
             CHECK(fine, "layout of '%s'", text.c_str());
@@ -635,20 +755,194 @@ static void testFormulas() {
     CHECK(shows(f, "("), "points keep their parentheses");
     f = layout("x^{12}+x^2");
     CHECK(!shows(f, "{") && f.stops[3].bottom < f.stops[6].bottom && near(f.stops[6].bottom, f.stops[7].bottom), "powers");
+    CHECK(shows(layout("x^(2n)"), "(") && shows(layout("x^{(2n)}"), ")") && shows(layout("log_(2) x"), "("), "parentheses in scripts");
+    f = layout("x^2");
+    CHECK(f.stopAt({3, 1}).bottom > f.stopAt({3}).bottom + 4 && f.nearestStop(f.width, 0).outside == 1, "after a script without braces");
+    f = layout("x_{1}^{2}");
+    CHECK(near(f.stops[3].x, f.stops[7].x) || std::fabs(f.stops[3].x - f.stops[7].x) < 1, "a power goes above a subscript");
     f = layout("theta<=2pi");
     CHECK(shows(f, "θ") && shows(f, "≤") && shows(f, "π") && !f.stops[3].reachable && f.stops[5].reachable, "symbols");
     CHECK(layout("d/dx x^2").fractions.size() == 1 && shows(layout("d/dx x^2"), "x"), "derivative");
     CHECK(layout("sum_{n=1}^{5} n/2").fractions.size() == 1 && shows(layout("sum_{n=1}^{5} n"), "∑"), "sum");
     CHECK(layout("a/b/c").fractions.size() == 2 && layout("a/b/c").fractions[0].bottomBegin == 2, "inner fractions first");
 
+    f = layout("root(3,x)");
+    CHECK(f.lines.size() == 4 && shows(f, "3") && !shows(f, "(") && !shows(f, ","), "root with an index");
+    CHECK(f.stops[5].reachable && f.stops[6].reachable && f.stops[7].reachable && !f.stops[3].reachable, "places in a root");
+    CHECK(f.stops[6].bottom < f.stops[7].bottom - 4 && f.stops[5].x < f.stops[7].x, "the index of a root is at its top left");
+    CHECK(layout("root(3)").lines.empty() && shows(layout("root(3)"), "root"), "root without an index");
+    f = layout("sqrt 2 sin x");
+    CHECK(f.stops[6].x < f.scripts.at(0).after.x && f.stops[7].x >= f.scripts.at(0).after.x, "sqrt without parentheses ends before a function");
+
     // Deep nesting may look plain, but it has to be quick.
     const auto start = std::chrono::steady_clock::now();
-    for (const char* part : {"(", "1/(", "x^(", "x^{", "sqrt(", "|(", "sum_{", "{x<", "((1/", "-", "1/", "^", "int_0^1 "}) {
+    for (const char* part : {"(", "1/(", "x^(", "x^{", "sqrt(", "root(", "root(1,", "root(|", "root([,", "|(", "sum_{", "{x<", "((1/", "-", "1/", "^", "int_0^1 "}) {
         std::string s;
         while (s.size() < 1000) s += part;
         CHECK(layout(s).stops.size() == s.size() + 1, "deep nesting");
     }
     CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2), "deep nesting is slow");
+}
+
+// Types into a formula, starting with the caret after `text`. < > ^ v after a \ are the arrow
+// keys, b is Backspace and d is Delete.
+static std::string typed(std::string_view keys, std::string text = {}) {
+    Caret caret = outermost(structureOf(text), int(text.size()));
+    Ghosts ghosts;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (keys[i] != '\\') {
+            const std::size_t length = keys.substr(i).starts_with("√") ? 3 : 1;
+            typeCharacter(text, caret, ghosts, keys.substr(i, length));
+            i += length - 1;
+            continue;
+        }
+        const char key = keys[++i];
+        const Formula f = structureOf(text);
+        if (key == '<' || key == '>') {
+            caret = moveSideways(f, caret, key == '<' ? -1 : 1);
+        } else if (key == '^' || key == 'v') {
+            if (key == 'v' || !openIndex(text, caret, ghosts))
+                caret = moveVertically(f, caret, key == '^').value_or(caret);
+        } else {
+            const int direction = key == 'b' ? -1 : 1, next = caret.position + direction;
+            if (!eraseSpecial(text, caret, ghosts, direction) && next >= 0 && next <= int(text.size()))
+                eraseRange(text, caret, ghosts, std::min(caret.position, next), std::max(caret.position, next));
+        }
+    }
+    return text;
+}
+
+static void testFormulaEditing() {
+    struct Case {
+        const char *start, *keys, *expected;
+    };
+    const Case cases[] = {
+        // What's typed after ^ stays there until the caret leaves.
+        {"", "y^2\\>2x", "y^{2}2x"}, {"", "y^2x", "y^{2x}"}, {"", "y^2\\v2x", "y^{2}2x"},
+        {"", "x^2+1", "x^{2}+1"}, {"", "x^-2n", "x^{-2n}"}, {"", "x^2/3", "x^{2/3}"}, {"", "x^2\\>/3", "x^{2}/3"},
+        {"", "x^2 + 1", "x^{2} + 1"}, {"", "x^2*-3", "x^{2*-3}"}, {"", "e^x^2+1", "e^{x^{2}+1}"},
+        {"", "x^2^3", "x^{2^{3}}"}, {"", "x^(2+n)3", "x^{(2+n)3}"}, {"", "y=x^2=4", "y=x^{2}=4"},
+        // Typing the braces or closing what's around a script works too.
+        {"", "x^{2n+1}+3", "x^{2n+1}+3"}, {"", "x^{a^{b}}c", "x^{a^{b}}c"}, {"", "sum_{n=1}^{10}n", "sum_{n=1}^{10}n"},
+        {"", "sum_{n=a^{2}+1}^10 n", "sum_{n=a^{2}+1}^{10} n"}, {"", "int_0^x t dt", "int_{0}^{x} t dt"},
+        {"", "(x^2)/3", "(x^{2})/3"}, {"", "(t^2,t^3)", "(t^{2},t^{3})"}, {"", "{x<0:x^2,x_1}", "{x<0:x^{2},x_{1}}"},
+        {"", "|x^2|+1", "|x^{2}|+1"}, {"", "x^|2|", "x^{|2|}"}, {"", "x^2{x>0}", "x^{2}{x>0}"},
+        // Subscripts
+        {"", "a_12=3", "a_{12}=3"}, {"", "x_1^2", "x_{1}^{2}"}, {"", "f_1(x)", "f_{1}(x)"}, {"", "a_1\\>b", "a_{1}b"},
+        {"", "a_1\\^b", "a_{1}b"}, {"", "log_2(x)", "log_{2}(x)"}, {"", "x^a_1+2", "x^{a_{1}+2}"},
+        {"", "\"x^2", "\"x^2"}, {"", "^2", "^{2}"}, {"x^{2}", "\\<\\<\\<\\by", "y^{2}"},
+        // Up and Down
+        {"x^{2}", "\\^3", "x^{23}"}, {"x^{2}", "\\<\\<\\<\\^3", "x^{32}"}, {"x^{23}", "\\<\\<\\va", "xa^{23}"},
+        {"x_{1}^{2}", "\\v3", "x_{13}^{2}"}, {"x_{1}^{2}", "\\v\\^3", "x_{1}^{23}"}, {"x_{1}^{2}", "\\v\\>3", "x_{1}^{32}"},
+        {"x_1^2", "\\v3", "x_13^2"}, {"x_1^2", "\\va+", "x_1a^2+"}, {"x_1+1", "\\<\\<\\v2", "x_12+1"},
+        {"(1)/(2)", "\\^3", "(13)/(2)"}, {"(1)/(2)", "\\v3", "(1)/(23)"}, {"1/2", "\\^", "1/2"},
+        {"sum_{n=1}^{5}", "\\v2", "sum_{n=12}^{5}"},
+        // Without braces, they only appear when they're needed.
+        {"x^2", "+1", "x^2+1"}, {"x^2", "3", "x^{2}3"}, {"x^2", "\\<3", "x^{23}"}, {"x^2", "\\<\\>\\<x", "x^{2x}"},
+        {"x^2", "\\<\\<a", "x^{a2}"}, {"x^a^b", "c", "x^{a^b}c"}, {"x^a^b", "\\<c", "x^a^{b}c"}, {"x^a^b", "\\<\\<c", "x^a^{bc}"},
+        {"a_1", "2", "a_{1}2"}, {"a_1", "\\<2", "a_12"}, {"x^(2n)", "\\<\\<3", "x^(2n3)"}, {"x^2+3", "\\<\\b", "x^{2}3"},
+        {"x^2+3", "\\<\\b4", "x^{2}43"}, {"x^2+3", "\\<\\<\\d", "x^{2}3"}, {"x^", "2n", "x^{2n}"}, {"x^", "{2n}a", "x^{2n}a"},
+        // Erasing
+        {"x^{2}", "\\b", "x^{2}"}, {"x^{2}", "\\b\\b", "x^{}"}, {"x^{2}", "\\b\\b\\b", "x"}, {"x^{23}", "\\<\\<\\<\\b", "x23"},
+        {"x^{2}y", "\\<\\<\\d", "x2y"}, {"x^{2}", "\\<\\<\\<\\d3", "x^{32}"}, {"x^2", "\\b3", "x^{23}"}, {"x^23", "\\<\\b4", "x^{24}"},
+        {"sum_{n=1}^{5}", "\\v\\<\\<\\<\\b+", "sum+_{n=1}^{5}"},
+        // Radicals keep what's typed until the caret leaves them.
+        {"", "sqrt", "sqrt()"}, {"", "sqrtx+1", "sqrt(x+1)"}, {"", "sqrtx+1\\>+2", "sqrt(x+1)+2"}, {"", "2sqrtx=3", "2sqrt(x=3)"},
+        {"", "cbrtx", "root(3,x)"}, {"", "rootn\\>x", "root(n,x)"}, {"", "nthroot5\\vx", "root(5,x)"}, {"", "2nthroot4,x", "2root(4,x)"},
+        {"", "root(3,x)+1", "root(3,x)+1"}, {"", "root((a+b)/2,x)", "root((a+b)/2,x)"}, {"", "sqrt(x+1)y", "sqrt((x+1)y)"},
+        {"", "sqrtx)+1", "sqrt(x)+1"}, {"", "(sqrtx)+1", "(sqrt(x))+1"}, {"", "(sqrtt,2)", "(sqrt(t),2)"}, {"", "f(sqrtx^2)", "f(sqrt(x^{2}))"},
+        {"", "|sqrtx|+1", "|sqrt(x)|+1"}, {"", "{x<0:sqrtx,1}", "{x<0:sqrt(x),1}"}, {"", "[sqrt2,3]", "[sqrt(2),3]"},
+        {"", "sqrtsqrtx))+1", "sqrt(sqrt(x))+1"}, {"", "e^sqrtx+1\\>+1", "e^{sqrt(x+1)}+1"}, {"", "1/sqrtx", "1/sqrt(x)"},
+        {"", "√x", "sqrt(x)"}, {"", "\"sqrt cbrt", "\"sqrt cbrt"}, {"", "a_sqrt", "a_{sqrt}"}, {"", "log_2\\>sqrtx", "log_{2}sqrt(x)"},
+        {"x", "\\<sqrt3", "sqrt(3)x"}, {"sqr(x)", "\\<\\<\\<t2", "sqrt(2x)"}, {"cbr(x)", "\\<\\<\\<t2", "root(3,2x)"},
+        // The index
+        {"root(3,x)", "\\<\\<\\<4", "root(34,x)"}, {"root(3,x)", "\\<\\<\\^4", "root(34,x)"}, {"root(3,x)", "\\<\\<\\<\\v2", "root(3,2x)"},
+        {"root(3,x)", "\\<\\<\\<\\<\\<\\^4", "root(43,x)"}, {"", "cbrt\\b\\b5\\>x", "root(5,x)"},
+        {"root(3,x)", "\\<\\<\\b\\b\\b", "sqrt(x)"}, {"root(3,x)", "\\<\\<\\b\\b\\b\\b", "x"}, {"root(3,x)", "\\<\\<\\<\\<\\d\\d", "sqrt(x)"},
+        {"sqrt(x)", "\\<\\<\\^4", "root(4,x)"}, {"sqrt x", "\\<\\<\\<\\^4", "root(4, x)"}, {"cbrt(x)", "\\<\\<\\^\\b4", "root(4,x)"},
+        {"cbrt(x)", "\\<\\<\\b\\b4", "root(4,x)"}, {"cbrt(x)", "\\<\\<\\<\\^4", "root(34,x)"}, {"1/sqrt(x)", "\\<\\<\\^2", "21/sqrt(x)"},
+        {"log_{2}sqrt(x)", "\\<\\<\\<\\v3", "log_{23}sqrt(x)"},
+        // Erasing radicals
+        {"", "2sqrt\\b", "2"}, {"", "2root\\b", "2"}, {"", "2sqrt\\>\\b", "2"}, {"2sqrt()x", "\\<\\<\\<\\d", "2x"}, {"sqrt(x)", "\\b2", "sqrt(x2)"},
+        {"sqrt(x+1)", "\\<\\<\\<\\<\\b2", "2x+1"}, {"sqrt(x)y", "\\<\\<\\d2", "x2y"}, {"sqrt(x)", "\\<\\<\\<\\d2", "sqrt(2x)"},
+        // Without parentheses, as in a file
+        {"sqrt x", "y", "sqrt( x)y"}, {"sqrt x", "\\<y", "sqrt( xy)"}, {"sqrt x", "+1", "sqrt x+1"}, {"sqrt x", "\\<+1", "sqrt( x+1)"}, {"sqrt", "x", "sqrt(x)"},
+        // Brackets come in pairs. Typing the other one, or something after it, puts it in place.
+        {"", "f(x", "f(x)"}, {"", "f(x)+1", "f(x)+1"}, {"", "f(x\\>+1", "f(x)+1"}, {"", "[1,(2,3", "[1,(2,3)]"}, {"", "[1,(2,3)]", "[1,(2,3)]"},
+        {"", "((x+1)(x-1))/2", "((x+1)(x-1))/2"}, {"", "|x|+1", "|x|+1"}, {"", "|f(x)|", "|f(x)|"}, {"", "y=x{x>0}+1", "y=x{x>0}+1"},
+        {"", "{x<0:(x),2}", "{x<0:(x),2}"}, {"", "x^(2)3", "x^{(2)3}"}, {"", "(x^2|", "(x^{2||})"}, {"", "1/(x+1)+2", "1/(x+1)+2"},
+        {"", "\"(x", "\"(x"}, {"", "((((", "(((())))"}, {"", "()", "()"}, {"", "(x\\>)+1", "(x)+1"},
+        // They take in what follows, up to the end of what they're in.
+        {"x+1", "\\<\\<\\<(", "(x+1)"}, {"x+1", "\\<\\<\\<(\\>)", "(x)+1"}, {"x+1", "\\<\\<\\<(\\>)y", "(x)y+1"},
+        {"[x+1,2]", "\\<\\<\\<\\<(", "[x+(1,2)]"}, {"x^{2n}+1", "\\<\\<\\<\\<(", "x^{2(n)}+1"}, {"1/x+2", "\\<\\<\\<(3", "1/(3x)+2"},
+        {"1/x+2", "\\<\\<\\<\\<\\<(", "(1/x+2)"}, {"2x/3", "\\<\\<\\<(", "2(x)/3"}, {"d/dx x^2", "\\<\\<\\<\\<(", "d/dx (x^2)"},
+        {"sqrt(x)+1", "\\<\\<\\<\\<(", "sqrt((x))+1"}, {"|x|+1", "\\<\\<\\<\\<\\<(", "(|x|+1)"},
+        // Closing ones do the same towards the left.
+        {"", "x+1)", "(x+1)"}, {"", "x+1)/2", "(x+1)/2"}, {"", "2x+1)\\<\\<\\<\\<(", "2(x+1)"}, {"", "1/x)", "(1/x)"}, {"f(x+1)", "\\<\\<\\<)", "f((x)+1)"},
+        {"", "x^2)", "(x^{2})"}, {"x+1", "]", "[x+1]"}, {"f(x)", "\\<)+1", "f(x)+1"},
+        // Erasing one
+        {"", "(\\b", ""}, {"", "2(x\\<\\b", "2x"}, {"", "(x)\\b+1", "(x+1)"}, {"(x)+1", "\\<\\<\\b", "(x+1)"}, {"(x)+1", "\\<\\<\\b\\>\\>)", "(x+1)"},
+        {"(x)+1", "\\<\\<\\b\\<\\b", "x+1"}, {"2(x+1)", "\\<\\<\\<\\<\\b", "(2x+1)"}, {"2(x+1)", "\\<\\<\\<\\<\\b\\>\\>\\>\\>\\b\\b", "2x+"},
+        {"2(x+1)", "\\<\\<\\<\\<\\<\\d", "(2x+1)"}, {"(x)+1", "\\<\\<\\<\\d", "(x+1)"}, {"((x))3", "\\<\\<\\b", "((x))3"}, {"(x^2)3", "\\<\\b", "(x^{2}3)"},
+        {"", "(x\\>\\by", "(xy)"}, {"1/(x+1)", "\\by", "1/(x+1y)"}, {"1/(x+1)", "\\<\\<\\<\\<\\b", "1x+1"}, {"|x|+1", "\\<\\<\\b", "|x+1|"},
+        {"()", "\\<\\b", ""}, {"2()", "\\b\\b", "2"}, {"[(x),2]", "\\<\\<\\<\\b", "[(x,2)]"},
+        // Existing ones are used, rather than a second one.
+        {"x^{2}", "^3", "x^{23}"}, {"x^2", "^3", "x^{23}"},
+    };
+    for (const Case& c : cases) {
+        const std::string result = typed(c.keys, c.start);
+        CHECK(result == c.expected, "'%s' after '%s' gives '%s' instead of '%s'", c.keys, c.start, result.c_str(), c.expected);
+    }
+
+    CHECK(one("x^{}").error == "Expression is incomplete" && one("x^{2+}").error == "Expression is incomplete", "unfinished powers");
+    Formula f = structureOf("x^{2}+a_{12}^{3}");
+    CHECK(wholeScripts(f, 4, 6) == std::pair(1, 6) && wholeScripts(f, 3, 4) == std::pair(3, 4), "selecting whole scripts");
+    CHECK(wholeScripts(f, 0, 5) == std::pair(0, 5) && wholeScripts(f, 10, 14) == std::pair(7, 16), "selecting whole scripts");
+    std::string text = "x^{2}+1";
+    Caret caret{6};
+    Ghosts ghosts;
+    eraseRange(text, caret, ghosts, 3, 6);
+    CHECK(text == "x1" && caret.position == 1, "erasing whole scripts: %s", text.c_str());
+    text = "x^2", caret = {3, 1};
+    insertText(text, caret, ghosts, "34");
+    CHECK(text == "x^{2}34" && caret.position == 7, "pasting after a script: %s", text.c_str());
+
+    const Formula g = structureOf("2root(3,x)+sqrt(y)");
+    CHECK(wholeScripts(g, 6, 7) == std::pair(6, 7) && wholeScripts(g, 8, 9) == std::pair(8, 9), "selecting inside a root");
+    CHECK(wholeScripts(g, 6, 9) == std::pair(1, 10) && wholeScripts(g, 9, 10) == std::pair(1, 10) && wholeScripts(g, 3, 7) == std::pair(1, 10) &&
+          wholeScripts(g, 10, 17) == std::pair(10, 18), "selecting whole roots");
+
+    const Formula h = structureOf("f(x)+[1,2]");
+    CHECK(wholeScripts(h, 2, 3) == std::pair(2, 3) && wholeScripts(h, 2, 4) == std::pair(1, 4) && wholeScripts(h, 3, 7) == std::pair(1, 10), "selecting whole brackets");
+    auto wrapped = [&](std::string s, int from, int to, const char* c) {
+        Caret at{to};
+        return wrapRange(s, at, ghosts, from, to, c) ? s + " " + std::to_string(at.position) : "";
+    };
+    CHECK(wrapped("x+1", 0, 3, "(") == "(x+1) 1" && wrapped("x+1", 0, 3, ")") == "(x+1) 5" && wrapped("x+1", 2, 3, "|") == "x+|1| 3" &&
+          wrapped("|x|+1", 0, 5, "|") == "|(|x|+1)| 2" && wrapped("x+1", 0, 3, "2").empty() && wrapped("\"x", 0, 2, "(").empty(), "putting brackets around a selection");
+    text.clear(), caret = {}, ghosts.clear();
+    for (const char* c : {"2", "(", "x"}) typeCharacter(text, caret, ghosts, c);
+    CHECK(text == "2(x)" && caret.position == 3 && ghosts == Ghosts{3}, "the added bracket is a ghost");
+    f = structureOf(text);
+    CHECK(std::any_of(f.texts.begin(), f.texts.end(), [](const auto& t) { return t.text == ")" && t.bracket == 3; }), "finding it in the formula");
+    typeCharacter(text, caret, ghosts, ")");
+    CHECK(text == "2(x)" && caret.position == 4 && ghosts.empty(), "until it's typed");
+
+    // No keys may break anything, wherever they're pressed. Braces that don't show have to
+    // stay in pairs unless the user types some.
+    unsigned random = 1;
+    for (int round = 0; round < 300; ++round) {
+        std::string s = round % 3 == 0 ? "" : round % 3 == 1 ? "x_1^2/a^b^c+int_0^1 t^2 dt" : "(x^{2n})/(y_{1}^{3})", keys;
+        for (int i = 0; i < 40; ++i) {
+            random = random * 1103515245 + 12345;
+            constexpr std::string_view kKeys[] = {"\\<", "\\>", "\\^", "\\v", "\\b", "\\d", "^", "_", "^", "_", "x", "2", "+", "(", ")", "/", " ", "sum", "|", ",", "sqrt", "cbrt", "root", "[", "]"};
+            keys += kKeys[(random >> 16) % std::size(kKeys)];
+        }
+        s = typed(keys, s);
+        CHECK(std::count(s.begin(), s.end(), '{') == std::count(s.begin(), s.end(), '}'), "'%s' gives '%s'", keys.c_str(), s.c_str());
+        CHECK(std::count(s.begin(), s.end(), '(') == std::count(s.begin(), s.end(), ')'), "'%s' gives '%s'", keys.c_str(), s.c_str());
+        CHECK(std::count(s.begin(), s.end(), '[') == std::count(s.begin(), s.end(), ']'), "'%s' gives '%s'", keys.c_str(), s.c_str());
+    }
 }
 
 static Geometry plotOf(const char* s, const View& v) {
@@ -879,6 +1173,15 @@ static void testHistory() {
     h.record({row(0, "x"), row(1, "abc")}, 5);
     CHECK(text(h.undo()) == "0x 1ab ", "changing back isn't a step");
 
+    h.reset({row(0, "x")});
+    h.record({row(0, "x"), row(1, "a")}, 1);
+    h.record({row(0, "x"), row(1, "ab")}, 1);
+    CHECK(text(h.undo()) == "0x " && text(h.redo()) == "0x 1ab ", "a new line is one step");
+    h.undo();
+    h.record({row(0, "x"), row(1, "a")}, 2);
+    h.record({row(0, "x")}, 2);
+    CHECK(!h.canUndo(), "typing and erasing a line isn't a step");
+
     h.reset({row(0, "a = 1")});
     h.record({row(0, "a = 1"), row(1, "")}, 1);
     h.amend(0, "a = 1", "a = 2");
@@ -930,6 +1233,8 @@ static void testDocuments() {
     p.theme = kDarkTheme;
     p.theme.colors[5] = {0.1f, 0.2f, 0.3f};
     p.plainInput = true;
+    p.expressionSize = 27;
+    p.simplify = false;
     CHECK(readPreferences(writePreferences(p)) == p && readPreferences("junk\ngrid 1") == Preferences{}, "preferences");
 
     for (const char* bad : {"", "\n", "hello", "desmic", "desmic x", "PNG\r\n", "desmic 2\nrow x"}) {
@@ -955,7 +1260,7 @@ static void benchmark() {
                           "sin(x)+cos(y)=0.5", "sin(x y)=cos(x)+y/3",
                           "y<sin(x)", "x^2+y^2<25", "sin(x y)>0.2", "(cos(20t),sin(31t))", "r=5sin(7theta/3)",
                           "r=theta", "y=[1...20]sin(x)", "int_0^x sin(t^2) dt", "sum_{n=1}^{200} sin(n x)/n", "d/dx (x^3 sin(x)/(1+x^2))",
-                          "int_0^1 e^(-t x y) dt=0.5"}) {
+                          "int_0^1 e^(-t x y) dt=0.5", "int_x^y sin(t^2) dt=0.3", "int_1^x 1/t dt", "x^(-2)+y^(-2)=1"}) {
         const Analysis a = one(s);
         double best = 1e9;
         std::size_t n = 0;
@@ -976,6 +1281,7 @@ int main(int argc, char** argv) {
     testCalculus();
     testTables();
     testFormulas();
+    testFormulaEditing();
     testPlots();
     testRegions();
     testDocuments();

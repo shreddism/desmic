@@ -29,7 +29,7 @@ void setStyle() {
     s.FramePadding = {8, 6};
     s.ItemSpacing = {8, 6};
     s.FrameBorderSize = 1;
-    s.FontSizeBase = 17;
+    s.FontSizeBase = kInterfaceSize;
     ImGui::GetIO().Fonts->AddFontFromMemoryCompressedTTF(roboto_compressed_data,
                                                          roboto_compressed_size);
 }
