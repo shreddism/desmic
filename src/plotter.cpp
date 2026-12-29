@@ -32,8 +32,29 @@ void Plotter::request(int id, std::shared_ptr<const Curve> curve, const View& vi
 }
 
 void Plotter::remove(int id) {
+    {
+        std::lock_guard lock(mutex_);
+        if (!slots_.erase(id) || intersected_ < 0) return;
+        intersectionsPending_ = true;
+    }
+    wake_.notify_one();
+}
+
+void Plotter::intersect(int id) {
+    {
+        std::lock_guard lock(mutex_);
+        if (id == intersected_) return;
+        intersected_ = id;
+        intersections_ = nullptr;
+        intersectionsPending_ = id >= 0;
+        if (id < 0) return;
+    }
+    wake_.notify_one();
+}
+
+std::shared_ptr<const std::vector<Intersection>> Plotter::intersections() const {
     std::lock_guard lock(mutex_);
-    slots_.erase(id);
+    return intersections_;
 }
 
 std::shared_ptr<const Geometry> Plotter::result(int id) const {
@@ -44,8 +65,9 @@ std::shared_ptr<const Geometry> Plotter::result(int id) const {
 
 bool Plotter::idle() const {
     std::lock_guard lock(mutex_);
-    return std::none_of(slots_.begin(), slots_.end(),
-                        [](const auto& s) { return s.second.pending || s.second.running; });
+    return !intersectionsPending_ && !intersectionsRunning_ &&
+           std::none_of(slots_.begin(), slots_.end(),
+                               [](const auto& s) { return s.second.pending || s.second.running; });
 }
 
 Plotter::Slot* Plotter::nextSlot(int& id) {
@@ -58,13 +80,46 @@ Plotter::Slot* Plotter::nextSlot(int& id) {
     return best;
 }
 
+// Called with the lock, and returns with it.
+void Plotter::findIntersections(std::unique_lock<std::mutex>& lock) {
+    intersectionsPending_ = false;
+    intersectionsRunning_ = true;
+    const int id = intersected_;
+    PlottedCurve curve;
+    std::vector<PlottedCurve> others;
+    for (const auto& [slotId, s] : slots_) {
+        if (!s.result) continue;
+        if (slotId == id) curve = {s.resultCurve, s.result};
+        else others.push_back({s.resultCurve, s.result});
+    }
+
+    lock.unlock();
+    auto found = std::make_shared<const std::vector<Intersection>>(
+        desmic::intersections(curve, others));
+    lock.lock();
+
+    intersectionsRunning_ = false;
+    if (id != intersected_) return;
+    intersections_ = std::move(found);
+    lock.unlock();
+    onResult_();
+    lock.lock();
+}
+
 void Plotter::work() {
     std::unique_lock lock(mutex_);
     for (;;) {
         int id = 0;
         Slot* slot = nullptr;
-        wake_.wait(lock, [&] { return stopping_ || (slot = nextSlot(id)); });
+        wake_.wait(lock, [&] { 
+            return stopping_ || (slot = nextSlot(id)) ||
+                   (intersectionsPending_ && !intersectionsRunning_);
+        });
         if (stopping_) return;
+        if (!slot) { // the curves themselves come first
+            findIntersections(lock);
+            continue;
+        }
         slot->pending = false;
         slot->running = true;
         slot->lastStart = ++counter_;
@@ -80,6 +135,8 @@ void Plotter::work() {
         if (it == slots_.end() || it->second.serial != serial) continue;
         it->second.running = false;
         it->second.result = std::move(geometry);
+        it->second.resultCurve = curve;
+        if (intersected_ >= 0) intersectionsPending_ = true;
         lock.unlock();
         onResult_();
         lock.lock();

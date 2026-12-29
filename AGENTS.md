@@ -78,6 +78,9 @@ data directories. Run it after changes to the interface.
 - `analyze()` looks at the whole list on every edit. It has to stay fast, and curves that
   didn't change must compare equal so that they aren't plotted again.
 - Undefined is NaN. Conditions are nodes with the value 1 or 0.
+- `intersections` takes candidates from the plotted segments and solves the functions from
+  there, so what isn't plotted has none. `Geometry::ends` tells which boundary a segment is
+  from. `Plotter::intersect` looks for them again whenever a plot changes.
 - `View` and `Geometry` are in units of the axes, which are powers of ten on a logarithmic
   axis. Expressions use world coordinates. Convert with `fromAxis`/`toAxis`,
   `Geometry::worldX` and so on, or `App::toWorld`/`toScreen`.

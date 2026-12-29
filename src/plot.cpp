@@ -510,8 +510,12 @@ Geometry plot(const Curve& curve, const View& view) {
         if (b.type == Boundary::Implicit) plotImplicit(b.function, b.domain, g, bounds);
         else plotFunction(b.function, b.type == Boundary::XofY, g, bounds);
         for (std::size_t i = first; i < g.segments.size(); ++i) g.segments[i].dashed = b.strict;
+        g.ends.push_back(g.segments.size());
     }
-    for (const Parametric& p : curve.parametric) plotParametric(p, g, bounds);
+    for (const Parametric& p : curve.parametric) {
+        plotParametric(p, g, bounds);
+        g.ends.push_back(g.segments.size());
+    }
     measure(g.segments);
     return g;
 }

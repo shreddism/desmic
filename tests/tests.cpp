@@ -4,14 +4,19 @@
 #include <cmath>
 #include <cstdio>
 #include <numbers>
+#include <memory>
+#include <span>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
 #include "document.h"
 #include "formula_edit.h"
 #include "history.h"
+#include "intersections.h"
 #include "plot.h"
+#include "plotter.h"
 
 using namespace desmic;
 
@@ -1138,6 +1143,138 @@ static void testRegions() {
     }
 }
 
+// Where the first expression meets the others.
+static std::vector<Intersection> meeting(const std::vector<std::string>& lines, const View& v) {
+    std::vector<PlottedCurve> curves;
+    for (const Analysis& a : analyze(lines)) {
+        CHECK(a.kind != Kind::Error, "%s: %s", lines[0].c_str(), a.error.c_str());
+        if (a.curve) curves.push_back({a.curve, std::make_shared<Geometry>(plot(*a.curve, v))});
+    }
+    if (curves.empty()) return {};
+    auto found = intersections(curves[0], std::span(curves).subspan(1));
+    std::erase_if(found, [&](const Intersection& i) { // past the edges
+        return std::fabs(toAxis(i.x, v.logX) - v.cx) > v.width / 2 * v.unitsX ||
+               std::fabs(toAxis(i.y, v.logY) - v.cy) > v.height / 2 * v.unitsY;
+    });
+    std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) {
+        return std::fabs(a.x - b.x) > 1e-6 ? a.x < b.x : a.y < b.y;
+    });
+    return found;
+}
+
+static void testIntersections() {
+    const View v{0, 0, 0.02, 0.02, 1000, 800};
+    const double pi = std::numbers::pi, r2 = std::numbers::sqrt2;
+    using Places = std::vector<std::pair<double, double>>;
+    // `tolerance` is in pixels.
+    auto check = [](const std::vector<std::string>& lines, const View& view, const Places& expected,
+                    double tolerance = 1e-6) {
+        // It shouldn't matter which one was clicked, except that lists also meet themselves.
+        const bool either = lines.size() == 2 && lines[0].find('[') == std::string::npos;
+        for (int order = 0; order < (either ? 2 : 1); ++order) {
+            auto sorted = lines;
+            if (order) std::swap(sorted[0], sorted[1]);
+            const auto found = meeting(sorted, view);
+            bool same = found.size() == expected.size();
+            for (std::size_t i = 0; same && i < found.size(); ++i)
+                same = std::fabs(toAxis(found[i].x, view.logX) - toAxis(expected[i].first, view.logX)) <= tolerance * view.unitsX &&
+                       std::fabs(toAxis(found[i].y, view.logY) - toAxis(expected[i].second, view.logY)) <= tolerance * view.unitsY;
+            std::string all;
+            for (const auto& [x, y] : found) {
+                char text[80];
+                std::snprintf(text, sizeof text, " (%.12g, %.12g)", x, y);
+                if (all.size() < 400) all += text;
+            }
+            CHECK(same, "%s and %s: %zu intersections, expected %zu:%s", sorted[0].c_str(),
+                  sorted.size() > 1 ? sorted[1].c_str() : "itself", found.size(), expected.size(), all.c_str());
+        }
+    };
+    // Each kind of curve with each other
+    check({"y=x^2", "y=x+2"}, v, {{-1, 1}, {2, 4}});
+    check({"y=x^2", "x=y^2"}, v, {{0, 0}, {1, 1}});
+    check({"x=2", "y=-3"}, v, {{2, -3}});
+    check({"x^2+y^2=25", "y=x+1"}, v, {{-4, -3}, {3, 4}});
+    check({"x^2+y^2=25", "x=3"}, v, {{3, -4}, {3, 4}});
+    check({"x^2+y^2=25", "(x-6)^2+y^2=25"}, v, {{3, -4}, {3, 4}});
+    check({"x^2+y^2=4", "(t,t^2)"}, v, {}); // t only goes to 1
+    check({"(3cos(2pi t),3sin(2pi t))", "y=x"}, v, {{-3 / r2, -3 / r2}, {3 / r2, 3 / r2}});
+    check({"(3cos(2pi t),3sin(2pi t))", "(4t,4-4t)"}, v, {{2 - 1 / r2, 2 + 1 / r2}, {2 + 1 / r2, 2 - 1 / r2}});
+    check({"(3cos(2pi t),3sin(2pi t))", "x y=0"}, v, {{-3, 0}, {0, -3}, {0, 3}, {3, 0}});
+    check({"r=2+0theta", "y=0"}, v, {{-2, 0}, {2, 0}});
+    check({"y=sin(x)", "y=0"}, v, {{-3 * pi, 0}, {-2 * pi, 0}, {-pi, 0}, {0, 0}, {pi, 0}, {2 * pi, 0}, {3 * pi, 0}});
+    check({"y=x", "y=1", "y=2", "x=-1"}, v, {{-1, -1}, {1, 1}, {2, 2}});
+    // Steep ones, and those that touch without crossing
+    check({"y=tan(x)", "y=1", "x=0"}, {0, 0, 0.005, 0.005, 1000, 800}, {{pi / 4 - pi, 1}, {0, 0}, {pi / 4, 1}});
+    check({"y=1000x", "y=2"}, v, {{0.002, 2}});
+    check({"y=e^x", "y=5"}, v, {{std::log(5), 5}});
+    check({"y=x^2", "y=0"}, v, {{0, 0}}, 1e-3);
+    check({"y=x^2", "y=2x-1"}, v, {{1, 1}}, 1e-3);
+    check({"y=(x-1)^4", "y=0"}, v, {{1, 0}}, 0.05);
+    check({"y=x^3", "y=0"}, v, {{0, 0}}, 1e-3);
+    check({"x^2+y^2=25", "y=5"}, v, {{0, 5}}, 1e-3);
+    check({"x^2+y^2=25", "(x-8)^2+y^2=9"}, v, {{5, 0}}, 1e-3);
+    check({"y=|x-1|", "y=0"}, v, {{1, 0}});
+    check({"y=x^2+0.001", "y=0"}, v, {});
+    check({"y=x^2-0.0004", "y=0"}, v, {{-0.02, 0}, {0.02, 0}});
+    // Ends, holes, jumps and poles
+    check({"y=sqrt(x)", "y=0"}, v, {{0, 0}}, 1e-3);
+    check({"y=x{x<1}", "y=0.5"}, v, {{0.5, 0.5}});
+    check({"y=x{x<1}", "y=2"}, v, {});
+    check({"x^2+y^2=25{x>0}", "y=x+1"}, v, {{3, 4}});
+    check({"y=1/x", "y=0"}, v, {});
+    check({"y=1/x", "x=0"}, v, {});
+    check({"y=floor(x)", "y=0.5"}, v, {});
+    check({"y=floor(x)", "x=0.5"}, v, {{0.5, 0}});
+    check({"y=tan(x)", "y=0"}, {0, 0, 0.005, 0.005, 1000, 800}, {{0, 0}});
+    // Running along each other
+    check({"y=x", "y=x"}, v, {});
+    check({"y=2x+1", "2y=4x+2"}, v, {});
+    check({"y=sin(x)^2", "y=1-cos(x)^2"}, v, {});
+    check({"x^2+y^2=9", "(3cos(2pi t),3sin(2pi t))"}, v, {});
+    check({"x^2+y^2=9", "r=3+0theta"}, v, {});
+    check({"y=x{x>0}", "y=x"}, v, {});
+    // Inequalities have edges, and lists several lines
+    check({"y<x", "y>=2-x"}, v, {{1, 1}});
+    check({"y=[1,2]x", "y=2"}, v, {{0, 0}, {1, 2}, {2, 2}});
+    check({"y=[1...60]x"}, v, {{0, 0}});
+    // Accurate even where numbers have few digits left, and with other axes
+    check({"y=x^2", "y=2"}, {r2, 2, 1e-10, 1e-10, 1000, 800}, {{r2, 2}}, 0.01);
+    check({"y=x^2", "y=1000"}, {1, 1, 0.01, 0.01, 1000, 800, true, true}, {{std::sqrt(1000), 1000}});
+    check({"y=x^2", "y=2x"}, {0, 0, 1e4, 1e8, 1000, 800}, {{0, 0}}, 1);
+    // Too many to tell apart
+    check({"y=sin(1000x)", "y=0"}, v, {});
+    check({"y=sin(1000x)", "x^2+y^2=1"}, v, {});
+    check({"y=sin(50x)", "y=0"}, v, {});
+    CHECK(meeting({"y=sin(20x)", "y=0"}, v).size() == 127, "close together, but not too close");
+
+    // Plots from slightly different views, as while panning
+    const Analysis line = one("y=x"), other = one("y=2-x");
+    const PlottedCurve moved{other.curve, std::make_shared<Geometry>(plot(*other.curve, {3, 2, 0.03, 0.03, 1000, 800}))};
+    const auto found = intersections({line.curve, std::make_shared<Geometry>(plot(*line.curve, v))}, {&moved, 1});
+    CHECK(found.size() == 1 && near(found[0].x, 1) && near(found[0].y, 1), "plots from different views");
+
+    // Kept up to date by the plotter
+    Plotter plotter([] {});
+    auto wait = [&] {
+        for (int i = 0; i < 5000 && !plotter.idle(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto now = plotter.intersections();
+        return now ? int(now->size()) : -1;
+    };
+    plotter.request(1, one("y=x^2").curve, v);
+    plotter.request(2, one("y=1").curve, v);
+    CHECK(wait() == -1, "nothing selected");
+    plotter.intersect(1);
+    CHECK(wait() == 2, "selected");
+    plotter.request(2, one("y=-1").curve, v);
+    CHECK(wait() == 0, "the other one moved");
+    plotter.request(3, one("y=x").curve, v);
+    CHECK(wait() == 2, "a new one");
+    plotter.remove(3);
+    CHECK(wait() == 0, "removed again");
+    plotter.intersect(-1);
+    CHECK(wait() == -1, "nothing selected any more");
+}
+
 static void testHistory() {
     auto row = [](int id, const char* text) {
         History::Entry e{id, {}};
@@ -1271,6 +1408,26 @@ static void benchmark() {
         }
         std::printf("  %-22s %7.2f ms  %zu primitives\n", s, best, n);
     }
+    std::puts("Finding intersections:");
+    for (const auto& [s, t] : {std::pair("x^2", "x+1"), std::pair("sin(20x)", "cos(x)"),
+                               std::pair("x^2+y^2=25", "y=x"), std::pair("sin(x)+cos(y)=0.5", "sin(x y)=cos(x)+y/3"),
+                               std::pair("(cos(20t),sin(31t))", "y=x/2"), std::pair("y=[1...20]sin(x)", "y=[1...20]cos(x)"),
+                               std::pair("sin(x)", "1-cos(x)^2-sin(x)^2+sin(x)"), std::pair("sin(1000x)", "x"),
+                               std::pair("int_0^x sin(t^2) dt", "x/9")}) {
+        std::vector<PlottedCurve> curves;
+        for (const char* text : {s, t}) {
+            const auto curve = one(text).curve;
+            curves.push_back({curve, std::make_shared<Geometry>(plot(*curve, v))});
+        }
+        double best = 1e9;
+        std::size_t n = 0;
+        for (int i = 0; i < 5; ++i) {
+            const auto start = std::chrono::steady_clock::now();
+            n = intersections(curves[0], std::span(curves).subspan(1)).size();
+            best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        }
+        std::printf("  %-22s %-26s %7.2f ms  %zu\n", s, t, best, n);
+    }
 }
 
 int main(int argc, char** argv) {
@@ -1284,6 +1441,7 @@ int main(int argc, char** argv) {
     testFormulaEditing();
     testPlots();
     testRegions();
+    testIntersections();
     testDocuments();
     testHistory();
     std::printf(failures ? "%d checks failed\n" : "All checks passed\n", failures);

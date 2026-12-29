@@ -127,8 +127,8 @@ unsaved changes when you quit.
 
 **Rows.** There's always a blank line at the end to write in. Enter goes to a new line
 below, Backspace in an empty one deletes it, and Up/Down move between them. The + menu at
-the top left adds an expression, note or table below the line you were in, or at the end if
-you've clicked on the graph since. Click the dot at the left to hide or show a graph, right-click it for
+the top left adds an expression, note or table below the line you were in or whose curve you
+clicked, or at the end if you've clicked an empty part of the graph since. Click the dot at the left to hide or show a graph, right-click it for
 color, opacity, fill, line and point styles, and drag it to reorder.
 
 **Undo.** Ctrl+Z, and Ctrl+Y or Ctrl+Shift+Z to redo, or the arrows at the top. This
@@ -146,7 +146,14 @@ plays the slider back and forth.
 | Shift+scroll | zoom only the axis that the mouse is close to |
 | Shift+drag | stretch whichever axis you drag along |
 | Drag a point | moves it, if its coordinates are numbers or slider variables; those have a ring |
-| Hover over a curve or point | shows coordinates, as `(t, (x, y))` on parametric curves |
+| Click a curve | shows where it meets the others, as gray dots |
+| Click a dot | keeps its coordinates visible, or hides them again |
+| Hover over a curve, point or dot | shows coordinates, as `(t, (x, y))` on parametric curves |
+
+The dots also show while you type in the curve's line in the list. Click an empty part of the
+graph to hide them. They're there for every kind of curve, including the edges of
+inequalities and the curves of a list, but not where two curves run along each other or
+meet too often to tell the dots apart.
 
 While you hold Shift close to an axis, it's blue, and scrolling zooms only that one. Away
 from both axes, Shift+scroll does nothing. Once you start, it stays with that axis until
@@ -181,6 +188,7 @@ only slower, so turning it off is a way to check them. This is for the whole app
 - `formula` lays out expressions for display, and `formula_edit` edits their text accordingly
 - `plot` turns a curve into line segments and triangles; `plotter` runs that on worker
   threads
+- `intersections` finds where curves meet, starting from their plots; `plotter` runs that too
 - `document` reads and writes files; `history` keeps the steps for undo
 - `curve_renderer` draws the results with OpenGL
 - `app.h` is the interface: `panel` has the expression list, `table` tables,

@@ -19,7 +19,7 @@ FetchContent_Declare(imgui
 FetchContent_MakeAvailable(imgui)
 
 # Math core: no GUI dependencies.
-add_library(desmic_core STATIC src/program.cpp src/parser.cpp src/compiler.cpp src/integrals.cpp src/regression.cpp src/formula.cpp src/formula_edit.cpp src/expression.cpp src/document.cpp src/history.cpp src/plot.cpp src/plotter.cpp)
+add_library(desmic_core STATIC src/program.cpp src/parser.cpp src/compiler.cpp src/integrals.cpp src/regression.cpp src/formula.cpp src/formula_edit.cpp src/expression.cpp src/document.cpp src/history.cpp src/plot.cpp src/intersections.cpp src/plotter.cpp)
 target_include_directories(desmic_core PUBLIC src)
 target_link_libraries(desmic_core PUBLIC Threads::Threads)
 

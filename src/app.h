@@ -163,6 +163,8 @@ private:
     void renderCurves();
     void connectPoints(ImDrawList* dl, const Row& row) const;
     void drawPoints(ImDrawList* dl, bool hovered) const;
+    void drawIntersections(ImDrawList* dl, bool hovered) const;
+    void drawReadout(ImDrawList* dl, double x, double y, const std::string& parameter, bool below) const;
     void resetView();
     void setView(const Document::View& view);
     void equalizeScales();
@@ -180,6 +182,15 @@ private:
         std::size_t point;
     };
     std::optional<PointRef> pointNear(ImVec2 p, bool movableOnly);
+    struct CurvePlace {
+        int row; // index
+        double x, y;
+        std::string parameter{}; // of a parametric curve, to show with the coordinates
+    };
+    std::optional<CurvePlace> curveNear(ImVec2 p) const;
+    std::optional<Intersection> intersectionNear(ImVec2 p) const;
+    void clickGraph(ImVec2 p);
+    void updateIntersections();
     Row* sliderNamed(const std::string& name);
     bool isMovable(const Coordinate& c) const {
         return c.isLiteral() || const_cast<App*>(this)->sliderNamed(c.variable);
@@ -193,7 +204,9 @@ private:
     std::size_t nextColor_ = 0;
     int focus_ = -1;      // row that takes keyboard focus in the next frame
     int caretToEnd_ = -1; // id of the row whose caret should move once it's active
-    int selected_ = -1;   // id of the row that was typed in last; new items go below it
+    // id of the row that was typed in last, or whose curve was clicked. New items go below
+    // it, and the graph shows where its curve meets others.
+    int selected_ = -1;
     struct Cell {
         int row = -1; // id
         int column = 0, line = 0;
@@ -223,6 +236,8 @@ private:
     ImVec2 graphPos_;
     View view_;
     std::vector<CurveRenderer::Item> items_;
+    std::shared_ptr<const std::vector<Intersection>> intersections_; // of selected_
+    std::vector<Intersection> labeled_; // those that were clicked, which keep their coordinates
     GraphSettings settings_;
     Preferences preferences_;
     std::string preferencesPath_, writtenPreferences_;
@@ -231,6 +246,7 @@ private:
 
     enum class Drag { None, Pan, Stretch, StretchX, StretchY, Point, Fingers };
     Drag drag_ = Drag::None;
+    bool clicking_ = false; // unless the mouse moves or another finger comes down
     ImVec2 dragStart_;
     PointRef dragPoint_{};
     ImVec2 dragOffset_; // from the mouse to the point's center

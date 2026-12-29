@@ -560,6 +560,88 @@ def touch(app):
     app.expect_view(-100 * unit, 50 * unit, unit, unit)
 
 
+def is_gray(pixel):
+    return max(pixel[:3]) - min(pixel[:3]) < 12 and 60 < pixel[0] < 190
+
+
+@scenario("a=2", "y=x^2", "y=x+a", "b=1")
+def intersections(app):
+    """Dots where the clicked curve meets others, their coordinates, and sliders moving them."""
+    left, right = app.at(-1, 1), app.at(2, 4)
+    away = app.at(-6, -6)
+
+    def dots(*places):
+        return lambda: [is_gray(app.pixel(*p)) for p in places]
+
+    def labeled(place):  # those dots are darker
+        return app.pixel(*place)[0] < 110
+
+    def label(place):  # the lower edge of its box
+        return [app.pixel(place[0] + 30, place[1] - y) for y in range(10, 16)]
+
+    app.click(*away)
+    app.expect("dots before clicking", dots(left, right), [False, False])
+    app.click(*app.at(1, 1))
+    app.move(*away)
+    app.expect("dots after clicking the curve", dots(left, right), [True, True])
+    app.shot()
+    empty = label(left)
+    app.move(left[0] + 5, left[1] + 3)
+    app.wait(lambda: label(left) != empty, "the coordinates")
+    app.shot()
+    app.move(*away)
+    app.wait(lambda: label(left) == empty, "the coordinates to disappear")
+    app.click(*left)
+    app.move(*away)
+    time.sleep(0.2)
+    app.wait(lambda: label(left) != empty, "the coordinates to stay after a click")
+    app.shot()
+    # They follow a slider. It has to start at the knob, or a would be negative at first.
+    app.drag((221, 92), (260, 92))
+    app.wait(lambda: app.rows()[0] != "a=2", "the slider to move")
+    a = float(app.rows()[0].split("=")[1])
+    x = (1 - math.sqrt(1 + 4 * a)) / 2
+    moved = app.at(x, x * x)
+    app.move(*away)
+    app.expect("dots after moving the slider", dots(moved, left), [True, False])
+    app.wait(lambda: labeled(moved), "the coordinates to follow")
+    app.shot()
+    app.click(*moved)  # hides them again
+    app.move(*away)
+    app.wait(lambda: not labeled(moved), "the coordinates to disappear after another click")
+    # Panning keeps them, and clicking somewhere else doesn't.
+    app.drag(away, (away[0] + 94, away[1]))
+    app.move(*away)
+    app.expect("dots after panning", dots((moved[0] + 94, moved[1])), [True])
+    app.click(*ADD)  # below the curve that was clicked
+    app.click(*ADD_EXPRESSION)
+    app.type("c=3")
+    app.wait(lambda: app.rows()[2:3] == ["c=3"], "a new line below the clicked curve")
+    app.click(*app.at(-6, -6))
+    app.expect("dots after clicking elsewhere", dots((moved[0] + 94, moved[1])), [False])
+
+
+@scenario("y=x^2", "y=x+2")
+def intersections_from_list(app):
+    """The same dots while typing in the list, and with a finger."""
+    left, right = app.at(-1, 1), app.at(2, 4)
+    app.click(200, 57)
+    app.expect("dots for the row", lambda: [is_gray(app.pixel(*p)) for p in (left, right)], [True, True])
+    app.key("End")
+    app.type("+2")  # now they meet at 0 and 1
+    app.expect("dots after typing", lambda: [is_gray(app.pixel(*p)) for p in (left, app.at(1, 3))],
+               [False, True])
+    app.tap(*app.at(-6, -6))
+    app.expect("no dots", lambda: is_gray(app.pixel(*app.at(1, 3))), False)
+    x, y = app.at(2, 6)
+    app.tap(x + 15, y + 5)  # fingers don't have to be as precise
+    app.expect("dots after tapping", lambda: is_gray(app.pixel(*app.at(1, 3))), True)
+    app.tap(*app.at(1, 3))
+    app.shot()
+    app.fingers([(710, 500), (910, 300)], [(610, 600), (1010, 200)])
+    app.shot()
+
+
 @scenario("y=x")
 def mouse_after_touch(app):
     """The mouse acts where its pointer is, even if it hasn't moved since a touch."""

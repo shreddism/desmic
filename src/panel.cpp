@@ -232,8 +232,6 @@ void App::drawPanel() {
     const Item item = drawAddMenu();
     ImGui::SameLine();
     drawFileMenu();
-    // As in Desmos, new items go to the end after clicking on the graph.
-    if (ImGui::IsMouseClicked(0) && ImGui::GetIO().MousePos.x > panelWidth_) selected_ = -1;
     RowChanges changes;
     const int focusNow = std::exchange(focus_, -1);
     rowFieldActive_ = false;

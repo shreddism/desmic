@@ -1,6 +1,7 @@
 // Turns a compiled curve into line segments and triangles for a given view.
 #pragma once
 #include <cmath>
+#include <cstddef>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -39,6 +40,8 @@ struct Geometry {
     bool logX = false, logY = false;
     std::vector<Segment> segments;
     std::vector<std::pair<double, double>> parameters; // parametric: t at a and b per segment
+    // Where the segments of each line end: first those of the boundaries, then parametric ones.
+    std::vector<std::size_t> ends;
     std::vector<Vertex> triangles; // the filled region, three vertices each
 
     // Between pixels and the coordinates that expressions use.

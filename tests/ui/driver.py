@@ -344,7 +344,7 @@ class App:
         write_png(os.path.join(self.folder, f"{name or self.shots}.png"), self.server.pixels())
 
     def pixel(self, x, y):
-        blue, green, red = self.server.pixels()[(y * WIDTH + x) * 4:][:3]
+        blue, green, red = self.server.pixels()[(round(y) * WIDTH + round(x)) * 4:][:3]
         return red, green, blue
 
     def session(self):
