@@ -319,7 +319,13 @@ void App::handleWheel(bool hovered) {
     const float wheel = io.MouseWheel != 0 || !io.KeyShift ? io.MouseWheel : io.MouseWheelH;
     if (wheel != 0) {
         const double factor = std::pow(0.88, wheel);
-        zoom(axis == Axis::Y ? 1 : factor, axis == Axis::X ? 1 : factor, io.MousePos);
+        // As in Desmos, zooming in close to the origin leaves the origin where it is. Zooming
+        // out still pulls it toward the mouse, so going back and forth centers it there.
+        const ImVec2 origin = toScreen(0, 0);
+        const bool nearOrigin = std::fabs(io.MousePos.x - origin.x) < 50 &&
+                                std::fabs(io.MousePos.y - origin.y) < 50;
+        zoom(axis == Axis::Y ? 1 : factor, axis == Axis::X ? 1 : factor,
+             wheel > 0 && nearOrigin ? origin : io.MousePos);
         scrollAxis_ = axis;
         scrollAt_ = io.MousePos;
     }

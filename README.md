@@ -160,6 +160,9 @@ graph to hide them. They're there for every kind of curve, including the edges o
 inequalities and the curves of a list, but not where two curves run along each other or
 meet too often to tell the dots apart.
 
+Scrolling zooms around the mouse. Close to the origin, zooming in keeps the origin in place
+instead, and zooming out moves it toward the mouse.
+
 While you hold Shift close to an axis, it's blue, and scrolling zooms only that one. Away
 from both axes, Shift+scroll does nothing. Once you start, it stays with that axis until
 you let go of Shift or move the mouse away.

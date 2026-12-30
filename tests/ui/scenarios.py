@@ -596,6 +596,36 @@ def zoom(app):
     app.expect_view(-2, -1, unit, unit)
 
 
+@scenario("x^2")
+def zoom_origin(app):
+    """Close to the origin, zooming in keeps it in place and zooming out attracts it."""
+    unit = 20 / 940
+    near = 0.88 ** 3
+    app.click(*RESET)
+    app.expect_view(0, 0, unit, unit)
+    app.move(850, 370)  # 40 pixels to the right and 30 up
+    app.scroll(3)
+    app.expect_view(0, 0, unit * near, unit * near)
+    app.scroll(-3)
+    app.expect_view(-40 * (1 - near) * unit, -30 * (1 - near) * unit, unit, unit)
+    app.scroll(-30)  # all the way to the mouse
+    far = unit / 0.88 ** 30
+    app.expect_view(-40 * far, -30 * far, far, far)
+    app.scroll(30)  # and it stays there
+    app.expect_view(-40 * unit, -30 * unit, unit, unit)
+    app.click(*RESET)
+    app.expect_view(0, 0, unit, unit)
+    app.move(850, 395)
+    with app.holding("Shift"):  # the same for one axis
+        app.scroll(3)
+        app.expect_view(0, 0, unit * near, unit)
+    app.click(*RESET)
+    app.expect_view(0, 0, unit, unit)
+    app.move(870, 400)  # too far away, so it zooms around the mouse
+    app.scroll(3)
+    app.expect_view(60 * (1 - near) * unit, 0, unit * near, unit * near)
+
+
 @scenario("A=(-6,-3)", "t=0.5", "(1-t)A+t B")
 def points(app):
     """Adding a missing point, and dragging one that a curve depends on."""
