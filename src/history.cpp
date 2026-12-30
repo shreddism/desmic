@@ -33,7 +33,8 @@ bool sameRows(const Rows& a, const Rows& b) {
     return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const auto& x, const auto& y) {
         const Slider &s = x.data.slider, &t = y.data.slider;
         // Bounds that weren't chosen just follow the value.
-        const bool sliders = s.custom == t.custom &&
+        const bool sliders = s.custom == t.custom && s.playback == t.playback &&
+                             s.speed == t.speed &&
                              (!s.custom || (s.min == t.min && s.max == t.max && s.step == t.step));
         return x.id == y.id && x.data.input == y.data.input && x.data.style == y.data.style &&
                x.data.moreStyles == y.data.moreStyles && x.data.visible == y.data.visible && sliders;

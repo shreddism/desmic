@@ -153,7 +153,9 @@ drag, a pinch or scrolling without a pause is a single one. If you undo some edi
 move the graph, you can still redo the editing. Opening a file starts over.
 
 **Sliders.** Click either bound to set the minimum, maximum and step. The triangle
-plays the slider back and forth.
+plays the slider. The same menu, which also opens by right-clicking the triangle, has how it
+plays: back and forth, repeating from the minimum, once, or endlessly beyond the maximum. The
+speed goes from 0.1x to 10x, where 1x takes four seconds from one bound to the other.
 
 **Graph.**
 

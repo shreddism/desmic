@@ -11,11 +11,17 @@
 
 namespace desmic {
 
+// What a slider does at its maximum while it plays. Endless ones go on beyond it.
+enum class Playback { BackAndForth, Repeat, Once, Endless };
+constexpr float kMinPlaySpeed = 0.01f, kMaxPlaySpeed = 100;
+
 struct Slider {
     double min = -10, max = 10;
     double step = 0;                         // 0 picks one to suit the range
     std::string text[3] = {"-10", "10", ""}; // min, max and step as typed
     bool custom = false;                     // bounds were chosen by the user
+    Playback playback = Playback::BackAndForth;
+    float speed = 1; // times the normal one
     bool playing = false;
     double position = 0; // unrounded value while playing
     int direction = 1;
@@ -23,6 +29,13 @@ struct Slider {
     // Takes over the typed bounds. If they don't make sense, changes nothing and
     // returns what's wrong with them.
     const char* applyText();
+
+    // Starts from `value`, or from the minimum if that's where it would only stop again.
+    void play(double value, bool atEnd);
+    // Moves `position` by that much time.
+    void advance(double seconds);
+    // Whether it may be beyond the maximum. Only playing gets it there.
+    bool passesMax() const { return playing && playback == Playback::Endless; }
 };
 
 struct RowData {

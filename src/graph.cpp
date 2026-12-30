@@ -604,12 +604,15 @@ bool App::prepareSlider() {
     if (!slider || playing > slider->slider.playing) return false;
 
     const Slider& s = slider->slider;
+    // There's no end to the positions beyond the maximum.
+    if (s.passesMax() && slider->analysis.value > s.max) return true;
     const int index = int(slider - rows_.data());
     PlottedLines lines = plottedLines();
     lines.inputs[std::size_t(index)].text.clear();
     Prepared& p = prepared_;
     if (p.slider != slider->id || !(*p.lines == lines) || !covers(p.view, view_) ||
-        p.bounds.min != s.min || p.bounds.max != s.max || p.bounds.step != s.step) {
+        p.bounds.min != s.min || p.bounds.max != s.max || p.bounds.step != s.step ||
+        p.bounds.passesMax() != s.passesMax()) {
         p = {slider->id, 0, std::make_shared<const PlottedLines>(std::move(lines)), s, view_, {}};
         const double step = s.step > 0 ? s.step : automaticStep(s);
         const double count = std::ceil((s.max - s.min) / step);

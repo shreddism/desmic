@@ -1698,6 +1698,14 @@ static void testHistory() {
     h.amend(0, "a = 1", "a = 2");
     h.record(rows(row(0, "a = 2"), row(1, "")), 1);
     CHECK(text(h.undo()) == "0a = 2 " && !h.canUndo(), "playing sliders aren't undone");
+    History::Entry fast = row(0, "a = 2"), once = fast;
+    fast.data.slider.speed = 2;
+    once.data.slider.playback = Playback::Once;
+    h.reset(rows(row(0, "a = 2")));
+    h.record(rows(fast), 1);
+    h.record(rows(once), 2);
+    CHECK(h.undo().rows[0].data.slider.speed == 2 && h.canUndo(), "undo a playback mode");
+    CHECK(h.undo().rows[0].data.slider.speed == 1 && !h.canUndo(), "undo a speed");
     for (int i = 0; i < 1000; ++i) h.record(rows(row(0, std::to_string(i).c_str())), 10 + i);
     int steps = 0;
     for (; h.canUndo(); h.undo()) ++steps;
@@ -1770,6 +1778,55 @@ static void testViewHistory() {
     CHECK(steps == 200, "%d steps with moves kept", steps);
 }
 
+static void testPlaying() {
+    Slider s;
+    s.min = 0, s.max = 8; // 2 per second
+    auto play = [&](Playback playback, float speed, double from, bool atEnd = false) {
+        s.playback = playback;
+        s.speed = speed;
+        s.play(from, atEnd);
+    };
+    auto after = [&](double seconds) {
+        s.advance(seconds);
+        return s.position;
+    };
+    play(Playback::BackAndForth, 1, 5);
+    CHECK(near(after(1), 7) && near(after(1), 8) && near(after(1), 6), "turns around at the maximum");
+    CHECK(near(after(4), 0) && near(after(1), 2) && s.playing, "and at the minimum");
+    play(Playback::BackAndForth, 0.5f, 5);
+    CHECK(near(after(1), 6), "half the speed");
+
+    CHECK(near(after(2), 8) && near(after(2), 6), "on its way back");
+    s.playing = false;
+    s.play(6, false);
+    CHECK(near(after(2), 4), "keeps its direction when paused");
+
+    play(Playback::Repeat, 2, 5);
+    CHECK(near(after(0.5), 7) && near(after(0.5), 1) && near(after(0.5), 3), "starts over");
+    CHECK(near(after(5), 7) && s.playing, "more than one round at once");
+    play(Playback::Repeat, 1, 50);
+    CHECK(near(after(1), 2), "starts over from beyond the maximum");
+
+    play(Playback::Once, 1, 5);
+    CHECK(near(after(1), 7) && s.playing, "on its way");
+    CHECK(near(after(1), 8) && !s.playing, "stops at the maximum");
+    play(Playback::Once, 1, 7.9, true);
+    CHECK(s.playing && near(after(1), 2), "plays again from the minimum");
+
+    play(Playback::Endless, 1, 7);
+    CHECK(near(after(1), 9) && near(after(10), 29) && s.passesMax(), "goes on beyond the maximum");
+    s.playing = false;
+    CHECK(!s.passesMax(), "only playing goes beyond the maximum");
+    s.play(29, true);
+    CHECK(near(after(1), 31), "goes on from where it was");
+
+    // Changed while it moves toward the minimum, or is beyond the maximum.
+    s.playback = Playback::BackAndForth;
+    CHECK(near(after(1), 8) && near(after(1), 6), "comes back from beyond the maximum");
+    s.playback = Playback::Repeat;
+    CHECK(near(after(0.5), 7), "only goes forward");
+}
+
 static void testDocuments() {
     Document d;
     d.view = Document::View{1.0 / 3, -2e-9, 0.02, 1e5};
@@ -1788,6 +1845,8 @@ static void testDocuments() {
     Slider& slider = d.rows.back().slider;
     slider.text[0] = "0", slider.text[1] = "2 pi", slider.text[2] = "";
     CHECK(!slider.applyText() && near(slider.max, 2 * std::numbers::pi), "slider bounds");
+    slider.playback = Playback::Once;
+    slider.speed = 0.25f;
     d.rows.emplace_back().input.columns = {{"x_1", {"1", "", " 2"}}, {"y_1", {}}, {"x_1^2", {}}, {"", {"\\"}}};
     d.rows.back().moreStyles.resize(2);
     d.rows.back().style.swatch = 3;
@@ -1803,6 +1862,11 @@ static void testDocuments() {
     CHECK(back->rows.size() == 4 && back->rows[0].input.text == r.input.text, "row text");
     CHECK(back->rows[0].style.color == r.style.color && back->rows[0].style.labelText == "p  q", "row style");
     CHECK(back->rows[2].slider.max == 2 * std::numbers::pi && back->rows[2].slider.custom, "saved slider");
+    CHECK(back->rows[2].slider.playback == Playback::Once && back->rows[2].slider.speed == 0.25f, "saved playback");
+    CHECK(text.find("slider-playback once\n") != std::string::npos && text.find("slider-speed 0.25\n") != std::string::npos, "playback in the file");
+    Document plain;
+    plain.rows.emplace_back();
+    CHECK(writeDocument(plain).find("slider") == std::string::npos, "normal playback isn't written");
     CHECK(back->settings == d.settings && back->rows[0].style == r.style, "settings");
     CHECK(back->rows[3].input == d.rows[3].input && back->rows[3].moreStyles == d.rows[3].moreStyles && back->rows[3].style.swatch == 3, "table");
 
@@ -1822,7 +1886,7 @@ static void testDocuments() {
         CHECK(!readDocument(bad, error) && !error.empty(), "should reject '%s'", bad);
     }
     const auto odd = readDocument("desmic 1\r\nview 0 0 -1 nan\r\nwhat 3\r\nrow x\r\n color 5 x\r\n width 999\r\n"
-                                  " slider-min 5\r\n slider-max 1\r\n line zigzag\r\n color 2 0 0", error);
+                                  " slider-min 5\r\n slider-max 1\r\n slider-playback endless\r\n slider-speed 1e9\r\n line zigzag\r\n color 2 0 0", error);
     const auto old = readDocument("desmic 1\nrow x\n color 0.18 0.44 0.7", error);
     CHECK(old && old->rows[0].style.swatch == 1, "colors from before there were themes");
     CHECK(odd && !odd->view && odd->rows.size() == 1, "tolerant reading");
@@ -1830,6 +1894,7 @@ static void testDocuments() {
         const RowData& o = odd->rows[0];
         CHECK(o.input.text == "x" && o.style.lineWidth == 12 && o.style.swatch == -1 && o.style.color[0] == 1, "damaged row");
         CHECK(!o.slider.custom && o.slider.max == 10, "impossible slider");
+        CHECK(o.slider.playback == Playback::Endless && o.slider.speed == kMaxPlaySpeed, "playback doesn't depend on the bounds");
     }
 }
 
@@ -1907,6 +1972,7 @@ static void testEverything() {
     testPlots();
     testRegions();
     testIntersections();
+    testPlaying();
     testDocuments();
     testPacking();
     testPlotCache();

@@ -122,6 +122,7 @@ private:
     // `freeStep` is the rounding used if the slider has no step of its own.
     void setSlider(Row& row, double value, double freeStep);
     std::string sliderText(const Row& row, double value, double freeStep) const;
+    double sliderValue(const Row& row, double value, double freeStep) const; // rounded
 
     // Like ImGui::InputText, but shows the text as a formula. (formula_input.cpp)
     bool formulaInput(const char* label, std::string* text, ImGuiInputTextFlags flags,

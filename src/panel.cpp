@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <iterator>
 #include <type_traits>
 #include <utility>
 
@@ -15,7 +16,8 @@ namespace desmic {
 namespace {
 
 constexpr ImVec4 kErrorColor{0.82f, 0.25f, 0.2f, 1};
-constexpr double kPlaySeconds = 4; // time to go from one end of a slider to the other
+constexpr int kNoField = 3; // opens a slider's settings without going to one of the three fields
+constexpr float kPlaySpeeds[] = {0.1f, 0.25f, 0.5f, 0.75f, 1, 1.5f, 2, 3, 5, 10};
 
 } // namespace
 
@@ -606,17 +608,14 @@ void App::playSliders(double seconds) {
             s.playing = false;
             continue;
         }
-        s.position += s.direction * (s.max - s.min) / kPlaySeconds * seconds;
-        if (s.position >= s.max) s.direction = -1;
-        if (s.position <= s.min) s.direction = 1;
-        s.position = std::clamp(s.position, s.min, s.max);
+        s.advance(seconds);
         const std::string before = r.input.text;
         setSlider(r, s.position, automaticStep(s));
         if (r.input.text != before) history_.amend(r.id, before, r.input.text);
     }
 }
 
-std::string App::sliderText(const Row& r, double value, double freeStep) const {
+double App::sliderValue(const Row& r, double value, double freeStep) const {
     const Slider& s = r.slider;
     if (s.step > 0) {
         // Steps count from the lower bound.
@@ -624,8 +623,12 @@ std::string App::sliderText(const Row& r, double value, double freeStep) const {
     } else {
         value = roundTo(value, freeStep);
     }
-    if (s.custom) value = std::clamp(value, s.min, s.max);
-    return r.analysis.name + " = " + formatNumber(value);
+    if (s.custom) value = s.passesMax() ? std::max(value, s.min) : std::clamp(value, s.min, s.max);
+    return value;
+}
+
+std::string App::sliderText(const Row& r, double value, double freeStep) const {
+    return r.analysis.name + " = " + formatNumber(sliderValue(r, value, freeStep));
 }
 
 void App::setSlider(Row& r, double value, double freeStep) {
@@ -639,9 +642,11 @@ void App::drawSlider(Row& r) {
     Slider& s = r.slider;
     double value = r.analysis.value;
     if (!s.custom) {
-        // Until bounds are chosen, they grow to fit what's typed.
+        // Until bounds are chosen, they grow to fit what's typed. Not to follow an endless
+        // slider, which would get faster and faster.
         if (value < s.min) s.text[0] = formatNumber(s.min = value);
-        if (value > s.max) s.text[1] = formatNumber(s.max = value);
+        if (value > s.max && s.playback != Playback::Endless)
+            s.text[1] = formatNumber(s.max = value);
     }
     const float height = ImGui::GetFrameHeight();
     const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
@@ -649,10 +654,13 @@ void App::drawSlider(Row& r) {
     // Play / pause
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     if (ImGui::InvisibleButton("play", {height * 0.7f, height})) {
-        s.playing = !s.playing;
-        s.position = std::clamp(value, s.min, s.max);
+        // A step may end before the maximum.
+        if (s.playing) s.playing = false;
+        else s.play(value, value >= sliderValue(r, s.max, automaticStep(s)));
     }
-    tooltip(s.playing ? "Pause" : "Play");
+    int focusField = ImGui::IsItemClicked(ImGuiMouseButton_Right) ? kNoField : -1;
+    tooltip(s.playing ? "Pause\nRight-click for mode and speed"
+                      : "Play\nRight-click for mode and speed");
     const ImU32 color =
         ImGui::IsItemHovered() ? ImGui::GetColorU32(ImGuiCol_CheckMark) : blend(0.6f);
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -666,7 +674,6 @@ void App::drawSlider(Row& r) {
     }
 
     // The bounds are buttons on either side; both open the slider's settings.
-    int focusField = -1;
     const std::string low = shortNumber(s.min, 4), high = shortNumber(s.max, 4);
     auto boundButton = [&](const std::string& name, int field) {
         ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32_BLACK_TRANS);
@@ -674,7 +681,7 @@ void App::drawSlider(Row& r) {
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(3, ImGui::GetStyle().FramePadding.y));
         ImGui::SameLine(0, spacing);
         if (ImGui::Button(name.c_str())) focusField = field;
-        tooltip("Change bounds and step");
+        tooltip("Change bounds, step, mode and speed");
         ImGui::PopStyleVar(2);
         ImGui::PopStyleColor();
     };
@@ -714,6 +721,26 @@ void App::drawSliderSettings(Row& r, int focusField) {
     const char* error = typed.applyText();
     if (error) ImGui::TextColored(kErrorColor, "%s", error);
     else if (edited) s = typed;
+
+    ImGui::Separator();
+    static constexpr const char* kModes[] = {"Back and forth", "Repeat", "Once", "Endless"};
+    static constexpr const char* kModeTips[] = {
+        "Turn around at either end", "Start over from the minimum", "Stop at the maximum",
+        "Go on beyond the maximum"};
+    for (int i = 0; i < 4; ++i) {
+        if (i % 2) ImGui::SameLine(155);
+        if (ImGui::RadioButton(kModes[i], s.playback == Playback(i))) s.playback = Playback(i);
+        ImGui::SetItemTooltip("%s", kModeTips[i]);
+    }
+    // One from a file may lie between these; it's kept until the slider is moved.
+    const auto nearest = std::min_element(
+        std::begin(kPlaySpeeds), std::end(kPlaySpeeds),
+        [&](float a, float b) { return std::fabs(a - s.speed) < std::fabs(b - s.speed); });
+    int speed = int(nearest - std::begin(kPlaySpeeds));
+    ImGui::SetNextItemWidth(130);
+    if (ImGui::SliderInt("Speed", &speed, 0, int(std::size(kPlaySpeeds)) - 1,
+                         (shortNumber(s.speed, 4) + "x").c_str(), ImGuiSliderFlags_NoInput))
+        s.speed = kPlaySpeeds[speed];
     ImGui::EndPopup();
 }
 

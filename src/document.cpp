@@ -13,9 +13,11 @@ namespace {
 // The format is one setting per line: a name, a space, and the value. Lines after a
 // "row" describe that row. Only values that differ from the defaults are written.
 constexpr int kVersion = 1;
+constexpr double kPlaySeconds = 4; // time to go from one end of a slider to the other
 constexpr const char* kLineStyles[] = {"solid", "dashed", "dotted"};
 constexpr const char* kPointStyles[] = {"filled", "open", "cross"};
 constexpr const char* kSliderKeys[] = {"slider-min", "slider-max", "slider-step"};
+constexpr const char* kPlaybackNames[] = {"back-and-forth", "repeat", "once", "endless"};
 constexpr const char* kBoundKeys[] = {"from", "to"};
 
 std::string escape(const std::string& s) {
@@ -124,6 +126,8 @@ void readRowSetting(RowData& row, std::string_view key, std::string_view value) 
         row.slider.text[i] = unescape(value);
         row.slider.custom = true;
     }
+    if (key == "slider-playback") readName(value, row.slider.playback, kPlaybackNames);
+    if (key == "slider-speed") readClamped(value, row.slider.speed, kMinPlaySpeed, kMaxPlaySpeed);
     for (int i = 0; i < 2; ++i)
         if (key == kBoundKeys[i]) row.input.bounds[i] = unescape(value);
 }
@@ -193,6 +197,24 @@ const char* Slider::applyText() {
     return nullptr;
 }
 
+void Slider::play(double value, bool atEnd) {
+    playing = true;
+    if (playback == Playback::Endless) position = std::max(value, min);
+    else position = playback == Playback::Once && atEnd ? min : std::clamp(value, min, max);
+}
+
+void Slider::advance(double seconds) {
+    if (playback != Playback::BackAndForth) direction = 1;
+    position += direction * (max - min) / kPlaySeconds * speed * seconds;
+    if (position >= max) {
+        if (playback == Playback::BackAndForth) direction = -1;
+        if (playback == Playback::Repeat) position = min + std::fmod(position - max, max - min);
+        if (playback == Playback::Once) playing = false;
+    }
+    if (position <= min) direction = 1;
+    position = passesMax() ? std::max(position, min) : std::clamp(position, min, max);
+}
+
 std::string writeDocument(const Document& d) {
     Writer w;
     w.put("", "desmic", std::to_string(kVersion));
@@ -214,6 +236,9 @@ std::string writeDocument(const Document& d) {
         if (!r.visible) w.put("  ", "hidden");
         for (int i = 0; i < 3; ++i)
             if (r.slider.custom) w.put("  ", kSliderKeys[i], escape(r.slider.text[i]));
+        if (r.slider.playback != Slider{}.playback)
+            w.put("  ", "slider-playback", kPlaybackNames[int(r.slider.playback)]);
+        if (r.slider.speed != Slider{}.speed) w.put("  ", "slider-speed", number(r.slider.speed));
         for (int i = 0; i < 2; ++i)
             if (!r.input.bounds[i].empty()) w.put("  ", kBoundKeys[i], escape(r.input.bounds[i]));
         for (std::size_t i = 0; i < r.input.columns.size(); ++i) {
@@ -268,8 +293,13 @@ std::optional<Document> readDocument(std::string_view text, std::string& error) 
                       : "This isn't a desmic file.";
         return std::nullopt;
     }
-    for (RowData& r : d.rows)
-        if (r.slider.custom && r.slider.applyText()) r.slider = {};
+    for (RowData& r : d.rows) {
+        if (!r.slider.custom || !r.slider.applyText()) continue;
+        Slider normal;
+        normal.playback = r.slider.playback;
+        normal.speed = r.slider.speed;
+        r.slider = normal;
+    }
     return d;
 }
 

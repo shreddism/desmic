@@ -291,6 +291,53 @@ def sliders(app):
         raise Failed(f"Uses the processor while paused: {used}")
 
 
+@scenario("a=2", "y=a sin(x)")
+def playback(app):
+    """Modes and speed of a playing slider, and undoing them."""
+    play, once, endless, fastest = (54, 97), (78, 267), (224, 267), (188, 302)
+
+    def settings():
+        return app.lines("slider-playback", "slider-speed")
+
+    def value():
+        return float(app.rows()[0].split("=")[1])
+    app.click(*play, 3)
+    app.click(*endless)
+    app.shot()
+    app.expect("the mode", settings, ["slider-playback endless"])
+    app.click(*fastest)
+    app.expect("the speed", settings, ["slider-playback endless", "slider-speed 10"])
+    app.key("Escape")
+    app.click(*play)
+    time.sleep(1)  # nothing is saved while it plays
+    app.click(*play)
+    app.click(1100, 700)
+    app.wait(lambda: value() > 30, "the slider to pass its maximum")
+    app.settle()
+    end = value()
+    app.shot()
+    app.ctrl("z")
+    app.expect("the mode without the speed", settings, ["slider-playback endless"])
+    app.ctrl("z")
+    app.expect("the normal settings", settings, [])
+    if value() != end:
+        raise Failed("Undo went back to before it played")
+
+    # The maximum has grown to that value, so it starts over.
+    app.click(*play, 3)
+    app.click(*once)
+    app.key("Escape")
+    app.click(*play)
+    app.click(1100, 700)
+    if app.cpu(1) == 0:
+        raise Failed("It doesn't start over")
+    time.sleep(3)
+    app.settle()
+    app.expect("the maximum", value, end)
+    if (used := app.cpu(2)) > 1:
+        raise Failed(f"Uses the processor after stopping: {used}")
+
+
 @scenario("a=0.5", "y=a")
 def remembered_plots(app):
     """Plots that were calculated before or ahead belong to what the list says."""
