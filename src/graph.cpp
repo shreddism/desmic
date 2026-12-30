@@ -23,7 +23,7 @@ constexpr float kRing = 6;           // width of the ring around points that can
 struct Ticks {
     double major, minor;
     explicit Ticks(double unitsPerPixel) {
-        const double target = 90 * unitsPerPixel;
+        const double target = 120 * unitsPerPixel;
         const double power = std::pow(10, std::floor(std::log10(target)));
         const double ratio = target / power;
         const int lead = ratio < 1.5 ? 1 : ratio < 3.5 ? 2 : ratio < 7.5 ? 5 : 10;

@@ -19,8 +19,8 @@ On Windows, this also downloads SDL and makes a single `desmic.exe` with everyth
 `-DDESMIC_STANDALONE=ON` does the same on Linux. To build the Windows version on Linux, see
 `cmake/windows.cmake`; `builds/build.sh` makes everything in the builds folder.
 
-Add `-DDESMIC_NATIVE=ON` to optimize for your own CPU, or `-DDESMIC_ISA=x86-64-v3` for all
-those with AVX2. Run the tests with
+With GCC and Clang, the program uses AVX2 by itself where the CPU has it. Add
+`-DDESMIC_NATIVE=ON` to optimize all of it for your own CPU. Run the tests with
 `ctest --test-dir build`, and time the plotter with `./build/desmic_tests --bench`.
 `tests/ui/run.py` tests the interface with simulated input; it needs Python and Xvfb.
 

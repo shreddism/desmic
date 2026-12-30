@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <numbers>
 #include <span>
@@ -22,6 +23,7 @@
 #include "packed.h"
 #include "plot_cache.h"
 #include "plotter.h"
+#include "program.h"
 #include "vector_math.h"
 
 using namespace desmic;
@@ -1025,14 +1027,33 @@ static Geometry plotOf(const char* s, const View& v, int detail = 1) {
 // The functions for many values at once against those of the standard library
 static void testVectorMath() {
     const double inf = std::numeric_limits<double>::infinity();
-    using Many = void (*)(double*, const double*, std::size_t);
-    using One = double (*)(double);
-    const std::tuple<const char*, Many, One, One> functions[] = {
-        {"sin", vec::sin, vec::sin, [](double x) { return std::sin(x); }},
-        {"cos", vec::cos, vec::cos, [](double x) { return std::cos(x); }},
-        {"tan", vec::tan, vec::tan, [](double x) { return std::tan(x); }},
-        {"exp", vec::exp, vec::exp, [](double x) { return std::exp(x); }},
-        {"ln", vec::ln, vec::ln, [](double x) { return std::log(x); }}};
+    using Many = std::function<void(double*, const double*, std::size_t)>;
+    using One = std::function<double(double)>;
+    // As programs use them, which can be with AVX2 when the functions here are without
+    auto many = [](Op op) -> Many {
+        Program p;
+        p.registers = 3, p.result = 2, p.usesX = true;
+        // The copy makes the operation write over its operand.
+        p.code = {{Op::Max, 2, 0, 0, 0, 0}, {op, 2, 2, 2, 2, 0}};
+        return [p](double* d, const double* a, std::size_t n) { p.eval(a, nullptr, d, n); };
+    };
+    auto single = [](Op op) -> One { return [op](double x) { return applyOp(op, x, 0, 0, 0); }; };
+    const std::tuple<const char*, Many, One, double (*)(double)> functions[] = {
+        {"sin in a program", many(Op::Sin), single(Op::Sin), std::sin},
+        {"cos in a program", many(Op::Cos), single(Op::Cos), std::cos},
+        {"tan in a program", many(Op::Tan), single(Op::Tan), std::tan},
+        {"exp in a program", many(Op::Exp), single(Op::Exp), std::exp},
+        {"ln in a program", many(Op::Ln), single(Op::Ln), std::log},
+        {"sin", [](double* d, const double* a, std::size_t n) { vec::sin(d, a, n); },
+         [](double x) { return vec::sin(x); }, std::sin},
+        {"cos", [](double* d, const double* a, std::size_t n) { vec::cos(d, a, n); },
+         [](double x) { return vec::cos(x); }, std::cos},
+        {"tan", [](double* d, const double* a, std::size_t n) { vec::tan(d, a, n); },
+         [](double x) { return vec::tan(x); }, std::tan},
+        {"exp", [](double* d, const double* a, std::size_t n) { vec::exp(d, a, n); },
+         [](double x) { return vec::exp(x); }, std::exp},
+        {"ln", [](double* d, const double* a, std::size_t n) { vec::ln(d, a, n); },
+         [](double x) { return vec::ln(x); }, std::log}};
     std::vector<double> x;
     for (double scale : {1e-300, 1e-8, 0.01, 1.0, 30.0, 1e4, 1e6, 1e9})
         for (int i = -500; i <= 500; ++i) x.push_back(scale * i / 313);
@@ -1049,7 +1070,7 @@ static void testVectorMath() {
         for (int i = -200; i <= 200; ++i)
             for (double step : {1e-4, 1e-15}) x.push_back(edge * (1 + i * step));
     for (const auto& [name, many, one, library] : functions) {
-        const bool wave = many == static_cast<Many>(vec::sin) || many == static_cast<Many>(vec::cos);
+        const bool wave = !std::strncmp(name, "sin", 3) || !std::strncmp(name, "cos", 3);
         // Values too large for the fast way are among the others in some blocks only.
         for (std::size_t block : {1, 3, 4, 7, 256}) {
             for (std::size_t at = 0; at + block <= x.size(); at += block) {
@@ -1874,8 +1895,7 @@ static void benchmark() {
     }
 }
 
-int main(int argc, char** argv) {
-    if (argc > 1 && std::string(argv[1]) == "--bench") return benchmark(), 0;
+static void testEverything() {
     testExpressions();
     testPoints();
     testLists();
@@ -1893,6 +1913,23 @@ int main(int argc, char** argv) {
     testRemembering();
     testHistory();
     testViewHistory();
+}
+
+int main(int argc, char** argv) {
+    bool bench = false, basic = false;
+    for (int i = 1; i < argc; ++i) {
+        bench |= !std::strcmp(argv[i], "--bench");
+        basic |= !std::strcmp(argv[i], "--no-avx2");
+    }
+    if (basic && !useAvx2(false)) return std::puts("This build can't do without AVX2."), 1;
+    if (bench) return benchmark(), 0;
+    testEverything();
+    // Most processors that this runs on have AVX2, but the program also has to work without.
+    if (!basic && useAvx2(true)) {
+        std::puts("Again without AVX2:");
+        useAvx2(false);
+        testEverything();
+    }
     std::printf(failures ? "%d checks failed\n" : "All checks passed\n", failures);
     return failures != 0;
 }

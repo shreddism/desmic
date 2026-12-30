@@ -27,8 +27,8 @@ README.md has the expression syntax, the controls and what each source file is f
 
     cmake -B build -G Ninja
     cmake --build build
-    ./build/desmic_tests            # about two seconds
-    ./build/desmic_tests --bench    # plot times
+    ./build/desmic_tests            # with AVX2, then again without; about seven seconds
+    ./build/desmic_tests --bench    # plot times; --no-avx2 works with both
     tests/ui/run.py                 # clicks, typing and touch; about 45 seconds
 
 - If a build fails, the old test program is still there and still passes. Check that the
@@ -83,6 +83,11 @@ data directories. Run it after changes to the interface.
   (`Compiler::simplifies_`), as it's there to compare results with and without them.
 - `analyze()` looks at the whole list on every edit. It has to stay fast, and curves that
   didn't change must compare equal so that they aren't plotted again.
+- `program.cpp` has the operations twice, with and without AVX2, and picks an `Evaluator` at
+  startup (not with MSVC). What the AVX2 functions call has to be `DESMIC_INLINE`, or it runs
+  without AVX2, is slow, and may round differently. Hardly anything else gains from AVX2. Don't
+  build source files with their own `-m` options: the linker may share their inline functions
+  with the rest, which then crashes on older processors.
 - Undefined is NaN. Conditions are nodes with the value 1 or 0.
 - `intersections` takes candidates from the plotted segments and solves the functions from
   there, so what isn't plotted has none. `Geometry::ends` tells which boundary a segment is

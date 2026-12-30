@@ -106,6 +106,15 @@ double meanPower(double a, double b, double p, Op power) {
     return (integral(b) - integral(a)) / (b - a);
 }
 
+// Everything that is worth vectorizing exists twice, with and without AVX2, and the processor
+// decides at startup. This isn't done with a second source file and other compiler options,
+// because the linker could then use its copies of inline functions in the rest of the program,
+// which would crash without AVX2. It's not needed if AVX2 can be used everywhere.
+#if defined(__GNUC__) && defined(__x86_64__) && !defined(__AVX2__)
+#define DESMIC_CHOOSE_AVX2
+#define DESMIC_AVX2 [[gnu::target("avx2,fma,bmi,bmi2")]]
+#endif
+
 // Whether to use our own exp and ln. Those of glibc are faster than two values at a time, which
 // is all there is without AVX2. Those of Windows aren't.
 #if defined(__AVX2__) || defined(_WIN32)
@@ -115,12 +124,8 @@ constexpr bool kVectorExpLn = false;
 #endif
 
 // Inlined even though it's long, because the loops below only vectorize if it is.
-#ifdef _MSC_VER
-__forceinline
-#else
-[[gnu::always_inline]] inline
-#endif
-double evaluate(Op op, double a, double b, double c, double imm) {
+template <bool vectorExpLn>
+DESMIC_INLINE double evaluate(Op op, double a, double b, double c, double imm) {
     switch (op) {
     case Op::Const: return imm;
     case Op::X: return a;
@@ -157,8 +162,8 @@ double evaluate(Op op, double a, double b, double c, double imm) {
     case Op::Round: return std::floor(a + 0.5);
     case Op::Sqrt: return std::sqrt(a);
     case Op::Cbrt: return std::cbrt(a);
-    case Op::Exp: return kVectorExpLn ? vec::exp(a) : std::exp(a);
-    case Op::Ln: return kVectorExpLn ? vec::ln(a) : std::log(a);
+    case Op::Exp: return vectorExpLn ? vec::exp(a) : std::exp(a);
+    case Op::Ln: return vectorExpLn ? vec::ln(a) : std::log(a);
     case Op::Log10: return std::log10(a);
     case Op::Sin: return vec::sin(a);
     case Op::Cos: return vec::cos(a);
@@ -190,21 +195,63 @@ double evaluate(Op op, double a, double b, double c, double imm) {
 constexpr std::size_t kBlock = 256;
 
 // `op` is a template argument, so each loop contains a single known operation.
-template <Op op>
-void loop(double* d, const double* a, const double* b, const double* c, double imm,
-          std::size_t n) {
+template <Op op, bool vectorExpLn>
+DESMIC_INLINE void evaluateBlock(double* d, const double* a, const double* b, const double* c,
+                                 double imm, std::size_t n) {
     if constexpr (op == Op::Sin) return vec::sin(d, a, n);
     if constexpr (op == Op::Cos) return vec::cos(d, a, n);
     if constexpr (op == Op::Tan) return vec::tan(d, a, n);
-    if constexpr (op == Op::Exp && kVectorExpLn) return vec::exp(d, a, n);
-    if constexpr (op == Op::Ln && kVectorExpLn) return vec::ln(d, a, n);
-    for (std::size_t i = 0; i < n; ++i) d[i] = evaluate(op, a[i], b[i], c[i], imm);
+    if constexpr (op == Op::Exp && vectorExpLn) return vec::exp(d, a, n);
+    if constexpr (op == Op::Ln && vectorExpLn) return vec::ln(d, a, n);
+    for (std::size_t i = 0; i < n; ++i) d[i] = evaluate<vectorExpLn>(op, a[i], b[i], c[i], imm);
 }
 
-// One for each op that isn't a loop
-constexpr auto kLoops = []<std::size_t... I>(std::index_sequence<I...>) {
-    return std::array{&loop<Op(I)>...};
+// The functions for one kind of processor
+struct Evaluator {
+    using One = double(Op op, double a, double b, double c, double imm);
+    using Block = void(double* d, const double* a, const double* b, const double* c, double imm,
+                       std::size_t n);
+    One* one;
+    std::array<Block*, std::size_t(Op::Sum)> blocks; // for each op that isn't a loop
+};
+
+double one(Op op, double a, double b, double c, double imm) {
+    return evaluate<kVectorExpLn>(op, a, b, c, imm);
+}
+template <Op op>
+void block(double* d, const double* a, const double* b, const double* c, double imm,
+           std::size_t n) {
+    evaluateBlock<op, kVectorExpLn>(d, a, b, c, imm, n);
+}
+constexpr Evaluator kBasic = []<std::size_t... I>(std::index_sequence<I...>) {
+    return Evaluator{one, {block<Op(I)>...}};
 }(std::make_index_sequence<std::size_t(Op::Sum)>{});
+
+#ifdef DESMIC_CHOOSE_AVX2
+DESMIC_AVX2 double oneAvx2(Op op, double a, double b, double c, double imm) {
+    return evaluate<true>(op, a, b, c, imm);
+}
+template <Op op>
+DESMIC_AVX2 void blockAvx2(double* d, const double* a, const double* b, const double* c,
+                           double imm, std::size_t n) {
+    evaluateBlock<op, true>(d, a, b, c, imm, n);
+}
+constexpr Evaluator kAvx2 = []<std::size_t... I>(std::index_sequence<I...>) {
+    return Evaluator{oneAvx2, {blockAvx2<Op(I)>...}};
+}(std::make_index_sequence<std::size_t(Op::Sum)>{});
+
+bool hasAvx2() {
+    __builtin_cpu_init();
+    // These also check that the system saves the larger registers.
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
+           __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2");
+}
+// Set from the start, in case something is evaluated before hasAvx2 has been called
+constinit const Evaluator* evaluator = &kBasic;
+[[maybe_unused]] const bool chosen = useAvx2(true);
+#else
+constexpr const Evaluator* evaluator = &kBasic;
+#endif
 
 // Memory for evaluations, which nest when there are loops.
 struct Arena {
@@ -418,7 +465,17 @@ void integrateOutward(LoopBody& f, double anchor, const double* ends,
 } // namespace
 
 double applyOp(Op op, double a, double b, double c, double imm) {
-    return evaluate(op, a, b, c, imm);
+    return evaluator->one(op, a, b, c, imm);
+}
+
+bool useAvx2([[maybe_unused]] bool use) {
+#ifdef DESMIC_CHOOSE_AVX2
+    const bool possible = !use || hasAvx2();
+    if (possible) evaluator = use ? &kAvx2 : &kBasic;
+    return possible;
+#else
+    return false;
+#endif
 }
 
 double runLoop(Op op, const Program& body, const double* inputs, double from, double to) {
@@ -504,7 +561,8 @@ void Program::evalInputs(const double* const* in, double* out, std::size_t n) co
             if (in[i]) regs[i] = const_cast<double*>(in[i] + at);
         for (const Instr& i : code) {
             if (!isLoop(i.op)) {
-                kLoops[std::size_t(i.op)](regs[i.dst], regs[i.a], regs[i.b], regs[i.c], i.imm, count);
+                evaluator->blocks[std::size_t(i.op)](regs[i.dst], regs[i.a], regs[i.b], regs[i.c],
+                                                     i.imm, count);
                 continue;
             }
             const Loop& loop = loops[i.c];

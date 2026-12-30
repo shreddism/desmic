@@ -21,7 +21,8 @@
 #endif
 
 // A loop with a function call left in it isn't vectorized, and these are long enough that
-// compilers would rather not inline them.
+// compilers would rather not inline them. Inlining also makes them use AVX2 in functions that do.
+// Everything here has to be, or single values could be calculated without it and differ.
 #if defined(__GNUC__)
 #define DESMIC_INLINE [[gnu::always_inline]] inline
 #elif defined(_MSC_VER)
@@ -214,13 +215,11 @@ struct Ln {
 };
 
 // Single values are calculated in the same way, so that they match those in blocks exactly.
-// The library has the ones that are too large.
-inline double sin(double x) { return std::fabs(x) > kLimit ? std::sin(x) : Sine<0>{}(x); }
-inline double cos(double x) { return std::fabs(x) > kLimit ? std::cos(x) : Sine<1>{}(x); }
-inline double tan(double x) { return std::fabs(x) > kLimit ? std::tan(x) : Tangent{}(x); }
-
-inline double exp(double x) { return std::fabs(x) <= Exp::kUsual ? Exp{}(x) : ExpAnywhere{}(x); }
-inline double ln(double x) { return Ln::usual(x) ? Ln{}(x) : std::log(x); }
+// The library has the ones that aren't usual.
+template <class Usual, class Function>
+DESMIC_INLINE double apply(double x, Usual usual, Function f, double (*library)(double)) {
+    return usual(x) ? f(x) : library(x);
+}
 
 // d may be the same as a.
 template <class Function>
@@ -228,30 +227,38 @@ DESMIC_INLINE void loop(double* d, const double* a, std::size_t n, Function f) {
     DESMIC_ELEMENTWISE
     for (std::size_t i = 0; i < n; ++i) d[i] = f(a[i]);
 }
-// Uses f if all values are usual, and `one` otherwise.
 template <class Usual, class Function>
 DESMIC_INLINE void apply(double* d, const double* a, std::size_t n, Usual usual, Function f,
-                         double (*one)(double)) {
+                         double (*library)(double)) {
     bool unusual = n == 1; // which isn't worth starting the other loop for
     for (std::size_t i = 0; i < n; ++i) unusual |= !usual(a[i]);
     if (!unusual) return loop(d, a, n, f);
-    for (std::size_t i = 0; i < n; ++i) d[i] = one(a[i]);
+    for (std::size_t i = 0; i < n; ++i) d[i] = apply(a[i], usual, f, library);
 }
 
 DESMIC_INLINE bool isSmall(double x) { return !(std::fabs(x) > kLimit); }
-inline void sin(double* d, const double* a, std::size_t n) {
-    apply(d, a, n, isSmall, Sine<0>{}, sin);
+
+DESMIC_INLINE double sin(double x) { return apply(x, isSmall, Sine<0>{}, std::sin); }
+DESMIC_INLINE double cos(double x) { return apply(x, isSmall, Sine<1>{}, std::cos); }
+DESMIC_INLINE double tan(double x) { return apply(x, isSmall, Tangent{}, std::tan); }
+DESMIC_INLINE double ln(double x) { return apply(x, Ln::usual, Ln{}, std::log); }
+DESMIC_INLINE double exp(double x) {
+    return std::fabs(x) <= Exp::kUsual ? Exp{}(x) : ExpAnywhere{}(x);
 }
-inline void cos(double* d, const double* a, std::size_t n) {
-    apply(d, a, n, isSmall, Sine<1>{}, cos);
+
+DESMIC_INLINE void sin(double* d, const double* a, std::size_t n) {
+    apply(d, a, n, isSmall, Sine<0>{}, std::sin);
 }
-inline void tan(double* d, const double* a, std::size_t n) {
-    apply(d, a, n, isSmall, Tangent{}, tan);
+DESMIC_INLINE void cos(double* d, const double* a, std::size_t n) {
+    apply(d, a, n, isSmall, Sine<1>{}, std::cos);
 }
-inline void ln(double* d, const double* a, std::size_t n) {
-    apply(d, a, n, Ln::usual, Ln{}, ln);
+DESMIC_INLINE void tan(double* d, const double* a, std::size_t n) {
+    apply(d, a, n, isSmall, Tangent{}, std::tan);
 }
-inline void exp(double* d, const double* a, std::size_t n) {
+DESMIC_INLINE void ln(double* d, const double* a, std::size_t n) {
+    apply(d, a, n, Ln::usual, Ln{}, std::log);
+}
+DESMIC_INLINE void exp(double* d, const double* a, std::size_t n) {
     bool usual = true;
     for (std::size_t i = 0; i < n; ++i) usual &= std::fabs(a[i]) <= Exp::kUsual;
     if (usual) loop(d, a, n, Exp{});

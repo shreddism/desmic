@@ -38,6 +38,10 @@ inline bool isInput(Op op) { return op <= Op::Param; }
 // Reference scalar semantics; also used for constant folding. Not for loops.
 double applyOp(Op op, double a, double b, double c, double imm);
 
+// AVX2 is used by itself if the processor has it. This is for testing and comparing, and not for
+// while something is being evaluated. Returns false, and changes nothing, if there is no choice.
+bool useAvx2(bool use);
+
 struct Instr {
     Op op;
     std::uint16_t dst, a, b, c; // loops: c is the index of the loop

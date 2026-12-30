@@ -1,8 +1,8 @@
 #!/bin/sh
 # Makes the programs in this folder again. Run it on Linux, for x86-64:
 #
-#     builds/build.sh                       all of them
-#     builds/build.sh windows/x86-64-v3     just these
+#     builds/build.sh                    all of them
+#     builds/build.sh windows/x86-64     just these
 #
 # The Windows ones need https://github.com/mstorsjo/llvm-mingw in the PATH, and Wine.
 # Further arguments for CMake can be in CMAKE_ARGS. Each program is only copied here if it
@@ -10,7 +10,7 @@
 set -e
 cd "$(dirname "$0")/.."
 work=$PWD/build/releases
-[ $# -gt 0 ] || set -- linux/x86-64 linux/x86-64-v3 windows/x86-64 windows/x86-64-v3
+[ $# -gt 0 ] || set -- linux/x86-64 windows/x86-64
 
 for target; do
     system=${target%%/*} isa=${target#*/}
