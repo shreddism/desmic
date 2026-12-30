@@ -149,9 +149,14 @@ void App::resetView() {
     view_.unitsY = (view_.logY ? kDefaultDecades : kDefaultWidth) / view_.width;
 }
 
-// Keeps showing the same range, as far as the other kind of axis can.
 void App::setLog(bool isX, bool isLog) {
     (isX ? settings_.x : settings_.y).isLog = isLog;
+    convertAxis(isX, isLog);
+    history_.amendView(view_); // settings aren't part of undo
+}
+
+// Keeps showing the same range, as far as the other kind of axis can.
+void App::convertAxis(bool isX, bool isLog) {
     double &center = isX ? view_.cx : view_.cy, &units = isX ? view_.unitsX : view_.unitsY;
     const double pixels = isX ? view_.width : view_.height, half = units * pixels / 2;
     double low = center - half, high = center + half;
@@ -186,6 +191,10 @@ void App::drawGraph() {
     view_.width = size.x;
     view_.height = size.y;
     if (std::exchange(reset_, false)) resetView();
+    // The size of the window can change what fits on a logarithmic axis.
+    const View before = view_;
+    limitView();
+    if (!(view_ == before)) history_.amendView(view_);
 
     ImGui::SetNextWindowPos(graphPos_);
     ImGui::SetNextWindowSize(size);
@@ -254,10 +263,11 @@ void App::handleMouse(bool hovered) {
         pinchWithFingers();
     }
     for (Finger& f : fingers_) f.before = f.at;
-    // It's a click if the mouse stayed about where it was. The rest pans or drags something.
-    if (ImGui::IsItemDeactivated() && clicking_ &&
-        io.MouseDragMaxDistanceSqr[0] < io.MouseDragThreshold * io.MouseDragThreshold)
+    // The rest pans or drags something.
+    if (ImGui::IsItemDeactivated() && isClick()) {
+        history_.amendView(view_); // the little that it moved isn't worth a step
         clickGraph(io.MouseClickedPos[0]);
+    }
     // Points take a moment to expand and shrink back. After waiting for input, the time
     // since the last frame can be long, but the movement should still show.
     const float growth = std::min(io.DeltaTime, 0.02f) / 0.08f;
@@ -468,6 +478,13 @@ std::optional<Intersection> App::intersectionNear(ImVec2 at) const {
         }
     }
     return best;
+}
+
+// It's a click if the mouse stayed about where it was.
+bool App::isClick() const {
+    const ImGuiIO& io = ImGui::GetIO();
+    return clicking_ &&
+           io.MouseDragMaxDistanceSqr[0] < io.MouseDragThreshold * io.MouseDragThreshold;
 }
 
 // As in Desmos: clicking a curve selects it, and clicking an intersection keeps its

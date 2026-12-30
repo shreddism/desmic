@@ -1,6 +1,8 @@
 #include "history.h"
 
 #include <algorithm>
+#include <cmath>
+#include <iterator>
 #include <utility>
 
 namespace desmic {
@@ -8,12 +10,26 @@ namespace {
 
 constexpr std::size_t kMaxSteps = 200;
 
-bool sameRows(const History::State& a, const History::State& b) {
+using Rows = std::vector<History::Entry>;
+
+bool sameIds(const Rows& a, const Rows& b) {
     return std::equal(a.begin(), a.end(), b.begin(), b.end(),
                       [](const auto& x, const auto& y) { return x.id == y.id; });
 }
 
-bool same(const History::State& a, const History::State& b) {
+// Moving away and back leaves rounding errors, much smaller than a pixel.
+bool sameView(const View& a, const View& b) {
+    auto same = [](double center, double units, double otherCenter, double otherUnits) {
+        return std::fabs(units - otherUnits) <= 1e-9 * otherUnits &&
+               std::fabs(center - otherCenter) <= 0.01 * otherUnits;
+    };
+    return a.logX == b.logX && a.logY == b.logY && same(a.cx, a.unitsX, b.cx, b.unitsX) &&
+           same(a.cy, a.unitsY, b.cy, b.unitsY);
+}
+
+} // namespace
+
+bool sameRows(const Rows& a, const Rows& b) {
     return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const auto& x, const auto& y) {
         const Slider &s = x.data.slider, &t = y.data.slider;
         // Bounds that weren't chosen just follow the value.
@@ -24,8 +40,6 @@ bool same(const History::State& a, const History::State& b) {
     });
 }
 
-} // namespace
-
 void History::reset(State now) {
     states_.clear();
     states_.push_back(std::move(now));
@@ -34,16 +48,34 @@ void History::reset(State now) {
 }
 
 bool History::record(State now, std::uint64_t gesture) {
-    if (same(now, states_[at_])) return false;
-    states_.resize(at_ + 1);
-    const bool sameList = sameRows(now, states_[at_]);
+    const bool moved = sameRows(now.rows, present().rows);
+    if (moved && sameView(now.view, present().view)) return false;
+    const bool together = at_ > 0 && gesture == gesture_ && moved == moved_;
+    const auto next = states_.begin() + std::ptrdiff_t(at_) + 1;
+    if (moved) {
+        // This replaces the moves that were undone. The changes of rows after them stay, and
+        // happen in the new view.
+        const auto change = std::find_if(next, states_.end(), [&](const State& s) {
+            return !sameRows(s.rows, now.rows);
+        });
+        const View before = std::prev(change)->view;
+        for (auto s = change; s != states_.end() && sameView(s->view, before); ++s)
+            s->view = now.view;
+        states_.erase(next, change);
+    } else {
+        states_.erase(next, states_.end());
+    }
+    const Rows& rows = present().rows;
+    const bool sameList = sameIds(now.rows, rows);
     // The first character in the blank line at the end adds a row, and the rest of what's
     // typed belongs to the same step.
-    const bool startsLine = now.size() == states_[at_].size() + 1 && !now.back().data.input.text.empty();
-    if (at_ > 0 && gesture == gesture_) {
+    const bool startsLine =
+        now.rows.size() == rows.size() + 1 && !now.rows.back().data.input.text.empty();
+    if (together) {
         // Back where it started: not a step after all.
-        if (same(now, states_[at_ - 1])) {
-            states_.pop_back();
+        const State& start = states_[at_ - 1];
+        if (sameRows(now.rows, start.rows) && sameView(now.view, start.view)) {
+            states_.erase(states_.begin() + std::ptrdiff_t(at_));
             --at_;
             gesture_ = 0;
             return true;
@@ -53,17 +85,27 @@ bool History::record(State now, std::uint64_t gesture) {
             return true;
         }
     }
-    states_.push_back(std::move(now));
-    if (states_.size() > kMaxSteps + 1) states_.erase(states_.begin());
-    at_ = states_.size() - 1;
     gesture_ = sameList || startsLine ? gesture : 0;
+    moved_ = moved;
+    ++at_;
+    states_.insert(states_.begin() + std::ptrdiff_t(at_), std::move(now));
+    if (states_.size() > kMaxSteps + 1) {
+        states_.erase(states_.begin());
+        --at_;
+    }
     return true;
 }
 
 void History::amend(int id, const std::string& before, const std::string& after) {
     for (State& state : states_)
-        for (Entry& e : state)
+        for (Entry& e : state.rows)
             if (e.id == id && e.data.input.text == before) e.data.input.text = after;
+}
+
+void History::amendView(const View& after) {
+    const View before = present().view;
+    for (State& state : states_)
+        if (sameView(state.view, before)) state.view = after;
 }
 
 const History::State& History::undo() {

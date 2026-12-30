@@ -94,6 +94,8 @@ private:
     void handleUndoKeys();
     void drawUndoButton(bool redo);
     void restore(const History::State& state);
+    void restoreView(const View& view);
+    History::State currentState() const;
     void recordHistory();
     void drawPanel();
     enum class Item { None, Expression, Note, Table };
@@ -171,6 +173,7 @@ private:
     void equalizeScales();
     void limitView();
     void setLog(bool isX, bool isLog);
+    void convertAxis(bool isX, bool isLog);
     void zoom(double factorX, double factorY, ImVec2 about);
     ImVec2 toScreen(double x, double y) const;
     std::pair<double, double> toWorld(ImVec2 p) const;
@@ -190,6 +193,7 @@ private:
     };
     std::optional<CurvePlace> curveNear(ImVec2 p) const;
     std::optional<Intersection> intersectionNear(ImVec2 p) const;
+    bool isClick() const; // or will be, if the mouse is released now
     void clickGraph(ImVec2 p);
     void updateIntersections();
     Row* sliderNamed(const std::string& name);
@@ -218,6 +222,7 @@ private:
     History history_;
     bool newHistory_ = true;       // start over from the current rows
     std::uint64_t gesture_ = 1;    // counts what should become separate steps to undo
+    bool held_ = false;            // a mouse button or finger was down in the last frame
     double lastEdit_ = 0;
     ImGuiID lastField_ = 0;
     bool rowFieldActive_ = false;  // typing in a field whose undo is handled here

@@ -144,12 +144,35 @@ void App::drawUndoButton(bool redo) {
     if (pressed) restore(redo ? history_.redo() : history_.undo());
 }
 
+History::State App::currentState() const {
+    History::State now;
+    for (std::size_t i = 0; i < writtenRows(); ++i) now.rows.push_back({rows_[i].id, rows_[i]});
+    now.view = view_;
+    return now;
+}
+
+void App::restoreView(const View& view) {
+    const View before = view_;
+    view_ = view;
+    view_.width = before.width;
+    view_.height = before.height;
+    // Whether an axis is logarithmic is a setting, and those aren't part of undo.
+    if (view_.logX != before.logX) convertAxis(true, before.logX);
+    if (view_.logY != before.logY) convertAxis(false, before.logY);
+    history_.amendView(view_);
+}
+
 void App::restore(const History::State& state) {
+    drag_ = Drag::None;
+    // If only the view changes, typing can go on where it was.
+    const bool sameList = sameRows(state.rows, currentState().rows);
+    restoreView(state.view);
+    if (sameList) return;
     const bool typing = rowFieldActive_;
     bool added = false, removed = false;
     int focus = -1;
     std::vector<Row> rows;
-    for (const History::Entry& e : state) {
+    for (const History::Entry& e : state.rows) {
         const auto old = std::find_if(rows_.begin(), rows_.end(),
                                       [&](const Row& r) { return r.id == e.id; });
         Row row;
@@ -194,26 +217,31 @@ void App::restore(const History::State& state) {
     // An active field works on its own copy of the text.
     if (ImGuiInputTextState* text = ImGui::GetInputTextState(ImGui::GetActiveID()))
         text->ReloadUserBufAndMoveToEnd();
-    drag_ = Drag::None;
     analyzeRows();
 }
 
 // Called at the end of every frame, so it catches changes from anywhere.
 void App::recordHistory() {
-    History::State now;
-    for (std::size_t i = 0; i < writtenRows(); ++i) now.push_back({rows_[i].id, rows_[i]});
+    History::State now = currentState();
     if (std::exchange(newHistory_, false)) return history_.reset(std::move(now));
 
-    // A drag is one step, and so is typing in one field without a longer pause.
-    bool mouse = false;
+    // It isn't a step yet while it may still become a click.
+    if (drag_ == Drag::Pan && isClick()) now.view = history_.present().view;
+
+    // A drag or pinch is one step, and so is typing in one field or scrolling without a
+    // longer pause.
+    bool held = !fingers_.empty(), mouse = held_;
     for (int button = 0; button < 3; ++button) {
         if (ImGui::IsMouseClicked(button)) ++gesture_;
-        mouse |= ImGui::IsMouseDown(button) || ImGui::IsMouseReleased(button);
+        held |= ImGui::IsMouseDown(button);
+        mouse |= ImGui::IsMouseReleased(button);
     }
+    mouse |= held;
     const ImGuiID field = ImGui::GetActiveID();
     if (!mouse && (field != lastField_ || ImGui::GetTime() - lastEdit_ > 1)) ++gesture_;
     lastField_ = field;
     if (history_.record(std::move(now), gesture_)) lastEdit_ = ImGui::GetTime();
+    if (std::exchange(held_, held) && !held) ++gesture_; // what follows is something else
 }
 
 // ---------------------------------------------------------------- rows
