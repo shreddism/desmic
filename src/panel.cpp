@@ -17,11 +17,11 @@ namespace {
 constexpr ImVec4 kErrorColor{0.82f, 0.25f, 0.2f, 1};
 constexpr double kPlaySeconds = 4; // time to go from one end of a slider to the other
 
+} // namespace
+
 double automaticStep(const Slider& s) {
     return std::pow(10, std::floor(std::log10(s.max - s.min)) - 2);
 }
-
-} // namespace
 
 std::string shortNumber(double v, int digits) {
     char buffer[32];
@@ -96,12 +96,14 @@ void App::frame() {
     if (io.InputQueueCharacters.Size > 0) usingMouse_ = false;
     updateFiles();
     handleUndoKeys();
+    sliderInUse_ = -1;
     playSliders(std::min(ImGui::GetIO().DeltaTime, 0.05f));
     drawPanel();
     if (changed_) analyzeRows();
     drawGraph();
     drawFileWindows();
     recordHistory();
+    prepareAhead();
 }
 
 // ---------------------------------------------------------------- undo
@@ -151,7 +153,8 @@ History::State App::currentState() const {
     return now;
 }
 
-void App::restoreView(const View& view) {
+// A view from the history, for the window and kinds of axes that there are now.
+View App::inCurrentAxes(const View& view) {
     const View before = view_;
     view_ = view;
     view_.width = before.width;
@@ -159,6 +162,11 @@ void App::restoreView(const View& view) {
     // Whether an axis is logarithmic is a setting, and those aren't part of undo.
     if (view_.logX != before.logX) convertAxis(true, before.logX);
     if (view_.logY != before.logY) convertAxis(false, before.logY);
+    return std::exchange(view_, before);
+}
+
+void App::restoreView(const View& view) {
+    view_ = inCurrentAxes(view);
     history_.amendView(view_);
 }
 
@@ -608,7 +616,7 @@ void App::playSliders(double seconds) {
     }
 }
 
-void App::setSlider(Row& r, double value, double freeStep) {
+std::string App::sliderText(const Row& r, double value, double freeStep) const {
     const Slider& s = r.slider;
     if (s.step > 0) {
         // Steps count from the lower bound.
@@ -617,7 +625,11 @@ void App::setSlider(Row& r, double value, double freeStep) {
         value = roundTo(value, freeStep);
     }
     if (s.custom) value = std::clamp(value, s.min, s.max);
-    std::string text = r.analysis.name + " = " + formatNumber(value);
+    return r.analysis.name + " = " + formatNumber(value);
+}
+
+void App::setSlider(Row& r, double value, double freeStep) {
+    std::string text = sliderText(r, value, freeStep);
     if (text == r.input.text) return;
     r.input.text = std::move(text);
     changed_ = true;
@@ -675,6 +687,7 @@ void App::drawSlider(Row& r) {
         s.playing = false;
         setSlider(r, value, automaticStep(s));
     }
+    if (ImGui::IsItemHovered() || ImGui::IsItemActive()) sliderInUse_ = r.id;
     boundButton(high + "###max", 1);
 
     if (focusField >= 0) ImGui::OpenPopup("bounds");

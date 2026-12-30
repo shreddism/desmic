@@ -236,6 +236,10 @@ void App::drawAdvanced() {
     ImGui::SetItemTooltip("How closely to look at dense patterns, such as sin(3000x) or\n"
                           "cos(3(x^2+y^2))=0. Increase it if parts of them are missing or\n"
                           "look wrong. Plotting takes longer then, up to 16 times at 4x.");
+    ImGui::Checkbox("Plot caching", &preferences_.rememberPlots);
+    ImGui::SetItemTooltip("Show plots again without calculating them, as for undo and redo, and\n"
+                          "calculate those that may come next while there's nothing else to do.\n"
+                          "This makes sliders smoother. It can use up to 256 MB of memory.");
     ImGui::EndPopup();
 }
 

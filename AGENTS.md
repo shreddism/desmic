@@ -86,6 +86,14 @@ data directories. Run it after changes to the interface.
   `Geometry::worldX` and so on, or `App::toWorld`/`toScreen`.
 - Frames are only drawn in response to events, and an idle app must use no CPU. Anything
   that moves by itself has to be reported by `App::animating()`.
+- `Plotter` remembers plots by curve and view, so `request` often has the result right away.
+  Anything new that a plot depends on must be part of `Curve`, `View` or the detail, or else old
+  plots come back. Those seen for a moment are kept longer than those from the middle of a drag.
+- `App::prepareAhead` has idle threads plot the positions of a slider, or the steps next to the
+  current one in the history. The text must be exactly what `setSlider` writes, or it's no use.
+- `PackedGeometry` has to give back the same bits. `Segment::start` isn't stored, as
+  `measureRuns` calculates it again.
+- "Remember plots" in the advanced settings turns all of that off.
 - Plotting happens on worker threads, slightly past the edges of the view so that small
   pans need no new plot.
 
@@ -98,8 +106,9 @@ data directories. Run it after changes to the interface.
   the grammar, and must group things the same way or the display will be misleading.
 - **A saved setting:** `document.h` and both directions in `document.cpp`. Unknown lines are
   skipped when reading, and only values that differ from the defaults are written.
-- **Something undoable:** it must be in `RowData`, and compared in `same()` in `history.cpp`.
-  Graph settings and the theme aren't part of undo.
+- **Something undoable:** it must be in `RowData`, and compared in `sameRows()` in `history.cpp`.
+  The view is part of undo as well, but graph settings and the theme aren't. If the view changes
+  without the user moving it, call `History::amendView`, or it becomes a step.
 
 ### Easy to get wrong
 

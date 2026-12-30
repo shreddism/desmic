@@ -34,6 +34,10 @@ public:
     void amendView(const View& after);
 
     const State& present() const { return states_[at_]; }
+    // A state that many steps ahead or, if negative, back. Null if there's none.
+    const State* nearby(int steps) const;
+    // Changes whenever anything here does.
+    std::uint64_t revision() const { return revision_; }
     bool canUndo() const { return at_ > 0; }
     bool canRedo() const { return at_ + 1 < states_.size(); }
     // The state to go to. Only valid if there is one.
@@ -45,6 +49,7 @@ private:
     std::size_t at_ = 0; // the present
     std::uint64_t gesture_ = 0; // of the last step; 0 if nothing may be added to it
     bool moved_ = false; // the last step only moved the view
+    std::uint64_t revision_ = 0;
 };
 
 // Whether they're the same to the user.

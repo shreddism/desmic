@@ -41,15 +41,6 @@ std::optional<std::pair<double, double>> addClipped(std::vector<Segment>& out, c
     return std::pair(t0, t1);
 }
 
-// Fills in the distance along each run of connected segments.
-void measure(std::vector<Segment>& segments) {
-    for (std::size_t i = 1; i < segments.size(); ++i) {
-        const Segment& p = segments[i - 1];
-        Segment& s = segments[i];
-        if (s.ax == p.bx && s.ay == p.by) s.start = p.start + std::hypot(p.bx - p.ax, p.by - p.ay);
-    }
-}
-
 // ---------------------------------------------------------------- sampled curves
 
 struct SamplerOptions {
@@ -490,6 +481,14 @@ void plotRegion(const Program& f, Geometry& g, const Rect& bounds, int detail) {
 
 } // namespace
 
+void measureRuns(std::vector<Segment>& segments) {
+    for (std::size_t i = 1; i < segments.size(); ++i) {
+        const Segment& p = segments[i - 1];
+        Segment& s = segments[i];
+        if (s.ax == p.bx && s.ay == p.by) s.start = p.start + std::hypot(p.bx - p.ax, p.by - p.ay);
+    }
+}
+
 Geometry plot(const Curve& curve, const View& view, int detail) {
     Geometry g;
     g.unitsX = view.unitsX;
@@ -519,8 +518,19 @@ Geometry plot(const Curve& curve, const View& view, int detail) {
         plotParametric(p, g, bounds, detail);
         g.ends.push_back(g.segments.size());
     }
-    measure(g.segments);
+    measureRuns(g.segments);
     return g;
+}
+
+bool covers(const View& plotted, const View& view) {
+    const double margin = kOverscan * 0.6;
+    // Zooming in and out again can leave rounding errors.
+    auto same = [](double a, double b) { return std::fabs(a - b) <= 1e-9 * b; };
+    return same(plotted.unitsX, view.unitsX) && same(plotted.unitsY, view.unitsY) &&
+           plotted.width == view.width && plotted.height == view.height &&
+           plotted.logX == view.logX && plotted.logY == view.logY &&
+           std::fabs(plotted.cx - view.cx) < margin * view.width * view.unitsX &&
+           std::fabs(plotted.cy - view.cy) < margin * view.height * view.unitsY;
 }
 
 std::optional<NearestPoint> nearestOnLine(const Geometry& g, double x, double y, double pixels) {

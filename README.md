@@ -1,6 +1,6 @@
 # desmic
 
-vibecoded graphing calculator because I didn't like that it was online only and dragging a point is slow
+vibecoded graphing calculator that's a lot like desmos because I didn't like that it was online only and dragging a point is slow
 
 ## Build
 
@@ -138,7 +138,9 @@ color, opacity, fill, line and point styles, and drag it to reorder.
 
 **Undo.** Ctrl+Z, and Ctrl+Y or Ctrl+Shift+Z to redo, or the arrows at the top. This
 covers everything in the expression list: adding, deleting, moving and editing rows,
-dragging points and sliders, and styles. Opening a file starts over.
+dragging points and sliders, and styles. Moving and zooming the graph are steps too, where a
+drag, a pinch or scrolling without a pause is a single one. If you undo some editing and then
+move the graph, you can still redo the editing. Opening a file starts over.
 
 **Sliders.** Click either bound to set the minimum, maximum and step. The triangle
 plays the slider back and forth.
@@ -190,6 +192,11 @@ parametric curves may then be evaluated at more places before desmic gives up on
 them, and equations and inequalities are checked on a finer grid: every 4 pixels at 1x, and
 every pixel at 4x. Dense graphs can take up to 16 times as long to plot at 4x.
 
+"Remember plots", also there and on unless you turn it off, keeps plots in a compact form, so
+that undo, redo and going back to an earlier view or slider position show them right away.
+While you use a slider, or have the mouse on it, the plots for its other positions are
+calculated ahead of time. All of this can use up to 256 MB of memory. Turning it off frees that.
+
 ## Layout
 
 - `parser` turns text into a syntax tree, and `compiler` turns that into a `Program`; lists,
@@ -202,6 +209,7 @@ every pixel at 4x. Dense graphs can take up to 16 times as long to plot at 4x.
 - `formula` lays out expressions for display, and `formula_edit` edits their text accordingly
 - `plot` turns a curve into line segments and triangles; `plotter` runs that on worker
   threads
+- `plot_cache` remembers plots, and `packed` makes them small for that
 - `intersections` finds where curves meet, starting from their plots; `plotter` runs that too
 - `document` reads and writes files; `history` keeps the steps for undo
 - `curve_renderer` draws the results with OpenGL

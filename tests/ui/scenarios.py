@@ -8,7 +8,7 @@ import os
 import time
 
 from driver import (ADD, ADD_EXPRESSION, ADD_NOTE, ADD_TABLE, ADVANCED, DETAIL_MAX, DETAIL_MIN,
-                    REDO, RESET, SETTINGS, SIMPLIFICATION, UNDO, WIDTH, Failed, handle)
+                    REDO, REMEMBER, RESET, SETTINGS, SIMPLIFICATION, UNDO, WIDTH, Failed, handle)
 
 ALL = {}
 
@@ -201,6 +201,39 @@ def plot_detail(app):
     app.shot()
 
 
+@scenario("a=0.5", "y=a")
+def not_remembering(app):
+    """Turning off remembered plots, which stays after a restart, and turning it on again."""
+    def off():
+        with open(app.path("preferences")) as f:
+            return "no-remembered-plots\n" in f
+
+    def line_at(y):
+        pixel = app.pixel(*app.at(5.3, y))
+        return max(pixel) - min(pixel) > 60
+    app.click(*RESET)
+    app.settle()
+    app.click(*SETTINGS)
+    app.click(*ADVANCED)
+    app.shot()
+    app.click(*REMEMBER)
+    app.expect("whether remembering is off", off, True)
+    app.shot()
+    app.key("Escape", "Escape")
+    app.quit()
+    app.start()
+    app.drag((200, 97), (250, 97))
+    app.expect("whether the slider moved", lambda: app.rows()[0] != "a=0.5", True)
+    value = float(app.rows()[0].split("=")[1])
+    app.wait(lambda: line_at(value) and not line_at(0.5), "the line to move")
+    app.click(*UNDO)
+    app.wait(lambda: line_at(0.5) and not line_at(value), "the line to move back")
+    app.click(*SETTINGS)
+    app.click(*ADVANCED)
+    app.click(*REMEMBER)
+    app.expect("whether remembering is off", off, False)
+
+
 @scenario("y=x^2/4-(x+1)/(x-2)", "a=2", "(5cos t,3sin t)", "y=sin(q x)+B", "L=[1...30]")
 def text_size(app):
     """The size of the expressions, which stays after a restart."""
@@ -256,6 +289,52 @@ def sliders(app):
     app.settle()
     if (used := app.cpu(2)) > 1:
         raise Failed(f"Uses the processor while paused: {used}")
+
+
+@scenario("a=0.5", "y=a")
+def remembered_plots(app):
+    """Plots that were calculated before or ahead belong to what the list says."""
+    app.click(*RESET)
+    app.expect_view(0, 0, 20 / 940, 20 / 940)
+
+    def value():
+        return float(app.rows()[0].split("=")[1])
+
+    def line_at(y):
+        pixel = app.pixel(*app.at(5.3, y))
+        return max(pixel) - min(pixel) > 60
+
+    def check():
+        app.settle()
+        app.wait(lambda: line_at(value()), f"the line at {value()}")
+        return value()
+    first = check()
+    app.move(200, 97)
+    time.sleep(0.5)  # to prepare
+    app.drag((200, 97), (250, 97), steps=30)
+    second = check()
+    app.drag((250, 97), (150, 97), steps=5)
+    third = check()
+    if len({first, second, third}) < 3 or line_at(first) or line_at(second):
+        raise Failed(f"The slider didn't move the line: {first}, {second}, {third}")
+    app.click(1100, 700)
+    for expected in second, first:
+        app.ctrl("z")
+        if (now := check()) != expected:
+            raise Failed(f"Undo went to {now} instead of {expected}")
+    app.ctrl("y")
+    app.ctrl("y")
+    if (now := check()) != third or line_at(second):
+        raise Failed(f"Redo went to {now} instead of {third}")
+    # In another place, plots for the redo have to be made again.
+    app.ctrl("z")
+    app.drag((700, 200), (1000, 260))
+    app.settle()
+    app.ctrl("y")
+    app.settle()
+    view = app.view()
+    app.wait(lambda: max(app.pixel(*app.at(view[0], third, view))) -
+             min(app.pixel(*app.at(view[0], third, view))) > 60, "the line after moving")
 
 
 @scenario("(1,2),(-3.5,4)", "y=x^2/4-3")
@@ -624,6 +703,113 @@ def zoom_origin(app):
     app.move(870, 400)  # too far away, so it zooms around the mouse
     app.scroll(3)
     app.expect_view(60 * (1 - near) * unit, 0, unit * near, unit * near)
+
+
+@scenario("x^2")
+def undo_view(app):
+    """Undo and redo of panning, zooming and Reset."""
+    unit = 20 / 940
+    app.click(*RESET)
+    app.expect_view(0, 0, unit, unit)
+    app.drag((700, 600), (794, 553))
+    app.expect_view(-2, -1, unit, unit)
+    app.move(1200, 700)
+    app.scroll(-4)  # all of it is one step
+    far = unit / 0.88 ** 4
+    app.expect_view(None, None, far, far)
+    app.click(*RESET)
+    app.expect_view(0, 0, unit, unit)
+    app.ctrl("z")
+    app.expect_view(None, None, far, far)
+    app.ctrl("z")
+    app.expect_view(-2, -1, unit, unit)
+    app.click(*UNDO)
+    app.expect_view(0, 0, unit, unit)
+    app.click(*REDO)
+    app.expect_view(-2, -1, unit, unit)
+    # A click that moves a little isn't a step, and keeps the view.
+    app.drag((900, 700), (902, 700), steps=2)
+    app.settle()
+    app.ctrl("z")
+    app.expect_view(0, 0, unit, unit)
+
+
+@scenario("x^2")
+def undo_view_typing(app):
+    """Undo and redo of moving the graph between changes of the list."""
+    unit = 20 / 940
+    far = unit / 0.88 ** 4
+    app.click(*RESET)
+    app.expect_view(0, 0, unit, unit)
+    # Typing can go on after undoing a move.
+    app.click(200, 57)
+    app.type("+1")
+    app.expect_rows("x^2+1")
+    app.move(1200, 700)
+    app.scroll(-4)
+    app.expect_view(None, None, far, far)
+    app.key("Left")
+    app.ctrl("z")
+    app.expect_view(0, 0, unit, unit)
+    app.type("3")
+    app.expect_rows("x^2+31")
+    app.ctrl("z")
+    app.expect_rows("x^2+1")
+    app.ctrl("z")
+    app.expect_rows("x^2")
+    # Looking around keeps what was undone.
+    app.drag((700, 600), (794, 553))
+    app.expect_view(-2, -1, unit, unit)
+    app.ctrl("y")
+    app.expect_rows("x^2+1")
+    app.expect_view(-2, -1, unit, unit)
+
+
+@scenario("x^2")
+def undo_view_log(app):
+    """Undoing moves from before an axis became logarithmic, which isn't undone itself."""
+    unit = 20 / 940
+    app.click(*RESET)
+    app.expect_view(0, 0, unit, unit)
+    app.drag((1200, 600), (400, 600))
+    app.expect_view(800 * unit, 0, unit, unit)
+    app.click(200, 57)
+    app.type("+1")
+    app.expect_rows("x^2+1")
+    app.click(*SETTINGS)
+    app.click(1146, 282)
+    app.key("Escape")
+    low, high = math.log10(800 * unit - 10), math.log10(800 * unit + 10)
+    moved = (low + high) / 2, 0, (high - low) / 940, unit
+    app.expect_view(*moved)
+    app.ctrl("z")
+    app.expect_rows("x^2")
+    app.expect_view(*moved)
+    app.click(*UNDO)
+    app.expect_view(-0.5, 0, 3 / 940, unit)  # from 0.01 to 10
+    app.click(*REDO)
+    app.expect_view(*moved)
+    app.click(*REDO)
+    app.expect_rows("x^2+1")
+    app.expect_view(*moved)
+    app.expect("the axis", lambda: app.lines("x-log"), ["x-log"])
+
+
+@scenario("(3,4)")
+def undo_pinch(app):
+    """A pinch is one step, even if the fingers aren't lifted together."""
+    unit = 20 / 940
+    app.tap(*RESET)
+    app.expect_view(0, 0, unit, unit)
+    app.fingers([(710, 500), (910, 300)], [(610, 600), (1010, 200)], lift=False)
+    app.finger("up", 0, 610, 600)
+    time.sleep(0.2)
+    app.finger("move", 1, 1030, 220)
+    time.sleep(0.2)
+    app.finger("up", 1, 1030, 220)
+    app.expect_view(-20 * unit / 2, 20 * unit / 2, unit / 2, unit / 2)
+    app.tap(*UNDO)
+    app.expect_view(0, 0, unit, unit)
 
 
 @scenario("A=(-6,-3)", "t=0.5", "(1-t)A+t B")

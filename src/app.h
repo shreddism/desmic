@@ -95,6 +95,7 @@ private:
     void drawUndoButton(bool redo);
     void restore(const History::State& state);
     void restoreView(const View& view);
+    View inCurrentAxes(const View& view);
     History::State currentState() const;
     void recordHistory();
     void drawPanel();
@@ -120,6 +121,7 @@ private:
     void playSliders(double seconds);
     // `freeStep` is the rounding used if the slider has no step of its own.
     void setSlider(Row& row, double value, double freeStep);
+    std::string sliderText(const Row& row, double value, double freeStep) const;
 
     // Like ImGui::InputText, but shows the text as a formula. (formula_input.cpp)
     bool formulaInput(const char* label, std::string* text, ImGuiInputTextFlags flags,
@@ -163,6 +165,11 @@ private:
     void drawPolarGrid(ImDrawList* dl) const;
     void drawGrid(ImDrawList* dl) const;
     void updateCurves();
+    // Have plots ready for what's likely to come next.
+    void prepareAhead();
+    PlottedLines plottedLines() const;
+    bool prepareSlider();
+    void prepareHistory();
     void renderCurves();
     void connectPoints(ImDrawList* dl, const Row& row) const;
     void drawPoints(ImDrawList* dl, bool hovered) const;
@@ -212,6 +219,18 @@ private:
     // id of the row that was typed in last, or whose curve was clicked. New items go below
     // it, and the graph shows where its curve meets others.
     int selected_ = -1;
+    int sliderInUse_ = -1; // id of the row whose slider the mouse is on
+    // What the plotter was last told to prepare for: a slider and all other lines, or a
+    // place in the history.
+    struct Prepared {
+        int slider = -1; // id
+        std::uint64_t revision = 0;
+        std::shared_ptr<const PlottedLines> lines{};
+        Slider bounds{};
+        View view{};
+        std::vector<std::string> texts{}; // for each position of the slider
+    };
+    Prepared prepared_;
     struct Cell {
         int row = -1; // id
         int column = 0, line = 0;
@@ -305,6 +324,8 @@ bool beginMenu(const char* id);
 // With at most that many digits, like "%.*g".
 std::string shortNumber(double value, int digits);
 ImU32 toColor(const Color& color, float opacity);
+// The step of a slider that has none of its own.
+double automaticStep(const Slider& slider);
 // Rounds to a multiple of `step`, without leftovers like 0.30000000000000004.
 double roundTo(double value, double step);
 // Keeps the scale where doubles can still tell neighboring pixels apart.

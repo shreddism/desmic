@@ -79,6 +79,7 @@ struct Preferences {
     float expressionSize = 22; // of the text in the expression list, in pixels
     bool simplify = true; // calculate with formulas for integrals and other shortcuts
     int plotDetail = 1; // up to kMaxDetail
+    bool rememberPlots = true; // and prepare those that may come next
     bool operator==(const Preferences&) const = default;
 };
 std::string writePreferences(const Preferences& preferences);

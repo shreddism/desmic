@@ -1,10 +1,13 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <numbers>
+#include <cstring>
 #include <memory>
+#include <numbers>
 #include <span>
 #include <string>
 #include <thread>
@@ -16,6 +19,8 @@
 #include "history.h"
 #include "intersections.h"
 #include "plot.h"
+#include "packed.h"
+#include "plot_cache.h"
 #include "plotter.h"
 
 using namespace desmic;
@@ -1359,27 +1364,186 @@ static void testIntersections() {
     CHECK(wait() == -1, "nothing selected any more");
 }
 
+static bool sameBits(const Geometry& a, const Geometry& b) {
+    auto same = [](const auto& x, const auto& y) {
+        return x.size() == y.size() &&
+               (x.empty() || !std::memcmp(x.data(), y.data(), x.size() * sizeof x[0]));
+    };
+    return same(a.segments, b.segments) && same(a.triangles, b.triangles) &&
+           same(a.parameters, b.parameters) && a.ends == b.ends && a.originX == b.originX &&
+           a.originY == b.originY && a.unitsX == b.unitsX && a.unitsY == b.unitsY &&
+           a.logX == b.logX && a.logY == b.logY;
+}
+
+static void testPacking() {
+    for (const char* text : {"x^2", "tan(x)", "sin(200x)", "x^2+y^2=25", "y<sin(x)", "sin(x y)>0.2",
+                             "1<x^2+y^2<=9", "(cos(20t),sin(31t))", "r=theta", "[1...5]x", "y=0", "x=2",
+                             "y=sqrt(-1-x^2)", "sin(x)+cos(y)=0.5{x>0}"})
+        for (const View& v : {View{0, 0, 0.01, 0.01, 1300, 900}, View{-1e6, 3, 1e-9, 2, 700, 500},
+                              View{1, 1, 0.01, 0.01, 700, 500, true, true}}) {
+            const Geometry g = plot(*one(text).curve, v);
+            const PackedGeometry packed(g);
+            CHECK(sameBits(packed.unpack(), g), "%s changed by packing", text);
+            const std::size_t raw = g.segments.size() * sizeof(Segment) +
+                                    g.triangles.size() * sizeof(Vertex);
+            CHECK(raw < 20000 || packed.bytes() * 3 < raw, "%s: %zu bytes, packed %zu", text, raw,
+                  packed.bytes());
+        }
+    // Whatever numbers there are, not only the kind that plots have.
+    Geometry g;
+    unsigned seed = 1;
+    auto number = [&] {
+        seed = seed * 1664525 + 1013904223;
+        const float choices[] = {0.f, -0.f, 1.f, 1e-40f, -3e38f, std::bit_cast<float>(seed & 0xff7fffff)};
+        return choices[(seed >> 8) % 6];
+    };
+    for (int i = 0; i < 3000; ++i) {
+        g.segments.push_back({number(), number(), number(), number(), 0, float(i / 1000 % 2)});
+        g.parameters.emplace_back(number(), number());
+        for (int k = 0; k < 3; ++k) g.triangles.push_back({number(), number()});
+    }
+    measureRuns(g.segments);
+    CHECK(sameBits(PackedGeometry(g).unpack(), g), "arbitrary numbers changed by packing");
+    CHECK(sameBits(PackedGeometry(Geometry{}).unpack(), Geometry{}), "nothing to pack");
+}
+
+static void testPlotCache() {
+    const View v{0, 0, 0.01, 0.01, 700, 500};
+    auto curve = [](int i) { return one("x+" + std::to_string(i)).curve; };
+    const auto plotted = std::make_shared<const PackedGeometry>(plot(*curve(0), v));
+    PlotCache cache;
+    cache.add(curve(1), v, 1, plotted);
+    CHECK(cache.find(*curve(1), v, 1) && !cache.find(*curve(2), v, 1), "found by what it shows");
+    CHECK(!cache.find(*curve(1), v, 2), "found with another detail");
+    View other = v;
+    other.cx = 0.5;
+    CHECK(cache.find(*curve(1), other, 1)->view == v, "a small pan");
+    other.cx = 3;
+    CHECK(!cache.find(*curve(1), other, 1), "too far away");
+    cache.add(curve(1), other, 1, plotted);
+    other.cx = 2.5;
+    CHECK(cache.find(*curve(1), other, 1)->view.cx == 3, "the closest one");
+    other = v;
+    other.unitsX *= 1.1;
+    CHECK(!cache.find(*curve(1), other, 1), "another scale");
+    other = v;
+    other.logX = true;
+    CHECK(!cache.find(*curve(1), other, 1), "another kind of axis");
+
+    const std::size_t before = cache.bytes();
+    cache.add(curve(1), v, 1, plotted);
+    CHECK(cache.bytes() == before, "the same one twice");
+    const std::size_t each = before / 2;
+    PlotCache small(each * 10, each * 4);
+    small.add(curve(0), v, 1, plotted);
+    small.keep(*curve(0), v, 1);
+    for (int i = 1; i < 100; ++i) small.add(curve(i), v, 1, plotted);
+    CHECK(small.bytes() <= each * 10, "%zu bytes, with a limit of %zu", small.bytes(), each * 10);
+    CHECK(small.find(*curve(0), v, 1).has_value(), "one to keep is gone");
+    CHECK(small.find(*curve(99), v, 1) && !small.find(*curve(50), v, 1), "the oldest go first");
+    for (int i = 90; i < 100; ++i) small.keep(*curve(i), v, 1);
+    small.add(curve(100), v, 1, plotted);
+    for (int i = 101; i < 200; ++i) small.add(curve(i), v, 1, plotted);
+    CHECK(!small.find(*curve(0), v, 1) && small.find(*curve(99), v, 1), "too many to keep");
+    CHECK(small.find(*curve(199), v, 1).has_value(), "no room for new ones");
+}
+
+static void testRemembering() {
+    const View v{0, 0, 0.02, 0.02, 700, 500};
+    std::atomic<int> results = 0;
+    Plotter plotter([&] { ++results; });
+    auto wait = [&](auto done) {
+        for (int i = 0; i < 2000 && !done(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return done();
+    };
+    const auto a = one("x^2").curve, b = one("sin(x y)=0.1").curve;
+    auto shows = [&](const std::shared_ptr<const Curve>& curve, const View& view) {
+        const auto g = plotter.result(1);
+        return g && sameBits(*g, plot(*curve, view));
+    };
+    plotter.request(1, a, v);
+    CHECK(wait([&] { return plotter.idle(); }) && shows(a, v), "the first");
+    plotter.request(1, b, v);
+    CHECK(wait([&] { return plotter.idle(); }) && shows(b, v), "the second");
+    // Packing happens just after.
+    CHECK(wait([&] { return plotter.request(1, a, v), plotter.idle(); }) && shows(a, v), "back");
+    View panned = v;
+    panned.cx = 0.3;
+    CHECK(plotter.request(1, one("x^2").curve, panned) == v && plotter.idle() && shows(a, v),
+          "an equal curve after a small pan");
+    // One that was asked for earlier mustn't replace it when it's done.
+    const auto slow = one("int_x^y sin(t^2) dt=0.3").curve;
+    plotter.request(1, slow, v);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    plotter.request(1, b, v);
+    CHECK(shows(b, v), "back while something else is plotted");
+    CHECK(wait([&] { return plotter.idle(); }) && shows(b, v), "a late result");
+
+    const auto lines = std::make_shared<const PlottedLines>(
+        PlottedLines{{Input{"a = 1"}, Input{"y=x/a"}, Input{"y=a"}}, {true, true, false}});
+    std::vector<Upcoming> upcoming;
+    for (int i = 0; i < 50; ++i) upcoming.push_back({lines, v, 0, "a = " + std::to_string(i)});
+    const int count = results;
+    plotter.prepare(upcoming, 20);
+    CHECK(wait([&] { return plotter.prepared(); }), "preparing");
+    CHECK(results == count, "nothing new to show");
+    for (int i : {0, 20, 49}) {
+        const auto curve = analyze({"a = " + std::to_string(i), "y=x/a"})[1].curve;
+        plotter.request(1, curve, v);
+        CHECK(plotter.idle() && shows(curve, v), "prepared %d", i);
+    }
+    plotter.request(1, one("y=7").curve, v);
+    CHECK(!plotter.idle() || results > count, "hidden lines aren't prepared");
+
+    // Asking for what's being prepared.
+    const auto same = std::make_shared<const PlottedLines>(
+        PlottedLines{{Input{"int_x^y cos(t^2) dt=0.3"}}, {true}});
+    plotter.prepare({Upcoming{same, v}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const auto curve = one("int_x^y cos(t^2) dt=0.3").curve;
+    plotter.request(1, curve, v);
+    CHECK(wait([&] { return plotter.idle() && plotter.prepared(); }) && shows(curve, v),
+          "asked for while preparing");
+    plotter.prepare(upcoming);
+    plotter.prepare({});
+    CHECK(wait([&] { return plotter.prepared(); }), "nothing left to prepare");
+
+    plotter.remember(false);
+    plotter.prepare(upcoming);
+    CHECK(plotter.prepared(), "preparing without remembering");
+    for (int i = 0; i < 2; ++i) {
+        const int before = results;
+        plotter.request(1, a, v);
+        CHECK(wait([&] { return plotter.idle(); }) && shows(a, v), "without remembering");
+        CHECK(wait([&] { return results > before; }), "calculated every time");
+    }
+    plotter.remember(true);
+    CHECK(wait([&] { return plotter.request(1, a, v), plotter.idle(); }) && shows(a, v), "on again");
+}
+
 static void testHistory() {
     auto row = [](int id, const char* text) {
         History::Entry e{id, {}};
         e.data.input.text = text;
         return e;
     };
+    auto rows = [](auto... entries) { return History::State{{entries...}, {}}; };
     auto text = [](const History::State& s) {
         std::string all;
-        for (const auto& e : s) all += std::to_string(e.id) + e.data.input.text + " ";
+        for (const auto& e : s.rows) all += std::to_string(e.id) + e.data.input.text + " ";
         return all;
     };
     History h;
-    h.reset({row(0, "x")});
+    h.reset(rows(row(0, "x")));
     CHECK(!h.canUndo() && !h.canRedo(), "new history");
-    h.record({row(0, "x")}, 1);
+    h.record(rows(row(0, "x")), 1);
     CHECK(!h.canUndo(), "nothing changed");
-    h.record({row(0, "x"), row(1, "")}, 1);  // added
-    h.record({row(0, "x"), row(1, "a")}, 1); // typing is separate from adding
-    h.record({row(0, "x"), row(1, "ab")}, 1);
-    h.record({row(0, "x"), row(1, "abc")}, 2);
-    h.record({row(1, "abc")}, 2); // deleted
+    h.record(rows(row(0, "x"), row(1, "")), 1);  // added
+    h.record(rows(row(0, "x"), row(1, "a")), 1); // typing is separate from adding
+    h.record(rows(row(0, "x"), row(1, "ab")), 1);
+    h.record(rows(row(0, "x"), row(1, "abc")), 2);
+    h.record(rows(row(1, "abc")), 2); // deleted
     CHECK(text(h.undo()) == "0x 1abc ", "undo deleting");
     CHECK(text(h.undo()) == "0x 1ab ", "undo typing");
     CHECK(text(h.undo()) == "0x 1 ", "typing together is one step");
@@ -1388,30 +1552,96 @@ static void testHistory() {
     for (int i = 0; i < 4; ++i) h.redo();
     CHECK(!h.canRedo(), "redo everything");
     h.undo();
-    h.record({row(0, "y"), row(1, "abc")}, 2);
+    h.record(rows(row(0, "y"), row(1, "abc")), 2);
     CHECK(!h.canRedo() && text(h.undo()) == "0x 1abc ", "a change replaces what was undone");
-    h.record({row(0, "xx"), row(1, "abc")}, 5);
-    h.record({row(0, "x"), row(1, "abc")}, 5);
+    h.record(rows(row(0, "xx"), row(1, "abc")), 5);
+    h.record(rows(row(0, "x"), row(1, "abc")), 5);
     CHECK(text(h.undo()) == "0x 1ab ", "changing back isn't a step");
 
-    h.reset({row(0, "x")});
-    h.record({row(0, "x"), row(1, "a")}, 1);
-    h.record({row(0, "x"), row(1, "ab")}, 1);
+    h.reset(rows(row(0, "x")));
+    h.record(rows(row(0, "x"), row(1, "a")), 1);
+    h.record(rows(row(0, "x"), row(1, "ab")), 1);
     CHECK(text(h.undo()) == "0x " && text(h.redo()) == "0x 1ab ", "a new line is one step");
     h.undo();
-    h.record({row(0, "x"), row(1, "a")}, 2);
-    h.record({row(0, "x")}, 2);
+    h.record(rows(row(0, "x"), row(1, "a")), 2);
+    h.record(rows(row(0, "x")), 2);
     CHECK(!h.canUndo(), "typing and erasing a line isn't a step");
 
-    h.reset({row(0, "a = 1")});
-    h.record({row(0, "a = 1"), row(1, "")}, 1);
+    h.reset(rows(row(0, "a = 1")));
+    h.record(rows(row(0, "a = 1"), row(1, "")), 1);
     h.amend(0, "a = 1", "a = 2");
-    h.record({row(0, "a = 2"), row(1, "")}, 1);
+    h.record(rows(row(0, "a = 2"), row(1, "")), 1);
     CHECK(text(h.undo()) == "0a = 2 " && !h.canUndo(), "playing sliders aren't undone");
-    for (int i = 0; i < 1000; ++i) h.record({row(0, std::to_string(i).c_str())}, 10 + i);
+    for (int i = 0; i < 1000; ++i) h.record(rows(row(0, std::to_string(i).c_str())), 10 + i);
     int steps = 0;
     for (; h.canUndo(); h.undo()) ++steps;
     CHECK(steps == 200, "%d steps kept", steps);
+}
+
+static void testViewHistory() {
+    auto state = [](const char* text, double cx, double units = 1) {
+        History::Entry e{0, {}};
+        e.data.input.text = text;
+        View v;
+        v.cx = cx;
+        v.unitsX = v.unitsY = units;
+        return History::State{{e}, v};
+    };
+    auto is = [](const History::State& s, const char* text, double cx) {
+        return s.rows[0].data.input.text == text && s.view.cx == cx;
+    };
+    History h;
+    h.reset(state("x", 0));
+    History::State resized = state("x", 0);
+    resized.view.width = 500;
+    CHECK(!h.record(resized, 1) && !h.canUndo(), "resizing the window isn't a step");
+    h.record(state("x", 1), 1);
+    h.record(state("x", 2), 1);
+    h.record(state("x", 2, 3), 2);
+    CHECK(is(h.undo(), "x", 2) && h.present().view.unitsX == 1, "undo zooming");
+    CHECK(is(h.undo(), "x", 0) && !h.canUndo(), "one drag is one step");
+    CHECK(is(h.redo(), "x", 2), "redo moving");
+    h.record(state("x", 5), 3);
+    CHECK(!h.canRedo(), "moving replaces moves that were undone");
+    h.record(state("x", 7), 4);
+    h.record(state("x", 5 + 1e-12), 4);
+    CHECK(is(h.undo(), "x", 2), "moving away and back isn't a step");
+
+    h.reset(state("x", 0));
+    h.record(state("xy", 0), 1);
+    h.record(state("xy", 1), 1);
+    h.record(state("xyz", 1), 1);
+    CHECK(is(h.undo(), "xy", 1) && is(h.undo(), "xy", 0) && is(h.undo(), "x", 0),
+          "moving is separate from typing");
+
+    // Looking around after undoing doesn't lose what was undone.
+    h.record(state("x", 4), 2);
+    h.record(state("x", 5), 2);
+    CHECK(is(h.redo(), "xy", 5), "redo typing in the new view");
+    CHECK(is(h.redo(), "xy", 1) && is(h.redo(), "xyz", 1) && !h.canRedo(), "redo the rest");
+    h.undo(), h.undo(), h.undo();
+    CHECK(is(h.present(), "x", 5) && is(h.undo(), "x", 0), "undo moving afterwards");
+    h.record(state("x", 8), 3);
+    CHECK(is(h.redo(), "xy", 8), "the undone move is replaced, but not the typing");
+    h.undo();
+    h.record(state("x", 9), 4);
+    h.record(state("x", 8), 4);
+    CHECK(is(h.present(), "x", 8) && is(h.redo(), "xy", 8), "back in place, with typing to redo");
+    h.undo();
+    h.record(state("a", 8), 5);
+    CHECK(!h.canRedo(), "typing replaces everything that was undone");
+
+    h.reset(state("x", 0));
+    h.record(state("xy", 0), 1);
+    h.record(state("xy", 1), 2);
+    h.undo();
+    h.amendView(state("", 3).view);
+    CHECK(is(h.undo(), "x", 3) && is(h.redo(), "xy", 3) && is(h.redo(), "xy", 1),
+          "a view that changed by itself");
+    for (int i = 0; i < 1000; ++i) h.record(state("xy", 10 + i), 10 + i);
+    int steps = 0;
+    for (; h.canUndo(); h.undo()) ++steps;
+    CHECK(steps == 200, "%d steps with moves kept", steps);
 }
 
 static void testDocuments() {
@@ -1456,6 +1686,7 @@ static void testDocuments() {
     p.plainInput = true;
     p.expressionSize = 27;
     p.simplify = false;
+    p.rememberPlots = false;
     p.plotDetail = 3;
     CHECK(readPreferences("plot-detail 99").plotDetail == kMaxDetail && readPreferences("plot-detail nan").plotDetail == 1, "impossible plot detail");
     CHECK(readPreferences(writePreferences(p)) == p && readPreferences("junk\ngrid 1") == Preferences{}, "preferences");
@@ -1494,6 +1725,26 @@ static void benchmark() {
         }
         std::printf("  %-22s %7.2f ms  %zu primitives\n", s, best, n);
     }
+    std::puts("Going back to a plot:");
+    for (const char* s : {"x^2", "sin(1000x)", "sin(x y)=cos(x)+y/3", "sin(x y)>0.2",
+                          "y=[1...20]sin(x)", "sum_{n=1}^{200} sin(n x)/n", "int_x^y sin(t^2) dt=0.3"}) {
+        const Geometry g = plot(*one(s).curve, v);
+        double pack = 1e9, unpack = 1e9;
+        std::size_t bytes = 0;
+        for (int i = 0; i < 10; ++i) {
+            using Clock = std::chrono::steady_clock;
+            const auto start = Clock::now();
+            const PackedGeometry packed(g);
+            const auto middle = Clock::now();
+            { const Geometry back = packed.unpack(); }
+            unpack = std::min(unpack, std::chrono::duration<double, std::milli>(Clock::now() - middle).count());
+            pack = std::min(pack, std::chrono::duration<double, std::milli>(middle - start).count());
+            bytes = packed.bytes();
+        }
+        const std::size_t raw = g.segments.size() * sizeof(Segment) + g.triangles.size() * sizeof(Vertex);
+        std::printf("  %-28s %6.2f ms, remembering %5.2f ms  %5zu KB instead of %5zu\n", s, unpack, pack,
+                    bytes / 1024, raw / 1024);
+    }
     std::puts("Finding intersections:");
     for (const auto& [s, t] : {std::pair("x^2", "x+1"), std::pair("sin(20x)", "cos(x)"),
                                std::pair("x^2+y^2=25", "y=x"), std::pair("sin(x)+cos(y)=0.5", "sin(x y)=cos(x)+y/3"),
@@ -1529,7 +1780,11 @@ int main(int argc, char** argv) {
     testRegions();
     testIntersections();
     testDocuments();
+    testPacking();
+    testPlotCache();
+    testRemembering();
     testHistory();
+    testViewHistory();
     std::printf(failures ? "%d checks failed\n" : "All checks passed\n", failures);
     return failures != 0;
 }

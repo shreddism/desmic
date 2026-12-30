@@ -60,6 +60,11 @@ inline constexpr double kOverscan = 0.25;
 inline constexpr int kMaxDetail = 4;
 
 Geometry plot(const Curve& curve, const View& view, int detail = 1);
+// Whether what was plotted for one view is enough to show another.
+bool covers(const View& plotted, const View& view);
+
+// Fills in how far each segment is along its run of connected ones.
+void measureRuns(std::vector<Segment>& segments);
 
 struct NearestPoint {
     double x, y;              // world position

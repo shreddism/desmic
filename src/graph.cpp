@@ -550,15 +550,7 @@ void App::drawButtons() {
 // ---------------------------------------------------------------- curves
 
 void App::updateCurves() {
-    // Plots extend past the view, so a small pan can reuse the last one. This also
-    // keeps dashes from sliding along curves while panning.
-    auto covers = [&](const View& v) {
-        const double margin = kOverscan * 0.6;
-        return v.unitsX == view_.unitsX && v.unitsY == view_.unitsY && v.width == view_.width &&
-               v.height == view_.height && v.logX == view_.logX && v.logY == view_.logY &&
-               std::fabs(v.cx - view_.cx) < margin * v.width * v.unitsX &&
-               std::fabs(v.cy - view_.cy) < margin * v.height * v.unitsY;
-    };
+    plotter_.remember(preferences_.rememberPlots);
     items_.clear();
     for (Row& r : rows_) {
         if (!r.visible || !r.analysis.curve) {
@@ -567,10 +559,12 @@ void App::updateCurves() {
             continue;
         }
         const int detail = preferences_.plotDetail;
-        if (r.plotted != r.analysis.curve || r.plottedDetail != detail || !covers(r.plottedView)) {
-            plotter_.request(r.id, r.analysis.curve, view_, detail);
+        // Plots extend past the view, so a small pan can reuse the last one. This also
+        // keeps dashes from sliding along curves while panning.
+        if (r.plotted != r.analysis.curve || r.plottedDetail != detail ||
+            !covers(r.plottedView, view_)) {
+            r.plottedView = plotter_.request(r.id, r.analysis.curve, view_, detail);
             r.plotted = r.analysis.curve;
-            r.plottedView = view_;
             r.plottedDetail = detail;
         }
         const Style& s = r.style;
@@ -580,6 +574,83 @@ void App::updateCurves() {
             items_.push_back({r.id, std::move(g), {c[0], c[1], c[2], s.opacity},
                               s.lineWidth, s.line, s.fillOpacity});
     }
+}
+
+void App::prepareAhead() {
+    if (!preferences_.rememberPlots) prepared_ = {};
+    else if (!prepareSlider()) prepareHistory();
+}
+
+PlottedLines App::plottedLines() const {
+    PlottedLines lines{{}, {}, settings_.degrees, preferences_.simplify, preferences_.plotDetail};
+    for (const Row& r : rows_) {
+        lines.inputs.push_back(r.input);
+        lines.visible.push_back(r.visible);
+    }
+    return lines;
+}
+
+// All positions of the slider that's being used or played, closest first. Returns whether
+// there is one.
+bool App::prepareSlider() {
+    const Row* slider = nullptr;
+    int playing = 0;
+    for (const Row& r : rows_) {
+        if (!r.analysis.slider) continue;
+        playing += r.slider.playing;
+        if (r.id == sliderInUse_ || (r.slider.playing && !slider)) slider = &r;
+    }
+    // Others that move by themselves would make for too many combinations.
+    if (!slider || playing > slider->slider.playing) return false;
+
+    const Slider& s = slider->slider;
+    const int index = int(slider - rows_.data());
+    PlottedLines lines = plottedLines();
+    lines.inputs[std::size_t(index)].text.clear();
+    Prepared& p = prepared_;
+    if (p.slider != slider->id || !(*p.lines == lines) || !covers(p.view, view_) ||
+        p.bounds.min != s.min || p.bounds.max != s.max || p.bounds.step != s.step) {
+        p = {slider->id, 0, std::make_shared<const PlottedLines>(std::move(lines)), s, view_, {}};
+        const double step = s.step > 0 ? s.step : automaticStep(s);
+        const double count = std::ceil((s.max - s.min) / step);
+        // With more, most of them can't be reached with the mouse.
+        for (double i = 0; count <= 1000 && i <= count; ++i) {
+            std::string text = sliderText(*slider, std::min(s.min + i * step, s.max), step);
+            if (p.texts.empty() || p.texts.back() != text) p.texts.push_back(std::move(text));
+        }
+        std::vector<Upcoming> upcoming;
+        for (const std::string& text : p.texts) upcoming.push_back({p.lines, view_, index, text});
+        plotter_.prepare(std::move(upcoming));
+    }
+    const double along = (slider->analysis.value - s.min) / (s.max - s.min);
+    plotter_.prepareAround(std::size_t(std::clamp(along, 0.0, 1.0) * double(p.texts.size())));
+    return true;
+}
+
+// Most of the steps next to this one are remembered. This is for those that aren't, for
+// example because the window had another size then.
+void App::prepareHistory() {
+    if (held_) return;
+    Prepared& p = prepared_;
+    PlottedLines settings{{}, {}, settings_.degrees, preferences_.simplify,
+                          preferences_.plotDetail};
+    if (p.slider < 0 && p.lines && p.revision == history_.revision() && *p.lines == settings &&
+        p.view == view_)
+        return;
+    p = {-1, history_.revision(), std::make_shared<const PlottedLines>(settings), {}, view_, {}};
+    std::vector<Upcoming> upcoming;
+    for (const int steps : {-1, 1, -2, 2}) {
+        const History::State* state = history_.nearby(steps);
+        if (!state) continue;
+        PlottedLines lines = settings;
+        for (const History::Entry& e : state->rows) {
+            lines.inputs.push_back(e.data.input);
+            lines.visible.push_back(e.data.visible);
+        }
+        upcoming.push_back({std::make_shared<const PlottedLines>(std::move(lines)),
+                            inCurrentAxes(state->view)});
+    }
+    plotter_.prepare(std::move(upcoming));
 }
 
 void App::updateIntersections() {

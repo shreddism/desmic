@@ -41,6 +41,7 @@ bool sameRows(const Rows& a, const Rows& b) {
 }
 
 void History::reset(State now) {
+    ++revision_;
     states_.clear();
     states_.push_back(std::move(now));
     at_ = 0;
@@ -50,6 +51,7 @@ void History::reset(State now) {
 bool History::record(State now, std::uint64_t gesture) {
     const bool moved = sameRows(now.rows, present().rows);
     if (moved && sameView(now.view, present().view)) return false;
+    ++revision_;
     const bool together = at_ > 0 && gesture == gesture_ && moved == moved_;
     const auto next = states_.begin() + std::ptrdiff_t(at_) + 1;
     if (moved) {
@@ -97,23 +99,32 @@ bool History::record(State now, std::uint64_t gesture) {
 }
 
 void History::amend(int id, const std::string& before, const std::string& after) {
+    ++revision_;
     for (State& state : states_)
         for (Entry& e : state.rows)
             if (e.id == id && e.data.input.text == before) e.data.input.text = after;
 }
 
 void History::amendView(const View& after) {
+    ++revision_;
     const View before = present().view;
     for (State& state : states_)
         if (sameView(state.view, before)) state.view = after;
 }
 
+const History::State* History::nearby(int steps) const {
+    const std::ptrdiff_t i = std::ptrdiff_t(at_) + steps;
+    return i >= 0 && i < std::ptrdiff_t(states_.size()) ? &states_[std::size_t(i)] : nullptr;
+}
+
 const History::State& History::undo() {
+    ++revision_;
     gesture_ = 0;
     return states_[--at_];
 }
 
 const History::State& History::redo() {
+    ++revision_;
     gesture_ = 0;
     return states_[++at_];
 }
