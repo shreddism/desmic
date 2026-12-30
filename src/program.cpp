@@ -1,4 +1,5 @@
 #include "program.h"
+#include "vector_math.h"
 
 #include <algorithm>
 #include <array>
@@ -105,6 +106,14 @@ double meanPower(double a, double b, double p, Op power) {
     return (integral(b) - integral(a)) / (b - a);
 }
 
+// Whether to use our own exp and ln. Those of glibc are faster than two values at a time, which
+// is all there is without AVX2. Those of Windows aren't.
+#if defined(__AVX2__) || defined(_WIN32)
+constexpr bool kVectorExpLn = true;
+#else
+constexpr bool kVectorExpLn = false;
+#endif
+
 // Inlined even though it's long, because the loops below only vectorize if it is.
 #ifdef _MSC_VER
 __forceinline
@@ -148,12 +157,12 @@ double evaluate(Op op, double a, double b, double c, double imm) {
     case Op::Round: return std::floor(a + 0.5);
     case Op::Sqrt: return std::sqrt(a);
     case Op::Cbrt: return std::cbrt(a);
-    case Op::Exp: return std::exp(a);
-    case Op::Ln: return std::log(a);
+    case Op::Exp: return kVectorExpLn ? vec::exp(a) : std::exp(a);
+    case Op::Ln: return kVectorExpLn ? vec::ln(a) : std::log(a);
     case Op::Log10: return std::log10(a);
-    case Op::Sin: return std::sin(a);
-    case Op::Cos: return std::cos(a);
-    case Op::Tan: return std::tan(a);
+    case Op::Sin: return vec::sin(a);
+    case Op::Cos: return vec::cos(a);
+    case Op::Tan: return vec::tan(a);
     case Op::Asin: return std::asin(a);
     case Op::Acos: return std::acos(a);
     case Op::Atan: return std::atan(a);
@@ -184,6 +193,11 @@ constexpr std::size_t kBlock = 256;
 template <Op op>
 void loop(double* d, const double* a, const double* b, const double* c, double imm,
           std::size_t n) {
+    if constexpr (op == Op::Sin) return vec::sin(d, a, n);
+    if constexpr (op == Op::Cos) return vec::cos(d, a, n);
+    if constexpr (op == Op::Tan) return vec::tan(d, a, n);
+    if constexpr (op == Op::Exp && kVectorExpLn) return vec::exp(d, a, n);
+    if constexpr (op == Op::Ln && kVectorExpLn) return vec::ln(d, a, n);
     for (std::size_t i = 0; i < n; ++i) d[i] = evaluate(op, a[i], b[i], c[i], imm);
 }
 
@@ -346,8 +360,9 @@ private:
             // The difference is the error of the Gauss rule; Kronrod's is far smaller.
             const double scale = size * std::fabs(half);
             const double difference = std::fabs(kronrod - gauss) * std::fabs(half);
+            const double ratio = 200 * difference / scale;
             const double error =
-                scale == 0 ? 0 : scale * std::min(1.0, std::pow(200 * difference / scale, 1.5));
+                scale == 0 ? 0 : scale * std::min(1.0, ratio * std::sqrt(ratio)); // ratio^1.5
             done.push_back({todo[j].first, todo[j].second, kronrod * half, scale, error});
         }
         return true;

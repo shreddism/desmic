@@ -22,6 +22,7 @@
 #include "packed.h"
 #include "plot_cache.h"
 #include "plotter.h"
+#include "vector_math.h"
 
 using namespace desmic;
 
@@ -1021,6 +1022,74 @@ static Geometry plotOf(const char* s, const View& v, int detail = 1) {
     return plot(*a.curve, v, detail);
 }
 
+// The functions for many values at once against those of the standard library
+static void testVectorMath() {
+    const double inf = std::numeric_limits<double>::infinity();
+    using Many = void (*)(double*, const double*, std::size_t);
+    using One = double (*)(double);
+    const std::tuple<const char*, Many, One, One> functions[] = {
+        {"sin", vec::sin, vec::sin, [](double x) { return std::sin(x); }},
+        {"cos", vec::cos, vec::cos, [](double x) { return std::cos(x); }},
+        {"tan", vec::tan, vec::tan, [](double x) { return std::tan(x); }},
+        {"exp", vec::exp, vec::exp, [](double x) { return std::exp(x); }},
+        {"ln", vec::ln, vec::ln, [](double x) { return std::log(x); }}};
+    std::vector<double> x;
+    for (double scale : {1e-300, 1e-8, 0.01, 1.0, 30.0, 1e4, 1e6, 1e9})
+        for (int i = -500; i <= 500; ++i) x.push_back(scale * i / 313);
+    // Next to multiples of pi/2, where results are tiny, huge or close to 1
+    for (int k = -3000; k <= 3000; ++k) {
+        const double near = k * 331 * (std::numbers::pi / 2);
+        for (double v : {std::nextafter(near, -1e9), near, std::nextafter(near, 1e9)}) x.push_back(v);
+    }
+    // Where e^x becomes infinite, loses digits and becomes 0
+    for (double edge : {709.782712893384, -708.0, -708.3964185322641, -745.1332191019411, -800.0, 800.0})
+        for (int i = -50; i <= 50; ++i) x.push_back(edge + i * 1e-3), x.push_back(edge * (1 + i * 1e-16));
+    // ln close to 1, to where it changes the power of 2, and for the largest and tiniest numbers
+    for (double edge : {1.0, std::numbers::sqrt2, std::numbers::sqrt2 / 2, 1e308, 1e-307, 1e-310})
+        for (int i = -200; i <= 200; ++i)
+            for (double step : {1e-4, 1e-15}) x.push_back(edge * (1 + i * step));
+    for (const auto& [name, many, one, library] : functions) {
+        const bool wave = many == static_cast<Many>(vec::sin) || many == static_cast<Many>(vec::cos);
+        // Values too large for the fast way are among the others in some blocks only.
+        for (std::size_t block : {1, 3, 4, 7, 256}) {
+            for (std::size_t at = 0; at + block <= x.size(); at += block) {
+                std::vector<double> y(block), inPlace(x.begin() + at, x.begin() + at + block);
+                many(y.data(), &x[at], block);
+                many(inPlace.data(), inPlace.data(), block);
+                for (std::size_t i = 0; i < block; ++i) {
+                    const double expected = library(x[at + i]), size = std::fabs(expected);
+                    const double unit = std::nextafter(size, inf) - size;
+                    // Both have an error of their own.
+                    const bool undefined = std::isnan(expected);
+                    CHECK(undefined ? std::isnan(y[i])
+                                    : y[i] == expected || std::fabs(y[i] - expected) <= 2 * unit,
+                          "%s(%.17g) = %.17g, not %.17g", name, x[at + i], y[i], expected);
+                    CHECK(undefined || y[i] == inPlace[i], "%s(%.17g) in place", name, x[at + i]);
+                    CHECK(undefined || y[i] == one(x[at + i]), "%s(%.17g) by itself", name, x[at + i]);
+                    CHECK(!wave || std::fabs(y[i]) <= 1, "%s(%.17g) is beyond 1", name, x[at + i]);
+                }
+            }
+        }
+        double special[] = {0.0, -0.0, kNaN, 1.0, inf, -inf, kNaN, 2.0};
+        double y[8];
+        for (std::size_t from : {0, 4}) { // without and with infinity
+            many(y, special + from, 4);
+            for (int i = 0; i < 4; ++i) {
+                const double expected = library(special[from + i]);
+                CHECK(std::isnan(expected) ? std::isnan(y[i])
+                                           : (y[i] == expected || std::fabs(y[i] - expected) < 1e-15) &&
+                                                 std::signbit(y[i]) == std::signbit(expected),
+                      "%s(%g) = %g", name, special[from + i], y[i]);
+            }
+        }
+    }
+    double zero[4] = {}, result[4];
+    vec::cos(result, zero, 4);
+    CHECK(result[0] == 1, "cos(0) = %.17g", result[0]);
+    vec::exp(result, zero, 4);
+    CHECK(result[0] == 1, "e^0 = %.17g", result[0]);
+}
+
 static void testPlots() {
     const View v{0, 0, 0.02, 0.02, 1000, 800};
     auto world = [](const Geometry& g, float x, float y) {
@@ -1078,6 +1147,42 @@ static void testPlots() {
     double lowest = 1e9;
     for (const Segment& s : root.segments) lowest = std::min({lowest, double(s.ay), double(s.by)});
     CHECK(lowest < 0.05, "sqrt starts %g px above the axis", lowest);
+
+    // Many ends and jumps, more than are looked for at a time. This one is defined between
+    // every other pair of multiples of pi/20.
+    const Geometry arches = plotOf("sqrt(sin(20x))", v);
+    std::vector<std::pair<double, double>> drawn;
+    double back = 0;
+    for (const Segment& s : arches.segments) {
+        if (!drawn.empty()) back = std::max(back, drawn.back().first - std::min(s.ax, s.bx));
+        drawn.emplace_back(std::min(s.ax, s.bx), std::max(s.ax, s.bx));
+    }
+    CHECK(back <= 1, "drawn from left to right, but goes back by %g px", back);
+    std::sort(drawn.begin(), drawn.end());
+    int gaps = 0;
+    double right = drawn.empty() ? 0 : drawn[0].second;
+    worst = 0;
+    for (const auto& [from, to] : drawn) {
+        if (from > right + 0.5) {
+            ++gaps;
+            for (const auto& [x, half] : {std::pair(right, 1.0), std::pair(from, 0.0)}) {
+                const double turns = (arches.originX + x * v.unitsX) * 10 / std::numbers::pi - half / 2;
+                worst = std::max(worst, std::fabs(turns - std::round(turns)) * std::numbers::pi / 10 / v.unitsX);
+            }
+        }
+        right = std::max(right, to);
+    }
+    CHECK(gaps > 63 && worst < 0.05, "%d gaps, off by %g px", gaps, worst);
+
+    const Geometry saw = plotOf("mod(5x,1)", v);
+    double covered = 0, highest = 0;
+    for (const Segment& s : saw.segments) {
+        covered += s.bx - s.ax;
+        highest = std::max(highest, double(std::fabs(s.by - s.ay)));
+    }
+    CHECK(covered > 1000 && std::fabs(covered - (saw.segments.back().bx - saw.segments[0].ax)) < 0.01,
+          "saw covers %g px", covered);
+    CHECK(highest < 6, "saw has a line of %g px across a jump", highest);
 
     // Logarithmic axes: powers are straight lines there.
     View logs{1, 2, 0.01, 0.01, 1000, 800};
@@ -1714,7 +1819,9 @@ static void benchmark() {
                           "sin(x)+cos(y)=0.5", "sin(x y)=cos(x)+y/3",
                           "y<sin(x)", "x^2+y^2<25", "sin(x y)>0.2", "(cos(20t),sin(31t))", "r=5sin(7theta/3)",
                           "r=theta", "y=[1...20]sin(x)", "int_0^x sin(t^2) dt", "sum_{n=1}^{200} sin(n x)/n", "d/dx (x^3 sin(x)/(1+x^2))",
-                          "int_0^1 e^(-t x y) dt=0.5", "int_x^y sin(t^2) dt=0.3", "int_1^x 1/t dt", "x^(-2)+y^(-2)=1"}) {
+                          "int_0^1 e^(-t x y) dt=0.5", "int_x^y sin(t^2) dt=0.3", "int_1^x 1/t dt", "x^(-2)+y^(-2)=1",
+                          "e^(-x^2)+e^(-y^2)=0.5", "e^(sin(9x))", "ln(x^2+y^2)=x y/9", "ln(sin(9x))",
+                          "int_x^y e^(-t^4) dt=0.3", "int_x^y ln(1+t^4) dt=0.3"}) {
         const Analysis a = one(s);
         double best = 1e9;
         std::size_t n = 0;
@@ -1773,6 +1880,7 @@ int main(int argc, char** argv) {
     testPoints();
     testLists();
     testCalculus();
+    testVectorMath();
     testTables();
     testFormulas();
     testFormulaEditing();

@@ -4,7 +4,10 @@
 #include <array>
 #include <cmath>
 #include <numbers>
+#include <numeric>
+#include <span>
 #include <utility>
+#include <vector>
 
 namespace desmic {
 namespace {
@@ -51,6 +54,8 @@ struct SamplerOptions {
 
 // Draws a curve given as a function from a number to a position in pixels,
 // starting from evenly spaced samples and adding more where they're needed.
+// eval(u, p) has to put the positions for all of u into p. Evaluating many at once is much
+// faster, so a group of intervals is refined together, one level after the other.
 template <class Eval>
 class CurveSampler {
 public:
@@ -59,26 +64,63 @@ public:
         : eval_(std::move(eval)), bounds_(bounds), options_(options), budget_(options.budget),
           out_(out), keepParameters_(keepParameters) {}
 
-    void run(const std::vector<double>& u, const std::vector<Vec>& p) {
+    void run(const std::vector<double>& u) {
+        std::vector<Vec> p(u.size());
+        eval_(u, p);
         // Most intervals are straight at pixel scale; only look closer at the rest.
         auto bent = [&](std::size_t i) {
             if (i == 0 || i + 1 >= p.size()) return false;
             return !(std::hypot(p[i - 1].x - 2 * p[i].x + p[i + 1].x,
                                 p[i - 1].y - 2 * p[i].y + p[i + 1].y) < 0.5);
         };
+        std::vector<std::size_t> refined; // intervals that the first pieces are from
+        std::size_t drawn = 0;
+        auto drawUntil = [&](std::size_t end) {
+            refine();
+            std::size_t next = 0;
+            for (; drawn < end; ++drawn) {
+                if (next < refined.size() && refined[next] == drawn)
+                    drawPieces(int(next++));
+                else if (p[drawn].finite() && p[drawn + 1].finite())
+                    line(u[drawn], p[drawn], u[drawn + 1], p[drawn + 1]);
+            }
+            refined.clear();
+            pieces_.clear();
+        };
+        bool bent0 = false;
         for (std::size_t i = 0; i + 1 < p.size(); ++i) {
-            const bool ok0 = p[i].finite(), ok1 = p[i + 1].finite();
-            if (!ok0 && !ok1) continue;
-            if (!ok0 || !ok1 || bent(i) || bent(i + 1)) refine(u[i], p[i], u[i + 1], p[i + 1], 0);
-            else line(u[i], p[i], u[i + 1], p[i + 1]);
+            const bool ok0 = p[i].finite(), ok1 = p[i + 1].finite(), bent1 = bent(i + 1);
+            if (ok0 != ok1 || (ok0 && (bent0 || bent1))) {
+                refined.push_back(i);
+                pieces_.push_back({u[i], u[i + 1], p[i], p[i + 1]});
+                if (refined.size() == kGroup) drawUntil(i + 1);
+            } else if (refined.empty()) {
+                // Nothing before this is waiting, so it can be drawn right away.
+                if (ok0) line(u[i], p[i], u[i + 1], p[i + 1]);
+                drawn = i + 1;
+            }
+            bent0 = bent1;
         }
+        drawUntil(p.size() - 1);
     }
 
 private:
-    Vec eval(double u) {
-        --budget_;
-        return eval_(u);
-    }
+    // Intervals refined together. Up to here, more is faster; beyond, their pieces no longer
+    // fit into the cache.
+    static constexpr std::size_t kGroup = 32;
+    // Searches for edges or jumps at the same time
+    static constexpr std::size_t kSearches = 256;
+    static constexpr int kSearchSteps = 30;
+
+    // Part of the curve, drawn as a line if it isn't divided further. The pieces of an interval
+    // are linked in the order they're drawn in.
+    struct Piece {
+        double u0, u1;
+        Vec p0, p1;
+        int next = -1;
+        bool shown = true;
+    };
+
     void line(double u0, Vec p0, double u1, Vec p1) {
         const auto part = addClipped(out_.segments, bounds_, p0, p1);
         if (part && keepParameters_)
@@ -86,70 +128,132 @@ private:
                                          u0 + part->second * (u1 - u0));
     }
 
+    void drawPieces(int first) {
+        for (int i = first; i >= 0; i = pieces_[i].next) {
+            const Piece& s = pieces_[i];
+            if (s.shown) line(s.u0, s.p0, s.u1, s.p1);
+        }
+    }
+
     bool offscreenTogether(Vec a, Vec b) const {
         return (a.x < bounds_.x0 && b.x < bounds_.x0) || (a.x > bounds_.x1 && b.x > bounds_.x1) ||
                (a.y < bounds_.y0 && b.y < bounds_.y0) || (a.y > bounds_.y1 && b.y > bounds_.y1);
     }
 
-    void refine(double u0, Vec p0, double u1, Vec p1, int depth) {
-        const bool ok0 = p0.finite(), ok1 = p1.finite();
-        if (!ok0 && !ok1) return;
-        if (!ok0 || !ok1) return domainEdge(u0, p0, u1, p1);
-        if (depth >= options_.minCullDepth && offscreenTogether(p0, p1)) return;
-        if (depth == options_.maxDepth || budget_ <= 0) return jumpOrLine(u0, p0, u1, p1);
-        const double um = 0.5 * (u0 + u1);
-        const Vec pm = eval(um);
-        // The first levels always split, since one midpoint can agree by chance.
-        if (depth >= 2 && distance(pm, middle(p0, p1)) < 0.1) {
-            line(u0, p0, um, pm);
-            line(um, pm, u1, p1);
-            return;
+    // Puts the positions for at_ into found_.
+    void evalAll() {
+        budget_ -= int(at_.size());
+        found_.resize(at_.size());
+        if (!at_.empty()) eval_(at_, found_);
+    }
+
+    // Ends piece i at u0 and starts another one at u1, which may be the same place.
+    int cut(int i, double u0, Vec p0, double u1, Vec p1) {
+        const Piece s = pieces_[i];
+        const int added = int(pieces_.size());
+        pieces_.push_back({u1, s.u1, p1, s.p1, s.next});
+        pieces_[i] = {s.u0, u0, s.p0, p0, added};
+        return added;
+    }
+
+    // Divides pieces_ until they're straight.
+    void refine() {
+        pending_.resize(pieces_.size());
+        std::iota(pending_.begin(), pending_.end(), 0);
+        edges_.clear();
+        jumps_.clear();
+        for (int depth = 0; !pending_.empty(); ++depth) {
+            divided_.clear();
+            at_.clear();
+            for (int i : pending_) {
+                Piece& s = pieces_[i];
+                const bool ok0 = s.p0.finite(), ok1 = s.p1.finite();
+                if (ok0 != ok1) {
+                    edges_.push_back(i);
+                } else if (!ok0 || (depth >= options_.minCullDepth &&
+                                    offscreenTogether(s.p0, s.p1))) {
+                    s.shown = false;
+                } else if (depth == options_.maxDepth || budget_ <= int(at_.size())) {
+                    jumps_.push_back(i);
+                } else {
+                    divided_.push_back(i);
+                    at_.push_back(0.5 * (s.u0 + s.u1));
+                }
+            }
+            evalAll();
+            pending_.clear();
+            for (std::size_t k = 0; k < divided_.size(); ++k) {
+                const int i = divided_[k];
+                const Vec pm = found_[k];
+                // The first levels always split, since one midpoint can agree by chance.
+                const bool straight =
+                    depth >= 2 && distance(pm, middle(pieces_[i].p0, pieces_[i].p1)) < 0.1;
+                const int added = cut(i, at_[k], pm, at_[k], pm);
+                if (!straight) pending_.push_back(i), pending_.push_back(added);
+            }
         }
-        refine(u0, p0, um, pm, depth + 1);
-        refine(um, pm, u1, p1, depth + 1);
+        for (std::size_t i = 0; i < edges_.size(); i += kSearches)
+            findEdges(std::span(edges_).subspan(i, std::min(kSearches, edges_.size() - i)));
+        for (std::size_t i = 0; i < jumps_.size(); i += kSearches)
+            findJumps(std::span(jumps_).subspan(i, std::min(kSearches, jumps_.size() - i)));
     }
 
     // The curve is defined at only one end, e.g. sqrt(x) near 0: find where it stops.
-    void domainEdge(double u0, Vec p0, double u1, Vec p1) {
-        const bool leftOk = p0.finite();
-        double good = leftOk ? u0 : u1, bad = leftOk ? u1 : u0;
-        Vec last = leftOk ? p0 : p1;
-        for (int i = 0; i < 30; ++i) {
-            const double um = 0.5 * (good + bad);
-            const Vec pm = eval(um);
-            if (pm.finite()) {
-                line(good, last, um, pm);
-                good = um;
-                last = pm;
-            } else {
-                bad = um;
+    void findEdges(std::span<int> pieces) {
+        // Start at the end where it's defined.
+        for (int i : pieces) {
+            Piece& s = pieces_[i];
+            if (!s.p0.finite()) std::swap(s.u0, s.u1), std::swap(s.p0, s.p1);
+        }
+        for (int step = 0; step < kSearchSteps; ++step) {
+            at_.clear();
+            for (int i : pieces) at_.push_back(0.5 * (pieces_[i].u0 + pieces_[i].u1));
+            evalAll();
+            for (std::size_t k = 0; k < pieces.size(); ++k) {
+                const Vec pm = found_[k];
+                if (pm.finite()) pieces[k] = cut(pieces[k], at_[k], pm, at_[k], pm);
+                else pieces_[pieces[k]].u1 = at_[k];
             }
         }
+        for (int i : pieces) pieces_[i].shown = false;
     }
 
     // Still not straight at the finest level: either steep or discontinuous. Home
     // in on the biggest change; across a jump or pole it doesn't shrink.
-    void jumpOrLine(double u0, Vec p0, double u1, Vec p1) {
-        const double change = distance(p0, p1);
-        if (change < 1 || budget_ <= 0) return line(u0, p0, u1, p1);
-        double a = u0, b = u1;
-        Vec pa = p0, pb = p1;
-        for (int i = 0; i < 30; ++i) {
-            const double um = 0.5 * (a + b);
-            const Vec pm = eval(um);
-            if (!pm.finite()) break;
-            if (distance(pm, pa) > distance(pb, pm)) {
-                b = um;
-                pb = pm;
-            } else {
-                a = um;
-                pa = pm;
-            }
-            if (distance(pa, pb) < 0.4 * change) return line(u0, p0, u1, p1);
+    void findJumps(std::span<const int> pieces) {
+        searches_.clear();
+        for (int i : pieces) {
+            const Piece& s = pieces_[i];
+            const double change = distance(s.p0, s.p1);
+            if (change >= 1 && budget_ > 0) searches_.push_back({i, change, s.u0, s.u1, s.p0, s.p1});
         }
-        line(u0, p0, a, pa);
-        line(b, pb, u1, p1);
+        for (int step = 0; step < kSearchSteps && !searches_.empty(); ++step) {
+            at_.clear();
+            for (const Search& s : searches_) at_.push_back(0.5 * (s.a + s.b));
+            evalAll();
+            std::size_t left = 0;
+            for (std::size_t k = 0; k < searches_.size(); ++k) {
+                Search s = searches_[k];
+                const Vec pm = found_[k];
+                if (!pm.finite()) {
+                    cut(s.piece, s.a, s.pa, s.b, s.pb);
+                    continue;
+                }
+                if (distance(pm, s.pa) > distance(s.pb, pm)) s.b = at_[k], s.pb = pm;
+                else s.a = at_[k], s.pa = pm;
+                if (!(distance(s.pa, s.pb) < 0.4 * s.change)) searches_[left++] = s;
+            }
+            searches_.resize(left);
+        }
+        for (const Search& s : searches_) cut(s.piece, s.a, s.pa, s.b, s.pb);
     }
+
+    // The biggest change within a piece, so far between a and b
+    struct Search {
+        int piece;
+        double change, a, b;
+        Vec pa, pb;
+    };
 
     Eval eval_;
     Rect bounds_;
@@ -157,6 +261,12 @@ private:
     int budget_;
     Geometry& out_;
     bool keepParameters_;
+
+    std::vector<Piece> pieces_;
+    std::vector<int> pending_, divided_, edges_, jumps_;
+    std::vector<Search> searches_;
+    std::vector<double> at_;
+    std::vector<Vec> found_;
 };
 
 // y = f(x), or x = f(y) if `swapped`.
@@ -167,22 +277,17 @@ void plotFunction(const Program& f, bool swapped, Geometry& g, const Rect& bound
         return swapped ? Vec{g.pixelX(value), u} : Vec{u, g.pixelY(value)};
     };
     auto input = [&](double u) { return swapped ? g.worldY(u) : g.worldX(u); };
-    const std::size_t n = static_cast<std::size_t>(hi - lo) + 1;
-    std::vector<double> u(n), in(n), values(n);
-    std::vector<Vec> p(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        u[i] = lo + double(i);
-        in[i] = input(u[i]);
-    }
-    f.eval(in.data(), in.data(), values.data(), n);
-    for (std::size_t i = 0; i < n; ++i) p[i] = position(u[i], values[i]);
+    std::vector<double> samples(static_cast<std::size_t>(hi - lo) + 1), in, values;
+    for (std::size_t i = 0; i < samples.size(); ++i) samples[i] = lo + double(i);
     CurveSampler(
-        [&](double at) {
-            const double world = input(at);
-            return position(at, f(world, world));
+        [&](const std::vector<double>& u, std::vector<Vec>& p) {
+            in.resize(u.size()), values.resize(u.size());
+            for (std::size_t i = 0; i < u.size(); ++i) in[i] = input(u[i]);
+            f.eval(in.data(), in.data(), values.data(), u.size());
+            for (std::size_t i = 0; i < u.size(); ++i) p[i] = position(u[i], values[i]);
         },
         bounds, {7, 0, 300000 * detail * detail}, g, false)
-        .run(u, p);
+        .run(samples);
 }
 
 // Many curves repeat, like r = cos(3θ) after half a turn. Drawing them once saves
@@ -216,19 +321,18 @@ void plotParametric(const Parametric& c, Geometry& g, const Rect& bounds, int de
     const double to = withoutRepeats(c);
     // Not a round number, so samples don't fall in step with periodic curves.
     const std::size_t n = std::size_t(std::clamp((to - c.from) * 10, 1021.0, 20011.0)) + 1;
-    auto position = [&](double x, double y) {
-        return Vec{g.pixelX(x), g.pixelY(y)};
-    };
-    std::vector<double> t(n), x(n), y(n);
-    std::vector<Vec> p(n);
+    std::vector<double> samples(n), x, y;
     for (std::size_t i = 0; i < n; ++i)
-        t[i] = i + 1 == n ? to : c.from + (to - c.from) * double(i) / double(n - 1);
-    c.x.eval(t.data(), t.data(), x.data(), n);
-    c.y.eval(t.data(), t.data(), y.data(), n);
-    for (std::size_t i = 0; i < n; ++i) p[i] = position(x[i], y[i]);
-    CurveSampler([&](double at) { return position(c.x(at, at), c.y(at, at)); }, bounds,
-                 {12, 3, 200000 * detail * detail}, g, true)
-        .run(t, p);
+        samples[i] = i + 1 == n ? to : c.from + (to - c.from) * double(i) / double(n - 1);
+    CurveSampler(
+        [&](const std::vector<double>& t, std::vector<Vec>& p) {
+            x.resize(t.size()), y.resize(t.size());
+            c.x.eval(t.data(), t.data(), x.data(), t.size());
+            c.y.eval(t.data(), t.data(), y.data(), t.size());
+            for (std::size_t i = 0; i < t.size(); ++i) p[i] = {g.pixelX(x[i]), g.pixelY(y[i])};
+        },
+        bounds, {12, 3, 200000 * detail * detail}, g, true)
+        .run(samples);
 }
 
 // ---------------------------------------------------------------- marching squares

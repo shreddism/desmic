@@ -27,7 +27,8 @@ for target; do
         ;;
     esac
     echo "== $target"
-    cmake -B "$work/$target" -G Ninja -DCMAKE_BUILD_TYPE=Release -DDESMIC_STANDALONE=ON \
+    # Without --fresh, a run that failed here can leave settings behind that turn off optimization.
+    cmake --fresh -B "$work/$target" -G Ninja -DCMAKE_BUILD_TYPE=Release -DDESMIC_STANDALONE=ON \
         -DDESMIC_ISA="$isa" $toolchain $CMAKE_ARGS > /dev/null
     cmake --build "$work/$target"
     $run "$work/$target/desmic_tests$suffix"

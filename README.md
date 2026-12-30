@@ -214,7 +214,8 @@ calculated ahead of time. All of this can use up to 256 MB of memory. Turning it
 - `integrals` finds formulas for integrals, such as `(e^(x y)-1)/(x y)` for
   `int_0^1 e^(t x y) dt`, which are much faster to plot than adding up the integrand
 - `expression` works out what each line means: a curve, points, a slider, a table...
-- `program` is the bytecode evaluator, which works on blocks of points
+- `program` is the bytecode evaluator, which works on blocks of points; `vector_math` has
+  the sine, exponential and so on of many values at once for it
 - `regression` finds the best values for a regression
 - `formula` lays out expressions for display, and `formula_edit` edits their text accordingly
 - `plot` turns a curve into line segments and triangles; `plotter` runs that on worker
