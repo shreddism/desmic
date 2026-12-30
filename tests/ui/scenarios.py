@@ -7,8 +7,8 @@ import math
 import os
 import time
 
-from driver import (ADD, ADD_EXPRESSION, ADD_NOTE, ADD_TABLE, ADVANCED, REDO, RESET, SETTINGS,
-                    SIMPLIFICATION, UNDO, Failed, handle)
+from driver import (ADD, ADD_EXPRESSION, ADD_NOTE, ADD_TABLE, ADVANCED, DETAIL_MAX, DETAIL_MIN,
+                    REDO, RESET, SETTINGS, SIMPLIFICATION, UNDO, WIDTH, Failed, handle)
 
 ALL = {}
 
@@ -167,6 +167,38 @@ def advanced(app):
     app.shot()
     app.click(*SIMPLIFICATION)
     app.expect("whether simplification is off", off, False)
+
+
+@scenario("cos(12(x^2+y^2))=0{x^2+y^2<4}")
+def plot_detail(app):
+    """Plotting dense patterns with more detail, which stays after a restart, and with less."""
+    def detail():
+        with open(app.path("preferences")) as f:
+            return [line.strip() for line in f if line.startswith("plot-detail")]
+    def rings():
+        pixels = app.server.pixels()
+        return [bytes(pixels[(y * WIDTH + 710) * 4:(y * WIDTH + 910) * 4]) for y in range(300, 500)]
+    app.settle()
+    coarse = rings()
+    app.shot()
+    app.click(*SETTINGS)
+    app.click(*ADVANCED)
+    app.click(*DETAIL_MAX)
+    app.expect("the plot detail", detail, ["plot-detail 4"])
+    app.key("Escape", "Escape")
+    app.settle()
+    app.expect("whether the rings changed", lambda: rings() != coarse, True)
+    app.shot()
+    app.quit()
+    app.start()
+    app.click(*SETTINGS)
+    app.click(*ADVANCED)
+    app.shot()
+    app.click(*DETAIL_MIN)
+    app.expect("the plot detail", detail, [])
+    app.key("Escape", "Escape")
+    app.expect("whether the rings are as before", lambda: rings() == coarse, True)
+    app.shot()
 
 
 @scenario("y=x^2/4-(x+1)/(x-2)", "a=2", "(5cos t,3sin t)", "y=sin(q x)+B", "L=[1...30]")

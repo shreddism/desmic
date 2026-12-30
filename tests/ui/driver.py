@@ -23,6 +23,7 @@ ADD = (22, 23)
 ADD_EXPRESSION, ADD_NOTE, ADD_TABLE = (50, 62), (50, 85), (50, 108)  # in its menu
 RESET, SETTINGS = (1230, 107), (1230, 150)
 ADVANCED, SIMPLIFICATION = (1003, 685), (1029, 712)  # from the settings
+DETAIL_MIN, DETAIL_MAX = (1095, 747), (1235, 747)  # the ends of the slider below that
 
 
 def handle(i):

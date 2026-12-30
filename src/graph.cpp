@@ -543,10 +543,12 @@ void App::updateCurves() {
             r.plotted = nullptr;
             continue;
         }
-        if (r.plotted != r.analysis.curve || !covers(r.plottedView)) {
-            plotter_.request(r.id, r.analysis.curve, view_);
+        const int detail = preferences_.plotDetail;
+        if (r.plotted != r.analysis.curve || r.plottedDetail != detail || !covers(r.plottedView)) {
+            plotter_.request(r.id, r.analysis.curve, view_, detail);
             r.plotted = r.analysis.curve;
             r.plottedView = view_;
+            r.plottedDetail = detail;
         }
         const Style& s = r.style;
         const Color c = baseColor(s);

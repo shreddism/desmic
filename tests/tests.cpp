@@ -1009,11 +1009,11 @@ static void testFormulaEditing() {
     }
 }
 
-static Geometry plotOf(const char* s, const View& v) {
+static Geometry plotOf(const char* s, const View& v, int detail = 1) {
     const Analysis a = one(s);
     CHECK(a.curve, "%s: %s", s, a.error.c_str());
     if (!a.curve) return {};
-    return plot(*a.curve, v);
+    return plot(*a.curve, v, detail);
 }
 
 static void testPlots() {
@@ -1107,6 +1107,31 @@ static void testPlots() {
         worst = std::max(worst, std::fabs(y - (2 * x + x * x)) / 1e-11);
     }
     CHECK(!d.segments.empty() && worst < 0.1, "deep zoom is off by %g px", worst);
+
+    // Dense patterns need more detail. The rings are 2.6 pixels apart at the edge.
+    double expected = 0;
+    for (int k = 0; (k + 0.5) * std::numbers::pi / 3 < 100; ++k)
+        expected += 2 * std::numbers::pi * std::sqrt((k + 0.5) * std::numbers::pi / 3);
+    auto ringError = [&](int detail) {
+        double total = 0;
+        for (const Segment& s : plotOf("cos(3(x^2+y^2))=0{x^2+y^2<100}", {0, 0, 0.02, 0.02, 1000, 1000}, detail).segments)
+            total += std::hypot(s.bx - s.ax, s.by - s.ay) * 0.02;
+        return std::fabs(total / expected - 1);
+    };
+    CHECK(ringError(1) > 0.05, "rings are too easy a test (off by %g)", ringError(1));
+    CHECK(ringError(kMaxDetail) < 0.01, "rings are off by %g", ringError(kMaxDetail));
+    // The wave goes up and down more than five times in each of these 0.6 pixel wide columns.
+    auto fullColumns = [&](int detail) {
+        std::vector<std::pair<float, float>> range(1600);
+        for (const Segment& s : plotOf("5sin(3000x)", v, detail).segments) {
+            const int i = int((0.5 * (s.ax + s.bx) + 480) / 0.6);
+            if (i < 0 || i >= int(range.size())) continue;
+            range[i].first = std::min({range[i].first, s.ay, s.by});
+            range[i].second = std::max({range[i].second, s.ay, s.by});
+        }
+        return std::count_if(range.begin(), range.end(), [](auto r) { return r.first < -240 && r.second > 240; });
+    };
+    CHECK(fullColumns(1) < 1200 && fullColumns(kMaxDetail) == 1600, "dense wave fills %d and %d of 1600 columns", int(fullColumns(1)), int(fullColumns(kMaxDetail)));
 }
 
 // Area in world units, and the triangles' largest distance outside `inside`.
@@ -1431,6 +1456,8 @@ static void testDocuments() {
     p.plainInput = true;
     p.expressionSize = 27;
     p.simplify = false;
+    p.plotDetail = 3;
+    CHECK(readPreferences("plot-detail 99").plotDetail == kMaxDetail && readPreferences("plot-detail nan").plotDetail == 1, "impossible plot detail");
     CHECK(readPreferences(writePreferences(p)) == p && readPreferences("junk\ngrid 1") == Preferences{}, "preferences");
 
     for (const char* bad : {"", "\n", "hello", "desmic", "desmic x", "PNG\r\n", "desmic 2\nrow x"}) {

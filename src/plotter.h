@@ -23,7 +23,7 @@ public:
     Plotter& operator=(const Plotter&) = delete;
 
     // Replaces any request for `id` that hasn't started yet.
-    void request(int id, std::shared_ptr<const Curve> curve, const View& view);
+    void request(int id, std::shared_ptr<const Curve> curve, const View& view, int detail = 1);
     void remove(int id);
     // Latest finished geometry, or null.
     std::shared_ptr<const Geometry> result(int id) const;
@@ -38,6 +38,7 @@ private:
     struct Slot {
         std::shared_ptr<const Curve> curve;
         View view;
+        int detail = 1;
         bool pending = false, running = false;
         std::uint64_t serial = 0;    // tells apart slots that reuse an id
         std::uint64_t lastStart = 0; // least recently started goes first

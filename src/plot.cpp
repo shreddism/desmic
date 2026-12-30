@@ -169,7 +169,7 @@ private:
 };
 
 // y = f(x), or x = f(y) if `swapped`.
-void plotFunction(const Program& f, bool swapped, Geometry& g, const Rect& bounds) {
+void plotFunction(const Program& f, bool swapped, Geometry& g, const Rect& bounds, int detail) {
     const double lo = std::floor(swapped ? bounds.y0 : bounds.x0);
     const double hi = std::ceil(swapped ? bounds.y1 : bounds.x1);
     auto position = [&](double u, double value) {
@@ -190,7 +190,7 @@ void plotFunction(const Program& f, bool swapped, Geometry& g, const Rect& bound
             const double world = input(at);
             return position(at, f(world, world));
         },
-        bounds, {7, 0, 300000}, g, false)
+        bounds, {7, 0, 300000 * detail * detail}, g, false)
         .run(u, p);
 }
 
@@ -221,7 +221,7 @@ double withoutRepeats(const Parametric& c) {
     return c.to;
 }
 
-void plotParametric(const Parametric& c, Geometry& g, const Rect& bounds) {
+void plotParametric(const Parametric& c, Geometry& g, const Rect& bounds, int detail) {
     const double to = withoutRepeats(c);
     // Not a round number, so samples don't fall in step with periodic curves.
     const std::size_t n = std::size_t(std::clamp((to - c.from) * 10, 1021.0, 20011.0)) + 1;
@@ -236,13 +236,15 @@ void plotParametric(const Parametric& c, Geometry& g, const Rect& bounds) {
     c.y.eval(t.data(), t.data(), y.data(), n);
     for (std::size_t i = 0; i < n; ++i) p[i] = position(x[i], y[i]);
     CurveSampler([&](double at) { return position(c.x(at, at), c.y(at, at)); }, bounds,
-                 {12, 3, 200000}, g, true)
+                 {12, 3, 200000 * detail * detail}, g, true)
         .run(t, p);
 }
 
 // ---------------------------------------------------------------- marching squares
 
-constexpr double kCell = 4; // pixels
+// Pixels, to be divided by the detail. The result has to fit into 64 a whole number of times,
+// because plot() moves the origin in steps of 64.
+constexpr double kCell = 4;
 
 // Part of a grid edge with a change of sign between its ends.
 struct Edge {
@@ -252,6 +254,7 @@ struct Edge {
 
 struct Cell {
     double x, y;    // lower left corner in pixels
+    double size;
     bool inside[4]; // corners, counterclockwise from the lower left: f >= 0
     int hit[4];     // crossed edges, where edge k joins corners k and k + 1, or -1
 };
@@ -259,20 +262,20 @@ struct Cell {
 // Evaluates f over the view and calls visit(cell) for each cell, row by row, then
 // endRow() after each row. Crossings are left at whole edges, to be located later.
 template <class Visit, class EndRow>
-std::vector<Edge> march(const Program& f, const Geometry& g, const Rect& bounds, Visit visit,
-                        EndRow endRow) {
+std::vector<Edge> march(const Program& f, const Geometry& g, const Rect& bounds, double cell,
+                        Visit visit, EndRow endRow) {
     // The odd offset keeps lines like x = 0 from running exactly along the grid.
-    const double startX = bounds.x0 - 0.382 * kCell, startY = bounds.y0 - 0.417 * kCell;
-    const int nx = int((bounds.x1 - startX) / kCell) + 2;
-    const int ny = int((bounds.y1 - startY) / kCell) + 2;
+    const double startX = bounds.x0 - 0.382 * cell, startY = bounds.y0 - 0.417 * cell;
+    const int nx = int((bounds.x1 - startX) / cell) + 2;
+    const int ny = int((bounds.y1 - startY) / cell) + 2;
 
     std::vector<double> px(nx), worldX(nx), worldY(nx), row(nx), next(nx);
     for (int i = 0; i < nx; ++i) {
-        px[i] = startX + i * kCell;
+        px[i] = startX + i * cell;
         worldX[i] = g.worldX(px[i]);
     }
     auto evalRow = [&](int j, std::vector<double>& out) {
-        std::fill(worldY.begin(), worldY.end(), g.worldY(startY + j * kCell));
+        std::fill(worldY.begin(), worldY.end(), g.worldY(startY + j * cell));
         f.eval(worldX.data(), worldY.data(), out.data(), nx);
     };
 
@@ -288,7 +291,7 @@ std::vector<Edge> march(const Program& f, const Geometry& g, const Rect& bounds,
     for (int i = 0; i + 1 < nx; ++i)
         below[i] = crossing({px[i], startY}, row[i], {px[i + 1], startY}, row[i + 1]);
     for (int j = 0; j + 1 < ny; ++j) {
-        const double y0 = startY + j * kCell, y1 = y0 + kCell;
+        const double y0 = startY + j * cell, y1 = y0 + cell;
         evalRow(j + 1, next);
         for (int i = 0; i + 1 < nx; ++i)
             above[i] = crossing({px[i], y1}, next[i], {px[i + 1], y1}, next[i + 1]);
@@ -296,7 +299,8 @@ std::vector<Edge> march(const Program& f, const Geometry& g, const Rect& bounds,
         for (int i = 0; i + 1 < nx; ++i) {
             const int right =
                 crossing({px[i + 1], y0}, row[i + 1], {px[i + 1], y1}, next[i + 1]);
-            visit(Cell{px[i], y0, {row[i] >= 0, row[i + 1] >= 0, next[i + 1] >= 0, next[i] >= 0},
+            visit(Cell{px[i], y0, cell,
+                       {row[i] >= 0, row[i + 1] >= 0, next[i + 1] >= 0, next[i] >= 0},
                        {below[i], right, above[i], left}});
             left = right;
         }
@@ -310,7 +314,7 @@ std::vector<Edge> march(const Program& f, const Geometry& g, const Rect& bounds,
 // Whether f >= 0 in the middle of a cell. When opposite corners agree, this tells
 // which of them are connected.
 bool insideCenter(const Program& f, const Geometry& g, const Cell& c) {
-    return f(g.worldX(c.x + kCell / 2), g.worldY(c.y + kCell / 2)) >= 0;
+    return f(g.worldX(c.x + c.size / 2), g.worldY(c.y + c.size / 2)) >= 0;
 }
 
 // Narrows each edge down to where the sign changes.
@@ -340,10 +344,10 @@ void locate(const Program& f, const Geometry& g, std::vector<Edge>& edges) {
 
 // f(x, y) = 0, drawn where domain >= 0.
 void plotImplicit(const Program& f, const std::optional<Program>& domain, Geometry& g,
-                  const Rect& bounds) {
+                  const Rect& bounds, int detail) {
     std::vector<std::pair<int, int>> links;
     auto edges = march(
-        f, g, bounds,
+        f, g, bounds, kCell / detail,
         [&](const Cell& c) {
             int hit[4], count = 0;
             for (int e : c.hit)
@@ -426,33 +430,32 @@ void plotImplicit(const Program& f, const std::optional<Program>& domain, Geomet
 }
 
 // Fills the area where f >= 0. f must be defined everywhere.
-void plotRegion(const Program& f, Geometry& g, const Rect& bounds) {
+void plotRegion(const Program& f, Geometry& g, const Rect& bounds, int detail) {
     std::vector<std::pair<std::size_t, int>> onEdges; // vertices still to be placed
     auto addCorner = [&](double x, double y) { g.triangles.push_back({float(x), float(y)}); };
 
     // Neighboring full cells become a single rectangle.
-    double runStart = 0, runEnd = 0, runY = 0;
+    double runStart = 0, runEnd = 0, runY = 0, runTop = 0;
     bool running = false;
     auto endRun = [&] {
         if (!std::exchange(running, false)) return;
-        const double top = runY + kCell;
-        addCorner(runStart, runY), addCorner(runEnd, runY), addCorner(runEnd, top);
-        addCorner(runStart, runY), addCorner(runEnd, top), addCorner(runStart, top);
+        addCorner(runStart, runY), addCorner(runEnd, runY), addCorner(runEnd, runTop);
+        addCorner(runStart, runY), addCorner(runEnd, runTop), addCorner(runStart, runTop);
     };
 
     auto edges = march(
-        f, g, bounds,
+        f, g, bounds, kCell / detail,
         [&](const Cell& c) {
             const int count = c.inside[0] + c.inside[1] + c.inside[2] + c.inside[3];
             if (count == 4) {
-                if (!running) runStart = c.x, runY = c.y, running = true;
-                runEnd = c.x + kCell;
+                if (!running) runStart = c.x, runY = c.y, runTop = c.y + c.size, running = true;
+                runEnd = c.x + c.size;
                 return;
             }
             endRun();
             if (count == 0) return;
-            const Vec corners[4] = {{c.x, c.y}, {c.x + kCell, c.y}, {c.x + kCell, c.y + kCell},
-                                    {c.x, c.y + kCell}};
+            const Vec corners[4] = {{c.x, c.y}, {c.x + c.size, c.y}, {c.x + c.size, c.y + c.size},
+                                    {c.x, c.y + c.size}};
             struct Item {
                 Vec corner;
                 int edge;
@@ -487,7 +490,7 @@ void plotRegion(const Program& f, Geometry& g, const Rect& bounds) {
 
 } // namespace
 
-Geometry plot(const Curve& curve, const View& view) {
+Geometry plot(const Curve& curve, const View& view, int detail) {
     Geometry g;
     g.unitsX = view.unitsX;
     g.unitsY = view.unitsY;
@@ -504,16 +507,16 @@ Geometry plot(const Curve& curve, const View& view) {
     auto down = [](double v) { return std::floor(v / kCell) * kCell; };
     const Rect bounds{down(cx - hw), down(cy - hh), cx + hw, cy + hh};
 
-    for (const Program& region : curve.regions) plotRegion(region, g, bounds);
+    for (const Program& region : curve.regions) plotRegion(region, g, bounds, detail);
     for (const Boundary& b : curve.boundaries) {
         const std::size_t first = g.segments.size();
-        if (b.type == Boundary::Implicit) plotImplicit(b.function, b.domain, g, bounds);
-        else plotFunction(b.function, b.type == Boundary::XofY, g, bounds);
+        if (b.type == Boundary::Implicit) plotImplicit(b.function, b.domain, g, bounds, detail);
+        else plotFunction(b.function, b.type == Boundary::XofY, g, bounds, detail);
         for (std::size_t i = first; i < g.segments.size(); ++i) g.segments[i].dashed = b.strict;
         g.ends.push_back(g.segments.size());
     }
     for (const Parametric& p : curve.parametric) {
-        plotParametric(p, g, bounds);
+        plotParametric(p, g, bounds, detail);
         g.ends.push_back(g.segments.size());
     }
     measure(g.segments);

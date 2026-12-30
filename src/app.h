@@ -30,6 +30,7 @@ struct Row : RowData {
     // What was last sent to the plotter.
     std::shared_ptr<const Curve> plotted{};
     View plottedView{};
+    int plottedDetail = 1;
 
     bool isBlank() const { return input.text.empty() && input.columns.empty(); }
 };

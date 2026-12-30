@@ -55,7 +55,11 @@ struct Geometry {
 // pan before the curve has to be plotted again.
 inline constexpr double kOverscan = 0.25;
 
-Geometry plot(const Curve& curve, const View& view);
+// How closely to look, for patterns too dense for the usual way. The time they take grows
+// with its square at most. At the maximum, equations are evaluated at every pixel.
+inline constexpr int kMaxDetail = 4;
+
+Geometry plot(const Curve& curve, const View& view, int detail = 1);
 
 struct NearestPoint {
     double x, y;              // world position

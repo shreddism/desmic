@@ -181,6 +181,12 @@ integrals, sums and powers in faster ways where there are any, for example with
 `(e^(x y)-1)/(x y)` instead of `int_0^1 e^(t x y) dt`. Graphs should look the same without it,
 only slower, so turning it off is a way to check them. This is for the whole app too.
 
+"Plot detail", also there, helps when a very dense pattern has parts missing or shows shapes
+that shouldn't be there, as `sin(3000x)` or `cos(3(x^2+y^2))=0` do at 1x. Functions and
+parametric curves may then be evaluated at more places before desmic gives up on following
+them, and equations and inequalities are checked on a finer grid: every 4 pixels at 1x, and
+every pixel at 4x. Dense graphs can take up to 16 times as long to plot at 4x.
+
 ## Layout
 
 - `parser` turns text into a syntax tree, and `compiler` turns that into a `Program`; lists,

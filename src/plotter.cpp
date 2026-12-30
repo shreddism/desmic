@@ -19,13 +19,14 @@ Plotter::~Plotter() {
     for (std::thread& t : threads_) t.join();
 }
 
-void Plotter::request(int id, std::shared_ptr<const Curve> curve, const View& view) {
+void Plotter::request(int id, std::shared_ptr<const Curve> curve, const View& view, int detail) {
     {
         std::lock_guard lock(mutex_);
         Slot& s = slots_[id];
         if (!s.serial) s.serial = ++counter_;
         s.curve = std::move(curve);
         s.view = view;
+        s.detail = detail;
         s.pending = true;
     }
     wake_.notify_one();
@@ -125,10 +126,11 @@ void Plotter::work() {
         slot->lastStart = ++counter_;
         const auto curve = slot->curve;
         const View view = slot->view;
+        const int detail = slot->detail;
         const std::uint64_t serial = slot->serial;
 
         lock.unlock();
-        auto geometry = std::make_shared<const Geometry>(plot(*curve, view));
+        auto geometry = std::make_shared<const Geometry>(plot(*curve, view, detail));
         lock.lock();
 
         const auto it = slots_.find(id);

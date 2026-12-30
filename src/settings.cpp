@@ -227,6 +227,15 @@ void App::drawAdvanced() {
     ImGui::SetItemTooltip("Use formulas and other shortcuts for integrals, sums and powers.\n"
                           "Turn this off to compare with calculating them step by step,\n"
                           "which can be much slower.");
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Plot detail");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(150);
+    ImGui::SliderInt("##detail", &preferences_.plotDetail, 1, kMaxDetail, "%dx",
+                     ImGuiSliderFlags_AlwaysClamp);
+    ImGui::SetItemTooltip("How closely to look at dense patterns, such as sin(3000x) or\n"
+                          "cos(3(x^2+y^2))=0. Increase it if parts of them are missing or\n"
+                          "look wrong. Plotting takes longer then, up to 16 times at 4x.");
     ImGui::EndPopup();
 }
 
