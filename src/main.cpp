@@ -86,16 +86,19 @@ void handleTouch(App& app, SDL_Window* window, const SDL_Event& e) {
     }
 }
 
-} // namespace
-
-int main(int argc, char** argv) {
+int run(int argc, char** argv) {
     std::string screenshot;
     std::vector<std::string> expressions;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--help" || arg == "-h") {
-            std::puts("Usage: desmic [--screenshot IMAGE.bmp] [FILE.desmic | EXPRESSION...]\n"
-                      "Without arguments, continues where the last session left off.");
+            const char* usage = "Usage: desmic [--screenshot IMAGE.bmp] [FILE.desmic | EXPRESSION...]\n"
+                                "Without arguments, continues where the last session left off.";
+#ifdef _WIN32 // where programs with windows have no terminal to write to
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "desmic", usage, nullptr);
+#else
+            std::puts(usage);
+#endif
             return 0;
         }
         if (arg == "--screenshot" && i + 1 < argc) screenshot = argv[++i];
@@ -216,4 +219,23 @@ int main(int argc, char** argv) {
     SDL_GL_DestroyContext(context);
     SDL_DestroyWindow(window);
     SDL_Quit();
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    // Builds for newer processors would otherwise just crash on others.
+#ifdef __AVX512F__
+    const bool supported = SDL_HasAVX512F();
+#elif defined(__AVX2__)
+    const bool supported = SDL_HasAVX2();
+#else
+    const bool supported = true;
+#endif
+    if (supported) return run(argc, argv);
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "desmic",
+                             "This version of desmic is for newer processors.\n"
+                             "Use the one for x86-64, which works on all of them.", nullptr);
+    return 1;
 }

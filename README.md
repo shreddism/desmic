@@ -2,6 +2,10 @@
 
 vibecoded graphing calculator that's a lot like desmos because I didn't like that it was online only and dragging a point is slow
 
+## Download
+
+The [builds](builds) folder has programs for Windows and Linux that need no installation.
+
 ## Build
 
 Needs a C++20 compiler, CMake 3.24+, SDL 3.2+ and OpenGL 3.3. Dear ImGui is
@@ -11,7 +15,12 @@ downloaded the first time you configure; after that, building works offline.
     cmake --build build
     ./build/desmic
 
-Add `-DDESMIC_NATIVE=ON` to optimize for your own CPU. Run the tests with
+On Windows, this also downloads SDL and makes a single `desmic.exe` with everything in it.
+`-DDESMIC_STANDALONE=ON` does the same on Linux. To build the Windows version on Linux, see
+`cmake/windows.cmake`; `builds/build.sh` makes everything in the builds folder.
+
+Add `-DDESMIC_NATIVE=ON` to optimize for your own CPU, or `-DDESMIC_ISA=x86-64-v3` for all
+those with AVX2. Run the tests with
 `ctest --test-dir build`, and time the plotter with `./build/desmic_tests --bench`.
 `tests/ui/run.py` tests the interface with simulated input; it needs Python and Xvfb.
 
@@ -124,7 +133,8 @@ The File menu, or Ctrl+N, Ctrl+O, Ctrl+S and Ctrl+Shift+S, handles files. You ca
 also drop a file on the window or run `desmic graph.desmic`. Files are plain text.
 
 Started without arguments, desmic continues where you left off, including changes you
-haven't saved to a file. That session is kept in `~/.local/share/desmic` on Linux.
+haven't saved to a file. That session is kept in `~/.local/share/desmic` on Linux
+and `%APPDATA%\desmic` on Windows.
 Started with a file or expressions, it leaves the session alone and asks about
 unsaved changes when you quit.
 

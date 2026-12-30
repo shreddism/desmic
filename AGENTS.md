@@ -14,7 +14,11 @@ README.md has the expression syntax, the controls and what each source file is f
 - When it's unclear how something should behave, do what Desmos does.
 - Responsiveness is the point of the project. Compare `--bench` before and after changes
   to evaluation or plotting.
-- Runs on Linux for now, but keep the code portable. The CMake file has an MSVC branch.
+- Runs on Linux and Windows, so keep the code portable. The Windows version is built with
+  llvm-mingw (`cmake/windows.cmake`) and tested in Wine. The MSVC branch in the CMake file is
+  untested.
+- `builds/` has programs for users, which are part of the repository. They don't update by
+  themselves: `builds/build.sh` makes them, when the user asks for it.
 - Update README.md when syntax or controls change.
 - When you run `cat`, send the output to a file in a temporary directory outside the
   repository, and show only the lines that matter, using `grep`, `head` or `sed -n`.
@@ -53,6 +57,8 @@ data directories. Run it after changes to the interface.
 
 - `scenarios.py` has the tests, and `driver.py` what they can do. To try something out, write
   a scenario with `app.shot()` in it and look at the pictures.
+- Touch and pasting only work with a shared SDL. In standalone builds, such as those in
+  `builds/`, the five scenarios that need them fail.
 - They click at fixed positions in a 1280x800 window, with a text size of 17 rather than the
   default. If the layout changes, look at a screenshot from `--keep` to find the new ones.
 - Check results with `app.expect...`, which waits: the session file that most checks read is

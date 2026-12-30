@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <deque>
+#include <numbers>
 #include <numeric>
 #include <span>
 #include <utility>
@@ -33,7 +34,7 @@ double falling(double n, double k, bool choose) {
 
 double digamma(double x) {
     if (x <= 0 && x == std::floor(x)) return kNaN;
-    if (x < 0) return digamma(1 - x) - M_PI / std::tan(M_PI * x);
+    if (x < 0) return digamma(1 - x) - std::numbers::pi / std::tan(std::numbers::pi * x);
     double sum = 0;
     for (; x < 10; ++x) sum -= 1 / x;
     const double f = 1 / (x * x);

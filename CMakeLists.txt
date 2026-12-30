@@ -9,11 +9,37 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(DESMIC_NATIVE "Optimize for this machine's CPU" OFF)
+set(DESMIC_ISA "" CACHE STRING "Or for any CPU of this level: x86-64-v2, x86-64-v3 or x86-64-v4")
+option(DESMIC_STANDALONE "Make one file that works without installing anything else" ${WIN32})
 
 find_package(Threads REQUIRED)
-find_package(SDL3 3.2 REQUIRED)
-
 include(FetchContent)
+if(DESMIC_STANDALONE)
+  FetchContent_Declare(SDL3
+    URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz
+    URL_HASH SHA256=60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427
+    EXCLUDE_FROM_ALL SYSTEM)
+  set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+  set(SDL_STATIC ON CACHE BOOL "" FORCE)
+  foreach(unused AUDIO CAMERA GPU HAPTIC JOYSTICK RENDER SENSOR)
+    set(SDL_${unused} OFF CACHE BOOL "" FORCE)
+  endforeach()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_compile_options("SHELL:-include ${CMAKE_SOURCE_DIR}/cmake/older_glibc.h")
+  endif()
+  FetchContent_MakeAvailable(SDL3)
+  if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  else()
+    add_link_options(-static-libgcc -static-libstdc++)
+    if(WIN32)
+      add_link_options(-static)
+    endif()
+  endif()
+else()
+  find_package(SDL3 3.2 REQUIRED)
+endif()
+
 FetchContent_Declare(imgui
   URL https://github.com/ocornut/imgui/archive/refs/tags/v1.93.1.tar.gz)
 FetchContent_MakeAvailable(imgui)
@@ -43,7 +69,7 @@ add_custom_command(OUTPUT ${FONT_HEADER}
   COMMAND embed_font ${imgui_SOURCE_DIR}/misc/fonts/Roboto-Medium.ttf roboto > ${FONT_HEADER}
   DEPENDS embed_font VERBATIM)
 
-add_executable(desmic src/main.cpp src/panel.cpp src/table.cpp src/formula_input.cpp src/settings.cpp src/graph.cpp src/files.cpp src/curve_renderer.cpp ${FONT_HEADER})
+add_executable(desmic WIN32 src/main.cpp src/panel.cpp src/table.cpp src/formula_input.cpp src/settings.cpp src/graph.cpp src/files.cpp src/curve_renderer.cpp ${FONT_HEADER})
 target_include_directories(desmic PRIVATE ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(desmic PRIVATE desmic_core imgui)
 
@@ -54,11 +80,18 @@ add_test(NAME core COMMAND desmic_tests)
 
 foreach(t desmic_core desmic desmic_tests)
   if(MSVC)
-    target_compile_options(${t} PRIVATE /W4)
+    target_compile_options(${t} PRIVATE /W4 /utf-8)
+    if(DESMIC_ISA STREQUAL "x86-64-v3")
+      target_compile_options(${t} PRIVATE /arch:AVX2)
+    elseif(DESMIC_ISA STREQUAL "x86-64-v4")
+      target_compile_options(${t} PRIVATE /arch:AVX512)
+    endif()
   else()
     target_compile_options(${t} PRIVATE -Wall -Wextra $<$<CONFIG:Release>:-O3>)
     if(DESMIC_NATIVE)
       target_compile_options(${t} PRIVATE -march=native)
+    elseif(DESMIC_ISA)
+      target_compile_options(${t} PRIVATE -march=${DESMIC_ISA})
     endif()
   endif()
 endforeach()
