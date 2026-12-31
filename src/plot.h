@@ -1,7 +1,9 @@
 // Turns a compiled curve into line segments and triangles for a given view.
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <numbers>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -21,13 +23,24 @@ struct View {
     double width = 1, height = 1; // pixels
     bool logX = false, logY = false;
     bool operator==(const View&) const = default;
+
+    // World units per pixel, at that position on an axis.
+    double unitsAt(bool isX, double value) const {
+        const double units = isX ? unitsX : unitsY;
+        if (!(isX ? logX : logY)) return units;
+        return std::max(std::fabs(value) * std::numbers::ln10 * units, 1e-300);
+    }
 };
 
 struct Segment {
     float ax, ay, bx, by;
-    float start = 0;  // distance along the curve from its beginning to a, for dashes
-    float dashed = 0; // 1 for the edges of strict inequalities
+    float start = 0; // distance along the curve from its beginning to a, for dashes
+    float kind = 0;  // or one of these:
 };
+inline constexpr float kDashed = 1; // at the edge of a strict inequality
+// The whole rectangle with corners a and b, with a at the lower left. Stands for a curve that goes
+// up and down so quickly that it fills this.
+inline constexpr float kFilled = 2;
 
 struct Vertex {
     float x, y;
@@ -43,6 +56,11 @@ struct Geometry {
     // Where the segments of each line end: first those of the boundaries, then parametric ones.
     std::vector<std::size_t> ends;
     std::vector<Vertex> triangles; // the filled region, three vertices each
+    struct Extent {
+        float x0, y0, x1, y1;
+    };
+    std::vector<Extent> extents; // of each kTogether segments, to find those near a position
+    static constexpr std::size_t kTogether = 128;
 
     // Between pixels and the coordinates that expressions use.
     double worldX(double pixel) const { return fromAxis(originX + pixel * unitsX, logX); }
@@ -59,15 +77,22 @@ inline constexpr double kOverscan = 0.25;
 // with its square at most. At the maximum, equations are evaluated at every pixel.
 inline constexpr int kMaxDetail = 4;
 
-Geometry plot(const Curve& curve, const View& view, int detail = 1);
+// The detail is a whole number, or 1/2 or 1/4 of one for something that's quick to calculate but
+// a bit less accurate.
+Geometry plot(const Curve& curve, const View& view, double detail = 1);
 // Whether what was plotted for one view is enough to show another.
 bool covers(const View& plotted, const View& view);
 
-// Fills in how far each segment is along its run of connected ones.
-void measureRuns(std::vector<Segment>& segments);
+// Fills in how far each segment is along its run of connected ones, within a line.
+void measureRuns(Geometry& geometry);
+// The same for the extents.
+void measureExtents(Geometry& geometry);
 
 struct NearestPoint {
     double x, y;              // world position
+    std::size_t line = 0;     // which one, as in Geometry::ends
+    bool steep = false;       // goes up or down more than sideways
+    bool filled = false;      // it's somewhere in a rectangle that the line fills
     double t = 0, tUnits = 0; // parametric: the parameter, and its change per pixel
 };
 // The closest place to (x, y) on a plotted line, if it's within `pixels`.

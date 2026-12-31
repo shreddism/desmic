@@ -22,6 +22,7 @@ struct Boundary {
     Program function;
     std::optional<Program> domain{}; // Implicit only: drawn where this is >= 0
     bool strict = false;             // excluded from the region it bounds
+    Waves waves{};                   // in YofX and XofY
     bool operator==(const Boundary&) const = default;
 };
 
@@ -30,6 +31,7 @@ struct Parametric {
     Program x, y;
     double from, to;
     double halfTurn; // in the unit for angles; repeating curves are drawn only once
+    bool straight = false; // known to be a line
     bool operator==(const Parametric&) const = default;
 };
 
@@ -84,6 +86,7 @@ struct Analysis {
     std::vector<std::pair<std::string, double>> fitted; // Regression
     double rSquared = 0;
     std::vector<std::vector<double>> columns; // the values in a table
+    bool hasDerivative = false; // that writeDerivatives can replace
 };
 
 struct Column {
@@ -104,6 +107,14 @@ struct Input {
 std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees = false,
                               bool simplify = true);
 std::vector<Analysis> analyze(const std::vector<std::string>& lines);
+
+// A copy of a line in which formulas take the place of derivatives: 2x instead of f'(x). Other
+// definitions keep their names. If the line itself is one, the copy gets a name of its own.
+struct Written {
+    std::string text;
+    std::string error; // why there's none, if it's empty
+};
+Written writeDerivatives(std::span<const Input> lines, std::size_t index, bool degrees = false);
 
 // Lower (0) or upper (1) bound used when none is given.
 const char* defaultBound(const std::string& parameter, int which, bool degrees = false);

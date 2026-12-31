@@ -1,8 +1,13 @@
 #include "plot.h"
 
+#include "parallel.h"
+#include "ranges.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <numbers>
 #include <numeric>
 #include <span>
@@ -12,20 +17,20 @@
 namespace desmic {
 namespace {
 
-struct Rect {
-    double x0, y0, x1, y1;
-};
 struct Vec {
     double x, y;
     bool finite() const { return std::isfinite(x) && std::isfinite(y); }
 };
+struct Rect {
+    double x0, y0, x1, y1;
+    bool contains(Vec p) const { return p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1; }
+};
 double distance(Vec a, Vec b) { return std::hypot(a.x - b.x, a.y - b.y); }
 Vec middle(Vec a, Vec b) { return {0.5 * (a.x + b.x), 0.5 * (a.y + b.y)}; }
+Vec between(Vec a, Vec b, double t) { return {a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)}; }
 
-// Liang-Barsky. Clipping in double precision keeps near-vertical lines through
-// poles from losing their direction when stored as floats. Returns which part of the
-// line is left, as fractions of its length.
-std::optional<std::pair<double, double>> addClipped(std::vector<Segment>& out, const Rect& r, Vec a, Vec b) {
+// Liang-Barsky. Returns which part of the line is left, as fractions of its length.
+std::optional<std::pair<double, double>> clip(const Rect& r, Vec a, Vec b) {
     double t0 = 0, t1 = 1;
     const double dx = b.x - a.x, dy = b.y - a.y;
     for (const auto& [p, q] : {std::pair(-dx, a.x - r.x0), std::pair(dx, r.x1 - a.x),
@@ -39,9 +44,32 @@ std::optional<std::pair<double, double>> addClipped(std::vector<Segment>& out, c
         }
     }
     if (!(t0 <= t1)) return std::nullopt;
-    out.push_back({float(a.x + t0 * dx), float(a.y + t0 * dy), float(a.x + t1 * dx),
-                   float(a.y + t1 * dy)});
     return std::pair(t0, t1);
+}
+
+// Clipping in double precision keeps near-vertical lines through poles from losing their
+// direction when stored as floats.
+std::optional<std::pair<double, double>> addClipped(std::vector<Segment>& out, const Rect& r, Vec a, Vec b) {
+    if (r.contains(a) && r.contains(b)) { // as most are
+        out.push_back({float(a.x), float(a.y), float(b.x), float(b.y)});
+        return std::pair(0.0, 1.0);
+    }
+    const auto part = clip(r, a, b);
+    if (!part) return part;
+    const Vec p = between(a, b, part->first), q = between(a, b, part->second);
+    out.push_back({float(p.x), float(p.y), float(q.x), float(q.y)});
+    return part;
+}
+
+// Programs work on this many values at a time, so dividing them elsewhere would be slower.
+constexpr std::size_t kBlock = 256;
+std::size_t blocksOf(std::size_t n) { return (n + kBlock - 1) / kBlock; }
+
+void evalAll(const Program& f, const double* x, const double* y, double* out, std::size_t n) {
+    parallelFor(blocksOf(n), [&](std::size_t i) {
+        const std::size_t at = i * kBlock;
+        f.eval(x + at, y + at, out + at, std::min(kBlock, n - at));
+    });
 }
 
 // ---------------------------------------------------------------- sampled curves
@@ -55,56 +83,79 @@ struct SamplerOptions {
 // Draws a curve given as a function from a number to a position in pixels,
 // starting from evenly spaced samples and adding more where they're needed.
 // eval(u, p) has to put the positions for all of u into p. Evaluating many at once is much
-// faster, so a group of intervals is refined together, one level after the other.
+// faster, so a group of intervals is refined together, one level after the other. Threads
+// share the work by each taking a part of the curve, with its own copy of eval.
 template <class Eval>
 class CurveSampler {
 public:
+    // Leaves out the intervals that are true in `done`, unless that's empty.
     CurveSampler(Eval eval, const Rect& bounds, SamplerOptions options, Geometry& out,
-                 bool keepParameters)
+                 bool keepParameters, const std::vector<char>& done)
         : eval_(std::move(eval)), bounds_(bounds), options_(options), budget_(options.budget),
-          out_(out), keepParameters_(keepParameters) {}
+          out_(out), keepParameters_(keepParameters), done_(done) {}
 
     void run(const std::vector<double>& u) {
         std::vector<Vec> p(u.size());
         eval_(u, p);
+        // Always the same parts, so that the result doesn't depend on the number of threads.
+        // Usually some need more than their share of the budget, and others less.
+        constexpr std::size_t kParts = 16;
+        SamplerOptions options = options_;
+        options.budget /= 10;
+        std::array<Geometry, kParts> parts;
+        const std::size_t n = u.size() - 1;
+        parallelFor(kParts, [&](std::size_t i) {
+            CurveSampler(eval_, bounds_, options, parts[i], keepParameters_, done_)
+                .drawPart(u, p, i * n / kParts, (i + 1) * n / kParts);
+        });
+        for (const Geometry& g : parts) {
+            out_.segments.insert(out_.segments.end(), g.segments.begin(), g.segments.end());
+            out_.parameters.insert(out_.parameters.end(), g.parameters.begin(), g.parameters.end());
+        }
+    }
+
+private:
+    // The intervals from u[begin] to u[end], whose positions are in p.
+    void drawPart(const std::vector<double>& u, const std::vector<Vec>& p, std::size_t begin,
+                  std::size_t end) {
         // Most intervals are straight at pixel scale; only look closer at the rest.
         auto bent = [&](std::size_t i) {
             if (i == 0 || i + 1 >= p.size()) return false;
-            return !(std::hypot(p[i - 1].x - 2 * p[i].x + p[i + 1].x,
-                                p[i - 1].y - 2 * p[i].y + p[i + 1].y) < 0.5);
+            const double dx = p[i - 1].x - 2 * p[i].x + p[i + 1].x;
+            const double dy = p[i - 1].y - 2 * p[i].y + p[i + 1].y;
+            return !(dx * dx + dy * dy < 0.25);
         };
         std::vector<std::size_t> refined; // intervals that the first pieces are from
-        std::size_t drawn = 0;
-        auto drawUntil = [&](std::size_t end) {
+        std::size_t drawn = begin;
+        auto drawUntil = [&](std::size_t last) {
             refine();
             std::size_t next = 0;
-            for (; drawn < end; ++drawn) {
+            for (; drawn < last; ++drawn) {
                 if (next < refined.size() && refined[next] == drawn)
                     drawPieces(int(next++));
-                else if (p[drawn].finite() && p[drawn + 1].finite())
+                else if (p[drawn].finite() && p[drawn + 1].finite() && !isDone(drawn))
                     line(u[drawn], p[drawn], u[drawn + 1], p[drawn + 1]);
             }
             refined.clear();
             pieces_.clear();
         };
-        bool bent0 = false;
-        for (std::size_t i = 0; i + 1 < p.size(); ++i) {
+        bool bent0 = bent(begin);
+        for (std::size_t i = begin; i < end; ++i) {
             const bool ok0 = p[i].finite(), ok1 = p[i + 1].finite(), bent1 = bent(i + 1);
-            if (ok0 != ok1 || (ok0 && (bent0 || bent1))) {
+            if (!isDone(i) && (ok0 != ok1 || (ok0 && (bent0 || bent1)))) {
                 refined.push_back(i);
                 pieces_.push_back({u[i], u[i + 1], p[i], p[i + 1]});
                 if (refined.size() == kGroup) drawUntil(i + 1);
             } else if (refined.empty()) {
                 // Nothing before this is waiting, so it can be drawn right away.
-                if (ok0) line(u[i], p[i], u[i + 1], p[i + 1]);
+                if (ok0 && !isDone(i)) line(u[i], p[i], u[i + 1], p[i + 1]);
                 drawn = i + 1;
             }
             bent0 = bent1;
         }
-        drawUntil(p.size() - 1);
+        drawUntil(end);
     }
 
-private:
     // Intervals refined together. Up to here, more is faster; beyond, their pieces no longer
     // fit into the cache.
     static constexpr std::size_t kGroup = 32;
@@ -120,6 +171,8 @@ private:
         int next = -1;
         bool shown = true;
     };
+
+    bool isDone(std::size_t interval) const { return !done_.empty() && done_[interval]; }
 
     void line(double u0, Vec p0, double u1, Vec p1) {
         const auto part = addClipped(out_.segments, bounds_, p0, p1);
@@ -261,6 +314,7 @@ private:
     int budget_;
     Geometry& out_;
     bool keepParameters_;
+    const std::vector<char>& done_;
 
     std::vector<Piece> pieces_;
     std::vector<int> pending_, divided_, edges_, jumps_;
@@ -269,25 +323,138 @@ private:
     std::vector<Vec> found_;
 };
 
-// y = f(x), or x = f(y) if `swapped`.
-void plotFunction(const Program& f, bool swapped, Geometry& g, const Rect& bounds, int detail) {
-    const double lo = std::floor(swapped ? bounds.y0 : bounds.x0);
+// Where the phase of a sine goes through a whole period within one of the intervals between
+// samples, a curve reaches everything between its lowest and highest value there. So rather than
+// following it up and down, this draws rectangles. Returns which intervals are done that way.
+template <class Eval>
+std::vector<char> drawBands(const Boundary& b, const Eval& eval, const std::vector<double>& samples,
+                            const Rect& bounds, Geometry& g) {
+    const bool swapped = b.type == Boundary::XofY;
+    const std::size_t n = samples.size() - 1;
+    std::vector<double> in(n + 1), values(n + 1);
+    for (std::size_t i = 0; i <= n; ++i)
+        in[i] = swapped ? g.worldY(samples[i]) : g.worldX(samples[i]);
+    struct Interval {
+        double phase = 0, change = 0; // of the fastest sine: at the beginning, and until the end
+        int fast = 0;                 // how many of them change noticeably
+    };
+    std::vector<Interval> intervals(n);
+    for (const Program& p : b.waves.phases) {
+        evalAll(p, in.data(), in.data(), values.data(), n + 1);
+        for (std::size_t i = 0; i < n; ++i) {
+            const double change = values[i + 1] - values[i];
+            Interval& interval = intervals[i];
+            interval.fast += !(std::fabs(change) < 0.5);
+            if (!(std::fabs(change) <= std::fabs(interval.change)))
+                interval.phase = values[i], interval.change = change;
+        }
+    }
+    constexpr double kTurn = 2 * std::numbers::pi;
+    auto isDense = [&](std::size_t i) {
+        return std::fabs(intervals[i].change) >= kTurn && std::isfinite(intervals[i].change);
+    };
+    std::vector<std::size_t> dense;
+    for (std::size_t i = 0; i < n; ++i)
+        if (isDense(i)) dense.push_back(i);
+    if (dense.empty()) return {};
+    for (const Program& p : b.waves.divisors) {
+        evalAll(p, in.data(), in.data(), values.data(), n + 1);
+        std::erase_if(dense, [&](std::size_t i) { return !(values[i] * values[i + 1] > 0); });
+    }
+
+    // Multiples of a sixteenth of a turn have the extremes of sin(x), sin(x)cos(x) and so on, so
+    // these find them exactly. If they grow or shrink meanwhile, the first and last turn have the
+    // largest. With several sines, it takes many samples to come across all combinations, and an
+    // uneven distance so that they don't fall in step.
+    auto samplesIn = [&](std::size_t i) { return intervals[i].fast > 1 ? 256 : 32; };
+    std::vector<std::pair<double, double>> range(dense.size());
+    constexpr std::size_t kTogether = 16;
+    parallelFor((dense.size() + kTogether - 1) / kTogether, [&](std::size_t block) {
+        Eval evalHere = eval;
+        std::vector<double> u;
+        std::vector<Vec> p;
+        const std::size_t first = block * kTogether;
+        const std::size_t last = std::min(first + kTogether, dense.size());
+        for (std::size_t k = first; k < last; ++k) {
+            const Interval& interval = intervals[dense[k]];
+            const double start = samples[dense[k]], length = samples[dense[k] + 1] - start;
+            const double turn = kTurn / std::fabs(interval.change); // as a part of the interval
+            const int count = samplesIn(dense[k]);
+            const bool rising = interval.change > 0;
+            for (int s = 0; s < count; ++s) {
+                double at;
+                if (interval.fast > 1) {
+                    at = (s + std::fmod(s * std::numbers::phi, 1.0)) / count;
+                } else {
+                    // How far it is to this phase, going into the interval from one of its ends
+                    const bool fromEnd = s >= 16;
+                    const double end = interval.phase + (fromEnd ? interval.change : 0);
+                    const double ahead = (s % 16) * (kTurn / 16) - end;
+                    const double way = std::fmod(rising != fromEnd ? ahead : -ahead, kTurn);
+                    at = (way < 0 ? way + kTurn : way) / kTurn * turn;
+                    if (fromEnd) at = 1 - at;
+                }
+                u.push_back(start + at * length);
+            }
+        }
+        p.resize(u.size());
+        evalHere(u, p);
+        const Vec* next = p.data();
+        for (std::size_t k = first; k < last; ++k) {
+            double low = 1e300, high = -1e300;
+            for (int s = samplesIn(dense[k]); s > 0; --s, ++next) {
+                const double value = swapped ? next->x : next->y;
+                if (std::isnan(value)) low = kNaN; // and it stays that way
+                low = value < low ? value : low, high = value > high ? value : high;
+            }
+            range[k] = {low, high};
+        }
+    });
+
+    // Neighbors that look the same become a single rectangle.
+    const double least = swapped ? bounds.x0 : bounds.y0, most = swapped ? bounds.x1 : bounds.y1;
+    auto isSame = [](double a, double b) { return std::fabs(a - b) < 0.05; };
+    std::vector<char> done(n);
+    for (std::size_t k = 0, next; k < dense.size(); k = next) {
+        const auto [low, high] = range[k];
+        next = k + 1;
+        if (std::isnan(low)) continue; // it isn't defined everywhere
+        while (next < dense.size() && dense[next] == dense[next - 1] + 1 &&
+               isSame(range[next].first, low) && isSame(range[next].second, high))
+            ++next;
+        for (std::size_t i = dense[k]; i <= dense[next - 1]; ++i) done[i] = true;
+        const float from = float(samples[dense[k]]), to = float(samples[dense[next - 1] + 1]);
+        const float a = float(std::max(low, least)), z = float(std::min(high, most));
+        if (a > z) continue;
+        g.segments.push_back(swapped ? Segment{a, from, z, to, 0, kFilled}
+                                     : Segment{from, a, to, z, 0, kFilled});
+    }
+    return done;
+}
+
+// y = f(x), or x = f(y)
+void plotFunction(const Boundary& b, Geometry& g, const Rect& bounds, double detail) {
+    const Program& f = b.function;
+    const bool swapped = b.type == Boundary::XofY;
+    const double step = std::max(1.0, 1 / detail); // more detail is only for what's between
+    const double lo = std::floor((swapped ? bounds.y0 : bounds.x0) / step) * step;
     const double hi = std::ceil(swapped ? bounds.y1 : bounds.x1);
     auto position = [&](double u, double value) {
         return swapped ? Vec{g.pixelX(value), u} : Vec{u, g.pixelY(value)};
     };
     auto input = [&](double u) { return swapped ? g.worldY(u) : g.worldX(u); };
-    std::vector<double> samples(static_cast<std::size_t>(hi - lo) + 1), in, values;
-    for (std::size_t i = 0; i < samples.size(); ++i) samples[i] = lo + double(i);
-    CurveSampler(
-        [&](const std::vector<double>& u, std::vector<Vec>& p) {
-            in.resize(u.size()), values.resize(u.size());
-            for (std::size_t i = 0; i < u.size(); ++i) in[i] = input(u[i]);
-            f.eval(in.data(), in.data(), values.data(), u.size());
-            for (std::size_t i = 0; i < u.size(); ++i) p[i] = position(u[i], values[i]);
-        },
-        bounds, {7, 0, 300000 * detail * detail}, g, false)
-        .run(samples);
+    std::vector<double> samples(static_cast<std::size_t>(std::ceil((hi - lo) / step)) + 1);
+    for (std::size_t i = 0; i < samples.size(); ++i) samples[i] = lo + double(i) * step;
+    auto eval = [&, in = std::vector<double>(), values = std::vector<double>()](
+                    const std::vector<double>& u, std::vector<Vec>& p) mutable {
+        in.resize(u.size()), values.resize(u.size());
+        for (std::size_t i = 0; i < u.size(); ++i) in[i] = input(u[i]);
+        evalAll(f, in.data(), in.data(), values.data(), u.size());
+        for (std::size_t i = 0; i < u.size(); ++i) p[i] = position(u[i], values[i]);
+    };
+    std::vector<char> done;
+    if (!b.waves.phases.empty()) done = drawBands(b, eval, samples, bounds, g);
+    CurveSampler(eval, bounds, {7, 0, int(300000 * detail * detail)}, g, false, done).run(samples);
 }
 
 // Many curves repeat, like r = cos(3θ) after half a turn. Drawing them once saves
@@ -317,21 +484,42 @@ double withoutRepeats(const Parametric& c) {
     return c.to;
 }
 
-void plotParametric(const Parametric& c, Geometry& g, const Rect& bounds, int detail) {
+void plotLine(const Parametric& c, Geometry& g, const Rect& bounds) {
+    auto at = [&](double t) { return Vec{g.pixelX(c.x(t, t)), g.pixelY(c.y(t, t))}; };
+    const Vec a = at(c.from), b = at(c.to);
+    if (!a.finite() || !b.finite()) return;
+    const auto part = clip(bounds, a, b);
+    if (!part) return;
+    // A single segment would do for drawing it, but `intersections` needs short ones.
+    const auto [first, last] = *part;
+    const int n = int(std::ceil(std::clamp((last - first) * distance(a, b) / 4, 1.0, 1e4)));
+    auto place = [&](int i) { return first + (last - first) * i / n; };
+    for (int i = 0; i < n; ++i) {
+        const double s = place(i), e = place(i + 1);
+        const Vec p = between(a, b, s), q = between(a, b, e);
+        g.segments.push_back({float(p.x), float(p.y), float(q.x), float(q.y)});
+        g.parameters.emplace_back(c.from + s * (c.to - c.from), c.from + e * (c.to - c.from));
+    }
+}
+
+void plotParametric(const Parametric& c, Geometry& g, const Rect& bounds, double detail) {
+    if (c.straight && !g.logX && !g.logY) return plotLine(c, g, bounds);
     const double to = withoutRepeats(c);
     // Not a round number, so samples don't fall in step with periodic curves.
-    const std::size_t n = std::size_t(std::clamp((to - c.from) * 10, 1021.0, 20011.0)) + 1;
-    std::vector<double> samples(n), x, y;
+    const std::size_t n = std::size_t(std::clamp((to - c.from) * 10, 1021.0, 20011.0) *
+                                      std::min(1.0, detail)) + 1;
+    std::vector<double> samples(n);
     for (std::size_t i = 0; i < n; ++i)
         samples[i] = i + 1 == n ? to : c.from + (to - c.from) * double(i) / double(n - 1);
     CurveSampler(
-        [&](const std::vector<double>& t, std::vector<Vec>& p) {
+        [&, x = std::vector<double>(), y = std::vector<double>()](
+            const std::vector<double>& t, std::vector<Vec>& p) mutable {
             x.resize(t.size()), y.resize(t.size());
-            c.x.eval(t.data(), t.data(), x.data(), t.size());
-            c.y.eval(t.data(), t.data(), y.data(), t.size());
+            evalAll(c.x, t.data(), t.data(), x.data(), t.size());
+            evalAll(c.y, t.data(), t.data(), y.data(), t.size());
             for (std::size_t i = 0; i < t.size(); ++i) p[i] = {g.pixelX(x[i]), g.pixelY(y[i])};
         },
-        bounds, {12, 3, 200000 * detail * detail}, g, true)
+        bounds, {12, 3, int(200000 * detail * detail)}, g, true, {})
         .run(samples);
 }
 
@@ -354,54 +542,230 @@ struct Cell {
     int hit[4];     // crossed edges, where edge k joins corners k and k + 1, or -1
 };
 
+// Samples in a row and in a column of a tile, at least. The largest have 8 times as many.
+constexpr int kTile = 8;
+
+// What's in the tiles of a grid: only values below 0, only others, or possibly both.
+enum class Tile : char { Outside, Inside, Mixed };
+
+// Mostly, a range for all values in a tile is enough to tell. That's calculated for large tiles
+// first, and then for the parts of those where it isn't enough.
+std::vector<Tile> classify(const Program& f, const std::vector<double>& xs,
+                           const std::vector<double>& ys, int across, int down) {
+    std::vector<Tile> tiles(std::size_t(across) * std::size_t(down), Tile::Mixed);
+    if (!f.hasRange) return tiles;
+    struct Square {
+        int x, y; // in tiles
+    };
+    std::vector<Square> squares, smaller;
+    for (int y = 0; y < down; y += 8)
+        for (int x = 0; x < across; x += 8) squares.push_back({x, y});
+    for (int size = 8; size > 0 && !squares.empty() && !stopped(); size /= 2) {
+        constexpr std::size_t kTogether = 64;
+        std::vector<Range> found(squares.size());
+        parallelFor((squares.size() + kTogether - 1) / kTogether, [&](std::size_t i) {
+            const std::size_t first = i * kTogether, n = std::min(kTogether, squares.size() - first);
+            // Including the samples around it, so that nothing changes on the way there either.
+            auto range = [&](const std::vector<double>& at, int tile) {
+                const int from = std::max(tile * kTile - 1, 0);
+                const int to = std::min((tile + size) * kTile, int(at.size()) - 1);
+                return Range{at[std::size_t(from)], at[std::size_t(to)]};
+            };
+            Range x[kTogether], y[kTogether];
+            for (std::size_t k = 0; k < n; ++k)
+                x[k] = range(xs, squares[first + k].x), y[k] = range(ys, squares[first + k].y);
+            rangesOf(f, x, y, &found[first], n);
+        });
+        smaller.clear();
+        for (std::size_t i = 0; i < squares.size(); ++i) {
+            const auto [x, y] = squares[i];
+            if (found[i].low >= 0 || found[i].high < 0) {
+                const Tile tile = found[i].low >= 0 ? Tile::Inside : Tile::Outside;
+                for (int row = y; row < std::min(y + size, down); ++row)
+                    std::fill_n(&tiles[std::size_t(row) * std::size_t(across) + std::size_t(x)],
+                                std::min(size, across - x), tile);
+                continue;
+            }
+            const int half = size / 2;
+            for (const auto& [right, up] : {std::pair(0, 0), {half, 0}, {0, half}, {half, half}})
+                if (half > 0 && x + right < across && y + up < down)
+                    smaller.push_back({x + right, y + up});
+        }
+        std::swap(squares, smaller);
+    }
+    return tiles;
+}
+
+// Neighboring tiles of a kind in the same row
+struct Run {
+    int begin, end; // samples
+    Tile tile;
+};
+
 // Evaluates f over the view and calls visit(cell) for each cell, row by row, then
 // endRow() after each row. Crossings are left at whole edges, to be located later.
-template <class Visit, class EndRow>
+// Cells without any mostly come in groups, for which it calls visitSame(first, last, y, inside)
+// instead, with the left sides of the first and last one.
+template <class Visit, class VisitSame, class EndRow>
 std::vector<Edge> march(const Program& f, const Geometry& g, const Rect& bounds, double cell,
-                        Visit visit, EndRow endRow) {
+                        Visit visit, VisitSame visitSame, EndRow endRow) {
     // The odd offset keeps lines like x = 0 from running exactly along the grid.
     const double startX = bounds.x0 - 0.382 * cell, startY = bounds.y0 - 0.417 * cell;
     const int nx = int((bounds.x1 - startX) / cell) + 2;
     const int ny = int((bounds.y1 - startY) / cell) + 2;
 
-    std::vector<double> px(nx), worldX(nx), worldY(nx), row(nx), next(nx);
+    constexpr int kAhead = 128; // rows evaluated together
+    static_assert(kAhead % kTile == 0);
+    const std::size_t width = std::size_t(nx);
+    std::vector<double> px(nx), worldX(nx), worldY(ny);
     for (int i = 0; i < nx; ++i) {
         px[i] = startX + i * cell;
         worldX[i] = g.worldX(px[i]);
     }
-    auto evalRow = [&](int j, std::vector<double>& out) {
-        std::fill(worldY.begin(), worldY.end(), g.worldY(startY + j * cell));
-        f.eval(worldX.data(), worldY.data(), out.data(), nx);
+    for (int j = 0; j < ny; ++j) worldY[j] = g.worldY(startY + j * cell);
+
+    const int across = (nx + kTile - 1) / kTile, down = (ny + kTile - 1) / kTile;
+    const std::vector<Tile> tiles = classify(f, worldX, worldY, across, down);
+    std::vector<Run> runs;
+    std::vector<std::size_t> firstRun; // of each row of tiles
+    for (int y = 0; y < down; ++y) {
+        firstRun.push_back(runs.size());
+        for (int x = 0; x < across; ++x) {
+            const Tile tile = tiles[std::size_t(y) * std::size_t(across) + std::size_t(x)];
+            const int end = std::min((x + 1) * kTile, nx);
+            if (x > 0 && runs.back().tile == tile) runs.back().end = end;
+            else runs.push_back({x * kTile, end, tile});
+        }
+    }
+    firstRun.push_back(runs.size());
+    auto runsAt = [&](int row) {
+        const std::size_t first = firstRun[std::size_t(row / kTile)];
+        return std::span(runs).subspan(first, firstRun[std::size_t(row / kTile) + 1] - first);
+    };
+
+    // The first row is the last one from before. There are only values in mixed tiles.
+    std::vector<double> values(width * (kAhead + 1));
+    std::vector<char> inside(width * (kAhead + 1));
+    auto evaluate = [&](int firstRow, int count) { // into the rows after the first
+        std::copy_n(&values[width * kAhead], width, values.begin());
+        std::copy_n(&inside[width * kAhead], width, inside.begin());
+        // Without ranges, there's no row that needs less work, and values can take long.
+        const int together = f.hasRange ? kTile : 1;
+        parallelFor(std::size_t((count + together - 1) / together), [&](std::size_t part) {
+            const int row = int(part) * together, rows = std::min(together, count - row);
+            // Programs take many values at a time, so those of several runs are evaluated together.
+            struct Stretch {
+                std::size_t at;
+                int length;
+            };
+            Stretch stretches[kBlock];
+            double x[kBlock], y[kBlock], out[kBlock];
+            std::size_t used = 0;
+            int n = 0;
+            auto flush = [&] {
+                f.eval(x, y, out, std::size_t(n));
+                const double* next = out;
+                for (const Stretch& s : std::span(stretches, used))
+                    for (std::size_t i = s.at; i < s.at + std::size_t(s.length); ++i)
+                        values[i] = *next, inside[i] = *next++ >= 0;
+                used = 0, n = 0;
+            };
+            for (const Run& run : runsAt(firstRow + row)) {
+                for (int k = 0; k < rows; ++k) {
+                    const std::size_t start = std::size_t(row + k + 1) * width;
+                    if (run.tile != Tile::Mixed) {
+                        std::fill(&inside[start] + run.begin, &inside[start] + run.end,
+                                  run.tile == Tile::Inside);
+                        continue;
+                    }
+                    for (int i = run.begin, length; i < run.end; i += length) {
+                        length = std::min(run.end - i, int(kBlock) - n);
+                        stretches[used++] = {start + std::size_t(i), length};
+                        std::copy_n(&worldX[std::size_t(i)], length, x + n);
+                        std::fill_n(y + n, length, worldY[std::size_t(firstRow + row + k)]);
+                        if ((n += length) == int(kBlock)) flush();
+                    }
+                }
+            }
+            if (n > 0) flush();
+        });
+    };
+    // Whether samples i to i + 8 of a row are all the same.
+    auto same = [&](const char* row, int i) {
+        std::uint64_t eight;
+        std::memcpy(&eight, row + i, 8);
+        return eight == (row[i] ? 0x0101010101010101u : 0u) && row[i + 8] == row[i];
     };
 
     std::vector<Edge> edges;
     std::vector<int> below(nx, -1), above(nx, -1);
+    // Of an edge whose ends aren't both inside or outside
     auto crossing = [&](Vec a, double fa, Vec b, double fb) {
-        if ((fa >= 0) == (fb >= 0) || !std::isfinite(fa) || !std::isfinite(fb)) return -1;
+        if (!std::isfinite(fa) || !std::isfinite(fb)) return -1;
         edges.push_back({a, b, fa, fb});
         return int(edges.size()) - 1;
     };
+    auto alongRow = [&](int j, const double* row, const char* in, std::vector<int>& out) {
+        const double y = startY + j * cell;
+        std::fill(out.begin(), out.end(), -1);
+        for (const Run& run : runsAt(j)) {
+            if (run.tile != Tile::Mixed) continue;
+            for (int i = run.begin; i < std::min(run.end, nx - 1);) {
+                if (i + 8 < nx && same(in, i)) {
+                    i += 8;
+                    continue;
+                }
+                if (in[i] != in[i + 1]) out[i] = crossing({px[i], y}, row[i], {px[i + 1], y}, row[i + 1]);
+                ++i;
+            }
+        }
+    };
 
-    evalRow(0, row);
-    for (int i = 0; i + 1 < nx; ++i)
-        below[i] = crossing({px[i], startY}, row[i], {px[i + 1], startY}, row[i + 1]);
-    for (int j = 0; j + 1 < ny; ++j) {
-        const double y0 = startY + j * cell, y1 = y0 + cell;
-        evalRow(j + 1, next);
-        for (int i = 0; i + 1 < nx; ++i)
-            above[i] = crossing({px[i], y1}, next[i], {px[i + 1], y1}, next[i + 1]);
-        int left = crossing({px[0], y0}, row[0], {px[0], y1}, next[0]);
-        for (int i = 0; i + 1 < nx; ++i) {
-            const int right =
-                crossing({px[i + 1], y0}, row[i + 1], {px[i + 1], y1}, next[i + 1]);
-            visit(Cell{px[i], y0, cell,
-                       {row[i] >= 0, row[i + 1] >= 0, next[i + 1] >= 0, next[i] >= 0},
-                       {below[i], right, above[i], left}});
-            left = right;
+    for (int j = -1; j + 1 < ny && !stopped(); ++j) { // the cells above row j
+        const std::size_t at = std::size_t((j + 1) % kAhead);
+        if (at == 0) evaluate(j + 1, std::min(kAhead, ny - j - 1));
+        const double *row = &values[at * width], *next = row + width;
+        const char *in = &inside[at * width], *inNext = in + width;
+        const double y0 = startY + j * cell, y1 = startY + (j + 1) * cell;
+        std::swap(below, above);
+        alongRow(j + 1, next, inNext, above);
+        if (j < 0) continue;
+        auto upward = [&](int i) { // from this row to the next
+            if (in[i] == inNext[i]) return -1;
+            return crossing({px[i], y0}, row[i], {px[i], y1}, next[i]);
+        };
+        int left = -1;
+        for (const Run& run : runsAt(j)) {
+            const int last = std::min(run.end, nx - 1);
+            if (run.begin >= last) continue;
+            // As the tile includes its surroundings, none of its cells has a crossing.
+            if (run.tile != Tile::Mixed) {
+                visitSame(px[run.begin], px[last - 1], y0, run.tile == Tile::Inside);
+                left = -1;
+                continue;
+            }
+            if (run.begin == 0) left = upward(0);
+            for (int i = run.begin; i < last;) {
+                int end = i;
+                while (end < last && end + 8 < nx && in[end] == inNext[end] && same(in, end) &&
+                       same(inNext, end))
+                    end += 8;
+                end = std::min(end, last);
+                if (end > i) {
+                    visitSame(px[i], px[end - 1], y0, bool(in[i]));
+                    left = -1;
+                    i = end;
+                    continue;
+                }
+                const int right = upward(i + 1);
+                visit(Cell{px[i], y0, cell,
+                           {bool(in[i]), bool(in[i + 1]), bool(inNext[i + 1]), bool(inNext[i])},
+                           {below[i], right, above[i], left}});
+                left = right;
+                ++i;
+            }
         }
         endRow();
-        std::swap(row, next);
-        std::swap(below, above);
     }
     return edges;
 }
@@ -414,32 +778,33 @@ bool insideCenter(const Program& f, const Geometry& g, const Cell& c) {
 
 // Narrows each edge down to where the sign changes.
 void locate(const Program& f, const Geometry& g, std::vector<Edge>& edges) {
-    const std::size_t n = edges.size();
-    std::vector<double> x(n), y(n), value(n);
-    for (int pass = 0; pass < 8; ++pass) {
-        for (std::size_t i = 0; i < n; ++i) {
-            const Vec m = middle(edges[i].a, edges[i].b);
-            x[i] = g.worldX(m.x);
-            y[i] = g.worldY(m.y);
-        }
-        f.eval(x.data(), y.data(), value.data(), n);
-        for (std::size_t i = 0; i < n; ++i) {
-            Edge& e = edges[i];
-            const Vec m = middle(e.a, e.b);
-            if ((value[i] >= 0) == (e.fa >= 0)) {
-                e.a = m;
-                e.fa = value[i];
-            } else {
-                e.b = m;
-                e.fb = value[i];
+    parallelFor(blocksOf(edges.size()), [&](std::size_t block) {
+        const std::size_t first = block * kBlock, n = std::min(kBlock, edges.size() - first);
+        double x[kBlock], y[kBlock], value[kBlock];
+        for (int pass = 0; pass < 8; ++pass) {
+            for (std::size_t i = 0; i < n; ++i) {
+                const Vec m = middle(edges[first + i].a, edges[first + i].b);
+                x[i] = g.worldX(m.x);
+                y[i] = g.worldY(m.y);
+            }
+            f.eval(x, y, value, n);
+            for (std::size_t i = 0; i < n; ++i) {
+                Edge& e = edges[first + i];
+                const Vec m = middle(e.a, e.b);
+                // Which half it is can't be predicted, so this has no branches.
+                const bool second = (value[i] >= 0) == (e.fa >= 0);
+                e = {{second ? m.x : e.a.x, second ? m.y : e.a.y},
+                     {second ? e.b.x : m.x, second ? e.b.y : m.y},
+                     second ? value[i] : e.fa,
+                     second ? e.fb : value[i]};
             }
         }
-    }
+    });
 }
 
 // f(x, y) = 0, drawn where domain >= 0.
 void plotImplicit(const Program& f, const std::optional<Program>& domain, Geometry& g,
-                  const Rect& bounds, int detail) {
+                  const Rect& bounds, double detail) {
     std::vector<std::pair<int, int>> links;
     auto edges = march(
         f, g, bounds, kCell / detail,
@@ -455,7 +820,7 @@ void plotImplicit(const Program& f, const std::optional<Program>& domain, Geomet
                 links.emplace_back(hit[joined ? 2 : 1], hit[joined ? 3 : 2]);
             }
         },
-        [] {});
+        [](double, double, double, bool) {}, [] {});
 
     const std::size_t n = edges.size();
     std::vector<double> jump(n);
@@ -525,7 +890,7 @@ void plotImplicit(const Program& f, const std::optional<Program>& domain, Geomet
 }
 
 // Fills the area where f >= 0. f must be defined everywhere.
-void plotRegion(const Program& f, Geometry& g, const Rect& bounds, int detail) {
+void plotRegion(const Program& f, Geometry& g, const Rect& bounds, double detail) {
     std::vector<std::pair<std::size_t, int>> onEdges; // vertices still to be placed
     auto addCorner = [&](double x, double y) { g.triangles.push_back({float(x), float(y)}); };
 
@@ -538,15 +903,16 @@ void plotRegion(const Program& f, Geometry& g, const Rect& bounds, int detail) {
         addCorner(runStart, runY), addCorner(runEnd, runTop), addCorner(runStart, runTop);
     };
 
+    const double cell = kCell / detail;
+    auto extendRun = [&](double first, double last, double y) {
+        if (!running) runStart = first, runY = y, runTop = y + cell, running = true;
+        runEnd = last + cell;
+    };
     auto edges = march(
-        f, g, bounds, kCell / detail,
+        f, g, bounds, cell,
         [&](const Cell& c) {
             const int count = c.inside[0] + c.inside[1] + c.inside[2] + c.inside[3];
-            if (count == 4) {
-                if (!running) runStart = c.x, runY = c.y, runTop = c.y + c.size, running = true;
-                runEnd = c.x + c.size;
-                return;
-            }
+            if (count == 4) return extendRun(c.x, c.x, c.y);
             endRun();
             if (count == 0) return;
             const Vec corners[4] = {{c.x, c.y}, {c.x + c.size, c.y}, {c.x + c.size, c.y + c.size},
@@ -574,6 +940,9 @@ void plotRegion(const Program& f, Geometry& g, const Rect& bounds, int detail) {
             }
             for (int k = 1; k + 1 < size; ++k) add(polygon[0]), add(polygon[k]), add(polygon[k + 1]);
         },
+        [&](double first, double last, double y, bool inside) {
+            inside ? extendRun(first, last, y) : endRun();
+        },
         endRun);
 
     locate(f, g, edges);
@@ -585,15 +954,34 @@ void plotRegion(const Program& f, Geometry& g, const Rect& bounds, int detail) {
 
 } // namespace
 
-void measureRuns(std::vector<Segment>& segments) {
-    for (std::size_t i = 1; i < segments.size(); ++i) {
-        const Segment& p = segments[i - 1];
-        Segment& s = segments[i];
-        if (s.ax == p.bx && s.ay == p.by) s.start = p.start + std::hypot(p.bx - p.ax, p.by - p.ay);
+void measureRuns(Geometry& g) {
+    std::size_t first = 0;
+    for (const std::size_t end : g.ends) {
+        for (std::size_t i = first + 1; i < end; ++i) {
+            const Segment& p = g.segments[i - 1];
+            Segment& s = g.segments[i];
+            if (s.ax != p.bx || s.ay != p.by) continue;
+            const float dx = p.bx - p.ax, dy = p.by - p.ay;
+            s.start = p.start + std::sqrt(dx * dx + dy * dy);
+        }
+        first = end;
     }
 }
 
-Geometry plot(const Curve& curve, const View& view, int detail) {
+void measureExtents(Geometry& g) {
+    const std::span<const Segment> all(g.segments);
+    g.extents.clear();
+    for (std::size_t i = 0; i < all.size(); i += Geometry::kTogether) {
+        Geometry::Extent e{all[i].ax, all[i].ay, all[i].ax, all[i].ay};
+        for (const Segment& s : all.subspan(i, std::min(Geometry::kTogether, all.size() - i))) {
+            e.x0 = std::min({e.x0, s.ax, s.bx}), e.x1 = std::max({e.x1, s.ax, s.bx});
+            e.y0 = std::min({e.y0, s.ay, s.by}), e.y1 = std::max({e.y1, s.ay, s.by});
+        }
+        g.extents.push_back(e);
+    }
+}
+
+Geometry plot(const Curve& curve, const View& view, double detail) {
     Geometry g;
     g.unitsX = view.unitsX;
     g.unitsY = view.unitsY;
@@ -610,19 +998,39 @@ Geometry plot(const Curve& curve, const View& view, int detail) {
     auto down = [](double v) { return std::floor(v / kCell) * kCell; };
     const Rect bounds{down(cx - hw), down(cy - hh), cx + hw, cy + hh};
 
-    for (const Program& region : curve.regions) plotRegion(region, g, bounds, detail);
-    for (const Boundary& b : curve.boundaries) {
-        const std::size_t first = g.segments.size();
-        if (b.type == Boundary::Implicit) plotImplicit(b.function, b.domain, g, bounds, detail);
-        else plotFunction(b.function, b.type == Boundary::XofY, g, bounds, detail);
-        for (std::size_t i = first; i < g.segments.size(); ++i) g.segments[i].dashed = b.strict;
-        g.ends.push_back(g.segments.size());
+    // One for each region and line, as they can be plotted at the same time
+    const std::size_t regions = curve.regions.size(), boundaries = curve.boundaries.size();
+    std::vector<Geometry> parts(regions + boundaries + curve.parametric.size(), g);
+    parallelFor(parts.size(), [&](std::size_t i) {
+        Geometry& part = parts[i];
+        if (i < regions) return plotRegion(curve.regions[i], part, bounds, detail);
+        if (i < regions + boundaries) {
+            const Boundary& b = curve.boundaries[i - regions];
+            if (b.type == Boundary::Implicit) plotImplicit(b.function, b.domain, part, bounds, detail);
+            else plotFunction(b, part, bounds, detail);
+            for (Segment& s : part.segments)
+                if (b.strict && s.kind != kFilled) s.kind = kDashed;
+        } else {
+            plotParametric(curve.parametric[i - regions - boundaries], part, bounds, detail);
+        }
+        part.ends = {part.segments.size()};
+        measureRuns(part);
+    });
+    if (parts.size() == 1) {
+        g = std::move(parts[0]);
+    } else {
+        auto append = [](auto& to, const auto& from) { to.insert(to.end(), from.begin(), from.end()); };
+        std::size_t segments = 0;
+        for (const Geometry& part : parts) segments += part.segments.size();
+        g.segments.reserve(segments);
+        for (const Geometry& part : parts) {
+            append(g.triangles, part.triangles);
+            append(g.segments, part.segments);
+            append(g.parameters, part.parameters);
+            if (!part.ends.empty()) g.ends.push_back(g.segments.size());
+        }
     }
-    for (const Parametric& p : curve.parametric) {
-        plotParametric(p, g, bounds, detail);
-        g.ends.push_back(g.segments.size());
-    }
-    measureRuns(g.segments);
+    measureExtents(g);
     return g;
 }
 
@@ -639,21 +1047,36 @@ bool covers(const View& plotted, const View& view) {
 
 std::optional<NearestPoint> nearestOnLine(const Geometry& g, double x, double y, double pixels) {
     const float px = float(g.pixelX(x)), py = float(g.pixelY(y));
-    float best = float(pixels * pixels), along = 0;
+    float best = float(pixels * pixels), along = 0, nx = 0, ny = 0;
     const Segment* nearest = nullptr;
-    for (const Segment& s : g.segments) {
+    for (std::size_t i = 0; i < g.segments.size(); ++i) {
+        if (i % Geometry::kTogether == 0) {
+            const Geometry::Extent& e = g.extents[i / Geometry::kTogether];
+            const float x = std::clamp(px, e.x0, e.x1) - px, y = std::clamp(py, e.y0, e.y1) - py;
+            if (x * x + y * y >= best) {
+                i += Geometry::kTogether - 1;
+                continue;
+            }
+        }
+        const Segment& s = g.segments[i];
         const float dx = s.bx - s.ax, dy = s.by - s.ay, length = dx * dx + dy * dy;
         const float t =
             length > 0 ? std::clamp(((px - s.ax) * dx + (py - s.ay) * dy) / length, 0.f, 1.f) : 0;
-        const float nx = s.ax + t * dx, ny = s.ay + t * dy;
-        const float d = (nx - px) * (nx - px) + (ny - py) * (ny - py);
-        if (d < best) best = d, along = t, nearest = &s;
+        const bool filled = s.kind == kFilled;
+        const float x = filled ? std::clamp(px, s.ax, s.bx) : s.ax + t * dx;
+        const float y = filled ? std::clamp(py, s.ay, s.by) : s.ay + t * dy;
+        const float d = (x - px) * (x - px) + (y - py) * (y - py);
+        if (d < best) best = d, along = t, nx = x, ny = y, nearest = &s;
     }
     if (!nearest) return std::nullopt;
     const float dx = nearest->bx - nearest->ax, dy = nearest->by - nearest->ay;
-    NearestPoint p{g.worldX(nearest->ax + along * dx), g.worldY(nearest->ay + along * dy)};
+    const std::size_t index = std::size_t(nearest - g.segments.data());
+    NearestPoint p{g.worldX(nx), g.worldY(ny)};
+    p.line = std::size_t(std::upper_bound(g.ends.begin(), g.ends.end(), index) - g.ends.begin());
+    p.filled = nearest->kind == kFilled;
+    p.steep = std::fabs(dy) > std::fabs(dx);
     if (!g.parameters.empty()) {
-        const auto [from, to] = g.parameters[std::size_t(nearest - g.segments.data())];
+        const auto [from, to] = g.parameters[index];
         p.t = from + along * (to - from);
         p.tUnits = std::fabs(to - from) / std::max(0.001f, std::hypot(dx, dy));
     }

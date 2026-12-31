@@ -6,6 +6,7 @@ app writes about a second after a change; expect... waits for that.
 import math
 import os
 import time
+from math import cos, exp, hypot, sin
 
 from driver import (ADD, ADD_EXPRESSION, ADD_NOTE, ADD_TABLE, ADVANCED, DETAIL_MAX, DETAIL_MIN,
                     REDO, REMEMBER, RESET, SETTINGS, SIMPLIFICATION, UNDO, WIDTH, Failed, handle)
@@ -673,6 +674,205 @@ def regression(app):
 
 
 # ---------------------------------------------------------------- the graph
+
+
+@scenario("x^2")
+def scroll_moving(app):
+    """Scrolling while the mouse moves doesn't leave the graph behind."""
+    app.click(*RESET)
+    app.expect_view(0, 0, 20 / 940, 20 / 940)
+    for i in range(300):
+        app.server.send("Motion", -1, 900 + i % 40, 300)
+        for down in (True, False):
+            app.server.send("Button", 5 if i < 20 else 4 + i % 2, down)
+    unit = 20 / 940 / 0.88 ** 20
+    app.wait(lambda: abs(app.view()[2] / unit - 1) < 0.001, "the graph to catch up", 3)
+
+
+def is_line(pixel):
+    red, green, blue = pixel
+    return red > green + 60 and red > blue + 60
+
+
+@scenario("A = (-5, -2)", "B = (0, 4)", "C = (6, -1)", "(1-t)A + t B", "(1-t)B + t C",
+          "(1-t)^2 A + 2t(1-t)B + t^2 C", "(1-t)(1-2t)A + 4t(1-t)B + t(2t-1)C",
+          "A cos(pi t/2)^2 + C sin(pi t/2)^2 + B sin(pi t)", "distance((x, y), B) = distance(A, B)")
+def interpolation(app):
+    """Dragging a point takes along all curves that depend on it."""
+    # The middle of the Bezier curve, and the right of the circle
+    def bezier(x, y):
+        return app.at((-5 + 2 * x + 6) / 4, (-2 + 2 * y - 1) / 4)
+
+    def circle(x, y):
+        return app.at(x + ((x + 5) ** 2 + (y + 2) ** 2) ** 0.5, y)
+
+    app.wait(lambda: is_line(app.pixel(*bezier(0, 4))) and is_line(app.pixel(*circle(0, 4))),
+             "the curves")
+    at = 0, 4
+    for to in ((-3, 5), (1, 3), (-1, -5)):
+        before = at
+        app.drag(app.at(*at), app.at(*to), steps=40)
+        at = to
+        app.wait(lambda: is_line(app.pixel(*bezier(*at))) and is_line(app.pixel(*circle(*at))),
+                 f"the curves to follow to {at}")
+        if is_line(app.pixel(*circle(*before))):
+            raise Failed(f"The circle is still where it was with {before}")
+    app.expect_rows("A = (-5, -2)", "B = (-1, -5)", *app.rows()[2:])
+
+
+def expect_lines(app, what, *places):
+    """Waits until lines go through all of these places on the graph."""
+    app.wait(lambda: all(is_line(app.pixel(*app.at(x, y))) for x, y in places), what)
+
+
+def slide(app, to):
+    """Drags the slider of the first line, and returns the value it ends at."""
+    before = app.rows()[0]
+    app.drag((200, 97), (to, 97), steps=40)
+    app.wait(lambda: app.rows()[0] != before, "the slider to move")
+    app.settle()
+    return float(app.rows()[0].split("=")[1])
+
+
+@scenario("c=1", "f(x)=3sin(x)+x^3/60", "y=f(x)", "y=f'(x)", "y=f'(c)(x-c)+f(c)",
+          "y=f(c)+f'(c)(x-c)+f''(c)(x-c)^2/2", "(c,f(c)),(c,f'(c))", "y=int_0^x f(t) dt-5")
+def derivatives(app):
+    """Everything made from the derivatives at a slider's position goes along with it."""
+    def f(x):
+        return 3 * sin(x) + x ** 3 / 60
+
+    def slope(x):
+        return 3 * cos(x) + x ** 2 / 20
+
+    def places(c):
+        bend = -3 * sin(c) + c / 10
+        tangent = [(c + d, f(c) + slope(c) * d) for d in (-1.2, 1.2)]
+        parabola = [(c + d, f(c) + slope(c) * d + bend * d ** 2 / 2) for d in (-1.2, 1.2)]
+        return tangent + parabola
+
+    still = [(2, f(2)), (4, slope(4)), (3, 3 - 3 * cos(3) + 3 ** 4 / 240 - 5)]
+    expect_lines(app, "the graph", *places(1), *still)
+    for to in (188, 214, 206):
+        c = slide(app, to)
+        expect_lines(app, f"the tangent and the parabola at {c}", *places(c), *still)
+
+
+@scenario("a=2", "f(x)=a x^2/4-3", "y=f'(x)", "d/dx x!")
+def written_derivative(app):
+    """The button adds a copy with a formula, which goes along with the slider and can be undone."""
+    app.shot()
+    app.click(115, 225)
+    copy = "y=a x/2"
+    app.expect_rows("a=2", "f(x)=a x^2/4-3", "y=f'(x)", copy, "d/dx x!")
+    app.click(22, 189)  # hides the original
+    a = slide(app, 230)
+    # In black, the next color
+    app.wait(lambda: all(max(app.pixel(*app.at(x, a * x / 2))) < 90 for x in (-2, 1.5)), "the copy")
+    app.ctrl("z")
+    app.ctrl("z")
+    app.ctrl("z")
+    app.expect_rows("a=2", "f(x)=a x^2/4-3", "y=f'(x)", "d/dx x!")
+    app.click(115, 312)  # There's no formula, and a window says so.
+    app.shot()
+    app.key("Escape")
+    app.click(115, 225)
+    app.expect_rows("a=2", "f(x)=a x^2/4-3", "y=f'(x)", copy, "d/dx x!")
+
+
+@scenario("A=(-5,-3)", "B=(0,5)", "C=(6,-2)", "(1-t)A+t B", "(1-t)B+t C", "(1-t)C+t A",
+          "M(P,Q)=(P+Q)/2", "(1-t)A+t M(B,C)", "s(P)=P.x^2+P.y^2",
+          "d=2(A.x(B.y-C.y)+B.x(C.y-A.y)+C.x(A.y-B.y))",
+          "O=(s(A)(B.y-C.y)+s(B)(C.y-A.y)+s(C)(A.y-B.y),s(A)(C.x-B.x)+s(B)(A.x-C.x)+s(C)(B.x-A.x))/d",
+          "distance((x,y),O)=distance(A,O)", "distance((x,y),A)=distance((x,y),B)")
+def triangle(app):
+    """Dragging a corner takes along what is calculated from it by way of other lines."""
+    b, c = (0, 5), (6, -2)
+
+    def places(a):
+        def square(p):
+            return p[0] ** 2 + p[1] ** 2
+
+        d = 2 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]))
+        x = (square(a) * (b[1] - c[1]) + square(b) * (c[1] - a[1]) + square(c) * (a[1] - b[1])) / d
+        y = (square(a) * (c[0] - b[0]) + square(b) * (a[0] - c[0]) + square(c) * (b[0] - a[0])) / d
+        radius = hypot(a[0] - x, a[1] - y)
+        circle = [(x + radius * cos(t), y + radius * sin(t)) for t in (0.2, 2.9, 3.6, 5.5)]
+        side = [(0.7 * a[0] + 0.3 * q[0], 0.7 * a[1] + 0.3 * q[1]) for q in (b, c)]
+        median = (0.6 * a[0] + 0.2 * (b[0] + c[0]), 0.6 * a[1] + 0.2 * (b[1] + c[1]))
+        middle = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
+        bisector = [(middle[0] + k * (x - middle[0]), middle[1] + k * (y - middle[1])) for k in (0.3, 0.8)]
+        return circle + side + bisector + [median]
+
+    at = -5, -3
+    expect_lines(app, "the triangle", *places(at))
+    for to in ((-7, 1), (-3, -5), (-6, -2)):
+        app.drag(app.at(*at), app.at(*to), steps=40)
+        at = to
+        expect_lines(app, f"everything to follow to {at}", *places(at))
+    app.expect_rows("A=(-6,-2)", *app.rows()[1:])
+
+
+@scenario("P=(2,1)", "g(x,y)=2sin(x)cos(y)+x y/6", "0=g(x,y)-g(P.x,P.y)", "y=g(x,P.y)",
+          "h(x,y)=d/dy g(x,y)", "x=h(P.x,y)", "g(x,y)>g(P.x,P.y)+2")
+def surface(app):
+    """Level lines and partial derivatives at a point that moves."""
+    def g(x, y):
+        return 2 * sin(x) * cos(y) + x * y / 6
+
+    def level(value, x, start):
+        """Where the level line goes through this x, next to `start`"""
+        y = start
+        for _ in range(50):
+            y -= (g(x, y) - value) / (-2 * sin(x) * sin(y) + x / 6)
+        return x, y
+
+    at = 2, 1
+    for to in (None, (3, -2), (-2, 2), (1, 2)):
+        if to:
+            app.drag(app.at(*at), app.at(*to), steps=40)
+            at = to
+        x, y = at
+        section = [(d, g(d, y)) for d in (-4, -1.3, 1.1, 4.5)]
+        partial = [(-2 * sin(x) * sin(d) + x / 6, d) for d in (-5, -2.6, 0.4, 5)]
+        expect_lines(app, f"the lines for {at}", *section, *partial, level(g(x, y), x + 0.3, y))
+
+
+@scenario("a=1", "f(x,y)=a sin(x)-y/2", "D(P)=0.7P/distance(P,(0,0))",
+          "[(i,j)+t D((1,f(i,j))) for i=[-9...9],j=[-7...7]]", "0=f(x,y)-0.25",
+          "y=a(sin(x)/2-cos(x))/1.25+3e^(-x/2)")
+def field(app):
+    """Hundreds of short lines that all depend on a slider."""
+    def places(a):
+        ends = []
+        for i, j in ((-8, 3), (-3, -4), (2, 5), (6, -6), (8, 1)):
+            slope = a * sin(i) - j / 2
+            length = 0.7 / hypot(1, slope)
+            ends += [(i + k * length, j + k * length * slope) for k in (0.2, 0.8)]
+        return ends + [(x, a * (sin(x) / 2 - cos(x)) / 1.25 + 3 * exp(-x / 2)) for x in (0.5, 4.5)]
+
+    expect_lines(app, "the field", *places(1))
+    for to in (188, 214):
+        a = slide(app, to)
+        expect_lines(app, f"the field for {a}", *places(a))
+    if (used := app.cpu(2)) > 1:
+        raise Failed(f"Uses the processor after that: {used}")
+
+
+@scenario("a=1", "y=4sin(1000a x)", "sin(x y)>2-a")
+def dense(app):
+    """Waves too dense to follow, and much to send to the graphics card."""
+    app.wait(lambda: is_line(app.pixel(*app.at(3, 3.5))), "the wave")
+    if is_line(app.pixel(*app.at(3, 4.5))) or is_line(app.pixel(*app.at(3, -4.5))):
+        raise Failed("The wave is too high")
+    app.move(900, 400)
+    app.scroll(-12)  # zooming out
+    unit = 20 / 940 / 0.88 ** 12
+    app.wait(lambda: abs(app.view()[2] / unit - 1) < 0.001, "zooming out")
+    app.drag((200, 97), (190, 97), steps=20)  # the slider: a lower a has a smaller region
+    app.settle()
+    app.wait(lambda: is_line(app.pixel(*app.at(3, 0.5, app.view()))), "the wave after that")
+    if (used := app.cpu(2)) > 1:
+        raise Failed(f"Uses the processor after that: {used}")
 
 
 @scenario("x^2")

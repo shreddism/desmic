@@ -273,9 +273,9 @@ PackedGeometry::PackedGeometry(const Geometry& g)
     frame_.logX = g.logX, frame_.logY = g.logY;
     frame_.ends = g.ends;
     for (std::size_t i = 0; i < segments_; ++i) {
-        if (dashed_.empty() || dashed_.back().second != g.segments[i].dashed)
-            dashed_.emplace_back(0, g.segments[i].dashed);
-        dashed_.back().first = i + 1;
+        if (kinds_.empty() || kinds_.back().second != g.segments[i].kind)
+            kinds_.emplace_back(0, g.segments[i].kind);
+        kinds_.back().first = i + 1;
     }
     Writer out;
     // The most that they can take.
@@ -296,15 +296,16 @@ Geometry PackedGeometry::unpack() const {
     readParameters(in, g.parameters);
     readTriangles(in, g.triangles);
     std::size_t i = 0;
-    for (const auto& [end, dashed] : dashed_)
-        for (; i < end; ++i) g.segments[i].dashed = dashed;
-    measureRuns(g.segments);
+    for (const auto& [end, kind] : kinds_)
+        for (; i < end; ++i) g.segments[i].kind = kind;
+    measureRuns(g);
+    measureExtents(g);
     return g;
 }
 
 std::size_t PackedGeometry::bytes() const {
     return sizeof *this + data_.capacity() + frame_.ends.capacity() * sizeof(std::size_t) +
-           dashed_.capacity() * sizeof dashed_[0];
+           kinds_.capacity() * sizeof kinds_[0];
 }
 
 } // namespace desmic

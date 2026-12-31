@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <tuple>
+#include <utility>
 
 namespace desmic {
 namespace {
@@ -20,6 +22,7 @@ namespace {
     F(void, BlendEquation, GLenum)                                                             \
     F(void, BlendFunc, GLenum, GLenum)                                                         \
     F(void, BufferData, GLenum, GLsizeiptr, const void*, GLenum)                               \
+    F(void, BufferSubData, GLenum, GLintptr, GLsizeiptr, const void*)                          \
     F(GLenum, CheckFramebufferStatus, GLenum)                                                  \
     F(void, Clear, GLbitfield)                                                                 \
     F(void, ClearColor, GLfloat, GLfloat, GLfloat, GLfloat)                                    \
@@ -82,14 +85,14 @@ struct Gl {
 // to it, which gives antialiasing, round joins and round caps.
 constexpr const char* kLineVertex = R"(#version 330 core
 layout(location = 0) in vec4 segment;
-layout(location = 1) in vec2 extra; // distance to the curve's start, and whether it's dashed
+layout(location = 1) in vec2 extra; // Segment::start and kind
 uniform vec4 transform; // scale, then offset
 uniform vec2 viewport;
 uniform float radius;
 out vec2 position;
 flat out vec4 ends;
 flat out float distanceToStart;
-flat out float dashed;
+flat out float kind;
 void main() {
     vec2 a = segment.xy * transform.xy + transform.zw;
     vec2 b = segment.zw * transform.xy + transform.zw;
@@ -100,9 +103,12 @@ void main() {
     float along = (gl_VertexID & 1) == 0 ? -1.0 : 1.0;
     float side = (gl_VertexID & 2) == 0 ? -1.0 : 1.0;
     position = (along < 0.0 ? a : b) + (d * along + n * side) * (radius + 1.0);
+    if (extra.y > 1.5) // the whole rectangle
+        position = vec2(along < 0.0 ? a.x : b.x, side < 0.0 ? a.y : b.y)
+                 + vec2(along, side) * (radius + 1.0);
     ends = vec4(a, b);
     distanceToStart = extra.x * 0.5 * (transform.x + transform.y);
-    dashed = extra.y;
+    kind = extra.y;
     gl_Position = vec4(position / viewport * 2.0 - 1.0, 0.0, 1.0);
 }
 )";
@@ -110,7 +116,7 @@ constexpr const char* kLineFragment = R"(#version 330 core
 in vec2 position;
 flat in vec4 ends;
 flat in float distanceToStart;
-flat in float dashed;
+flat in float kind;
 uniform float radius;
 uniform vec4 channel;
 uniform vec2 dashes[2]; // for normal and dashed segments: length without the round
@@ -120,8 +126,10 @@ void main() {
     vec2 d = ends.zw - ends.xy, p = position - ends.xy;
     float t = clamp(dot(p, d) / max(dot(d, d), 1e-12), 0.0, 1.0);
     float away = length(p - d * t);
-    vec2 dash = dashed > 0.5 ? dashes[1] : dashes[0];
-    if (dash.y > 0.0) {
+    vec2 dash = kind > 0.5 ? dashes[1] : dashes[0];
+    if (kind > 1.5) {
+        away = length(max(max(ends.xy - position, position - ends.zw), 0.0));
+    } else if (dash.y > 0.0) {
         float along = mod(distanceToStart + t * length(d), dash.y);
         if (along > dash.x) away = length(vec2(away, min(along - dash.x, dash.y - along)));
     }
@@ -215,7 +223,7 @@ bool CurveRenderer::init() {
 }
 
 void CurveRenderer::shutdown() {
-    for (auto& [id, b] : buffers_) release(b);
+    for (auto& [id, b] : buffers_) release(b.shown), release(b.next);
     buffers_.clear();
     gl.DeleteTextures(1, &coverageTexture_);
     gl.DeleteFramebuffers(1, &coverageBuffer_);
@@ -231,33 +239,74 @@ void CurveRenderer::release(Buffer& b) {
     b = {};
 }
 
-void CurveRenderer::upload(const Item& item) {
-    Buffer& b = buffers_[item.id];
-    if (b.uploaded == item.geometry) return;
-    if (!b.lineVao) {
-        gl.GenVertexArrays(1, &b.lineVao);
-        gl.GenBuffers(1, &b.lineVbo);
-        gl.GenVertexArrays(1, &b.fillVao);
-        gl.GenBuffers(1, &b.fillVbo);
+bool CurveRenderer::send(Buffer& b) {
+    // Drivers can take many times longer for the same data in one piece.
+    constexpr std::size_t kPiece = 64 << 10, kLarge = 1 << 20;
+    const auto& [segments, triangles] = std::tie(b.geometry->segments, b.geometry->triangles);
+    const std::size_t lineBytes = segments.size() * sizeof segments[0];
+    const std::size_t bytes = lineBytes + triangles.size() * sizeof triangles[0];
+    if (b.sent == 0) {
+        auto allocate = [](unsigned vbo, std::size_t& allocated, std::size_t needed) {
+            // Keeping what's there is faster, unless it's far too large.
+            if (needed <= allocated && allocated <= 8 * needed + kPiece) return;
+            allocated = needed + needed / 4;
+            gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
+            // Small ones can stay in normal memory, which is much faster to write to.
+            gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(allocated), nullptr,
+                          allocated < kLarge ? GL_STREAM_DRAW : GL_DYNAMIC_DRAW);
+        };
+        allocate(b.lineVbo, b.lineBytes, lineBytes);
+        allocate(b.fillVbo, b.fillBytes, bytes - lineBytes);
     }
-    auto send = [](unsigned vao, unsigned vbo, const auto& data) {
-        gl.BindVertexArray(vao);
-        gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
-        gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(data.size() * sizeof data[0]), data.data(),
-                      GL_DYNAMIC_DRAW);
-    };
-    send(b.lineVao, b.lineVbo, item.geometry->segments);
-    gl.EnableVertexAttribArray(0);
-    gl.VertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(Segment), nullptr);
-    gl.VertexAttribDivisor(0, 1);
-    gl.EnableVertexAttribArray(1);
-    gl.VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Segment),
-                           reinterpret_cast<const void*>(offsetof(Segment, start)));
-    gl.VertexAttribDivisor(1, 1);
-    send(b.fillVao, b.fillVbo, item.geometry->triangles);
-    gl.EnableVertexAttribArray(0);
-    gl.VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), nullptr);
-    b.uploaded = item.geometry;
+    while (b.sent < bytes) {
+        const bool fill = b.sent >= lineBytes;
+        const std::size_t at = fill ? b.sent - lineBytes : b.sent;
+        const std::size_t size = std::min(kPiece, (fill ? bytes : lineBytes) - b.sent);
+        const void* data = fill ? static_cast<const void*>(triangles.data()) : segments.data();
+        gl.BindBuffer(GL_ARRAY_BUFFER, fill ? b.fillVbo : b.lineVbo);
+        gl.BufferSubData(GL_ARRAY_BUFFER, GLintptr(at), GLsizeiptr(size),
+                         static_cast<const char*>(data) + at);
+        b.sent += size;
+        sendBytes_ -= std::min(sendBytes_, size);
+        if (b.sent < bytes && (sendBytes_ == 0 || Clock::now() >= sendUntil_)) return false;
+    }
+    return true;
+}
+
+void CurveRenderer::upload(const Item& item) {
+    auto& [shown, next] = buffers_[item.id];
+    if (!shown.lineVao) {
+        for (Buffer* b : {&shown, &next}) {
+            gl.GenVertexArrays(1, &b->lineVao);
+            gl.GenBuffers(1, &b->lineVbo);
+            gl.GenVertexArrays(1, &b->fillVao);
+            gl.GenBuffers(1, &b->fillVbo);
+            gl.BindVertexArray(b->lineVao);
+            gl.BindBuffer(GL_ARRAY_BUFFER, b->lineVbo);
+            gl.EnableVertexAttribArray(0);
+            gl.VertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(Segment), nullptr);
+            gl.VertexAttribDivisor(0, 1);
+            gl.EnableVertexAttribArray(1);
+            gl.VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Segment),
+                                   reinterpret_cast<const void*>(offsetof(Segment, start)));
+            gl.VertexAttribDivisor(1, 1);
+            gl.BindVertexArray(b->fillVao);
+            gl.BindBuffer(GL_ARRAY_BUFFER, b->fillVbo);
+            gl.EnableVertexAttribArray(0);
+            gl.VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), nullptr);
+        }
+    }
+    // What has begun gets finished, even if there's something newer. Otherwise nothing would
+    // change for as long as something moves.
+    while (next.geometry || shown.geometry != item.geometry) {
+        if (!next.geometry) next.geometry = item.geometry, next.sent = 0;
+        if (!send(next)) {
+            unfinished_ = true;
+            return;
+        }
+        std::swap(shown, next);
+        next.geometry = nullptr;
+    }
 }
 
 void CurveRenderer::resize(int width, int height) {
@@ -278,14 +327,16 @@ void CurveRenderer::resize(int width, int height) {
 }
 
 void CurveRenderer::draw(const std::vector<Item>& items, const View& view, int x, int y,
-                         int width, int height, int framebufferHeight,
-                         float pixelScale) {
+                         int width, int height, int framebufferHeight, float pixelScale,
+                         std::chrono::duration<double> frameTime) {
+    unfinished_ = false;
     // Free the buffers of curves that are no longer shown.
     std::erase_if(buffers_, [&](auto& entry) {
         if (std::any_of(items.begin(), items.end(),
                         [&](const Item& i) { return i.id == entry.first; }))
             return false;
-        release(entry.second);
+        release(entry.second.shown);
+        release(entry.second.next);
         return true;
     });
     if (items.empty() || width <= 0 || height <= 0) return;
@@ -295,6 +346,11 @@ void CurveRenderer::draw(const std::vector<Item>& items, const View& view, int x
     gl.ActiveTexture(GL_TEXTURE0);
     gl.Disable(GL_SCISSOR_TEST);
     resize(width, height);
+    // Afterwards, the graphics card still has to copy it: about 5 MB per millisecond with one that
+    // isn't slow. This leaves most of the frame for drawing.
+    constexpr double kBytesPerSecond = 1e9;
+    sendBytes_ = std::size_t(kBytesPerSecond * frameTime.count());
+    sendUntil_ = Clock::now() + std::chrono::duration_cast<Clock::duration>(frameTime / 4);
     for (const Item& item : items) upload(item);
 
     // A region and its edges have different opacities, so they're separate layers.
@@ -304,7 +360,10 @@ void CurveRenderer::draw(const std::vector<Item>& items, const View& view, int x
     };
     std::vector<Layer> layers;
     for (const Item& item : items) {
-        if (!item.geometry->triangles.empty() && item.fillOpacity > 0)
+        const auto& shown = buffers_[item.id].shown.geometry;
+        // One from before an axis became logarithmic would end up somewhere else.
+        if (!shown || shown->logX != view.logX || shown->logY != view.logY) continue;
+        if (!shown->triangles.empty() && item.fillOpacity > 0)
             layers.push_back({&item, true});
         layers.push_back({&item, false});
     }
@@ -328,8 +387,8 @@ void CurveRenderer::draw(const std::vector<Item>& items, const View& view, int x
             std::copy(item.color.begin(), item.color.end(), colors + 4 * i);
             if (fill) colors[4 * i + 3] *= item.fillOpacity;
 
-            const Geometry& g = *item.geometry;
-            const Buffer& buffer = buffers_[item.id];
+            const Buffer& buffer = buffers_[item.id].shown;
+            const Geometry& g = *buffer.geometry;
             const double toPixelsX = pixelScale / view.unitsX, toPixelsY = pixelScale / view.unitsY;
             const float transform[4] = {float(g.unitsX * toPixelsX), float(g.unitsY * toPixelsY),
                                         float((g.originX - view.cx) * toPixelsX + width / 2.0),

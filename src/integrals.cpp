@@ -1,5 +1,6 @@
 // Finds formulas for integrals and sums. Evaluating one takes a few operations, where adding
 // up the integrand takes hundreds. What isn't recognized here is left to runLoop.
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <numbers>
@@ -101,10 +102,10 @@ private:
     int at(int node, int t) { return c_.substitute(node, t_, t); }
     // Whether it depends on something other than t.
     bool hasInputs(int node) {
-        const auto used = c_.reachable(node, false);
-        for (int i = 0; i <= node; ++i)
-            if (used[i] && i != t_ && isInput(c_.nodes_[i].op) && !c_.isConstant(i)) return true;
-        return false;
+        const auto used = c_.nodesFor(node, false);
+        return std::any_of(used.begin(), used.end(), [&](int i) {
+            return i != t_ && isInput(c_.nodes_[i].op) && !c_.isConstant(i);
+        });
     }
     int width() { return c_.minus(to_, from_); }
 

@@ -203,7 +203,116 @@ public:
         fittedCurve(*left, *right, names, unknown);
     }
 
+    // The line with its derivatives written out, or nothing if there are none.
+    std::string written(std::string text, const std::string& newName) {
+        const std::size_t size = s_.tokens.size() - 1;
+        std::size_t end = size; // of what's in front of restrictions
+        std::vector<NodePtr> parts;
+        auto parse = [&](std::size_t from, std::size_t to) {
+            for (NodePtr& n : parseList(Tokens(s_.tokens).subspan(from, to - from),
+                                        context_.functions, s_.params))
+                parts.push_back(std::move(n));
+        };
+        if (!s_.defines.empty()) {
+            parse(s_.relations[0].index + 1, size);
+        } else {
+            Tokens body = Tokens(s_.tokens).first(size);
+            takeRestrictions(body);
+            end = body.size();
+            std::size_t start = 0;
+            for (const Relation& r : s_.relations) parse(std::exchange(start, r.index + 1), r.index);
+            parse(start, end);
+            for (auto& group : restrictions_)
+                for (NodePtr& n : group) parts.push_back(std::move(n));
+        }
+        struct Found {
+            const Node* node;
+            std::set<std::string> locals;
+        };
+        std::vector<Found> found;
+        auto look = [&](auto& self, const Node& n, std::set<std::string> locals) -> void {
+            if (isDerivative(n)) return found.push_back({&n, std::move(locals)});
+            locals.insert(n.names.begin(), n.names.end());
+            if (n.type == Node::Loop) locals.insert(n.name);
+            for (const NodePtr& kid : n.kids) self(self, *kid, locals);
+        };
+        for (const NodePtr& n : parts) look(look, *n, {s_.params.begin(), s_.params.end()});
+        if (found.empty()) return {};
+
+        // From the last to the first, so that positions in front of it stay the same.
+        std::sort(found.begin(), found.end(),
+                  [](const Found& a, const Found& b) { return a.node->begin > b.node->begin; });
+        bool hasTheta = false;
+        for (const Token& t : s_.tokens)
+            hasTheta |= t.text == "theta" &&
+                        std::none_of(found.begin(), found.end(), [&](const Found& f) {
+                            return t.begin >= f.node->begin && t.end <= f.node->end;
+                        });
+        for (const Found& f : found) {
+            std::string formula = formulaOf(*f.node, f.locals);
+            hasTheta |= formula.find("theta") != formula.npos;
+            // Without θ, it would turn from a curve into a variable.
+            if (s_.polar && !hasTheta && &f == &found.back()) formula += "+0theta";
+            const auto first = std::find_if(s_.tokens.begin(), s_.tokens.end(),
+                                            [&](const Token& t) { return t.begin >= f.node->begin; });
+            const auto after = std::find_if(first, s_.tokens.end(),
+                                            [&](const Token& t) { return t.begin >= f.node->end; });
+            const bool isLast = after - s_.tokens.begin() == std::ptrdiff_t(end);
+            text.replace(f.node->begin, f.node->end - f.node->begin,
+                         fitted(formula, first == s_.tokens.begin() ? nullptr : &first[-1],
+                                isLast ? s_.tokens.back() : *after));
+        }
+        if (!s_.defines.empty()) text.replace(s_.tokens[0].begin, s_.tokens[0].end - s_.tokens[0].begin, newName);
+        return text;
+    }
+
 private:
+    std::string formulaOf(const Node& derivative, const std::set<std::string>& locals) const {
+        using Keep = Compiler::Keep;
+        // As much as possible keeps its name. Some things need values though, like the size of
+        // a list.
+        for (const Keep keep : {Keep::Lists, Keep::Loops, Keep::Variables, Keep::Constants}) {
+            try {
+                Compiler c(defs_, context_.degrees);
+                const Env env = c.keep(keep, locals);
+                return c.write(c.lower(derivative, env));
+            } catch (const Failure&) {
+            }
+        }
+        Compiler c(defs_, context_.degrees);
+        const Env env = c.keep(Keep::Locals, locals);
+        return c.write(c.lower(derivative, env));
+    }
+
+    // With parentheses if it needs them between these tokens.
+    static std::string fitted(const std::string& formula, const Token* before, const Token& after) {
+        auto isOneOf = [](const Token& t, std::initializer_list<const char*> symbols) {
+            return t.type == Tok::Symbol && std::any_of(symbols.begin(), symbols.end(),
+                                                        [&](const char* s) { return t.text == s; });
+        };
+        const auto tokens = tokenize(formula);
+        const bool product = before && isOneOf(*before, {"*", "/"});
+        const bool productAfter = isOneOf(after, {"*", "/"});
+        bool isSum = false, isPoint = tokens[0].text == "(";
+        int depth = 0;
+        for (std::size_t i = 0; i + 1 < tokens.size(); ++i) {
+            depth += nesting(tokens[i]);
+            isSum |= depth == 0 && isOneOf(tokens[i], {"+", "-"});
+            isPoint &= depth > 0 || i + 2 == tokens.size();
+        }
+        if (isPoint) return formula;
+        const bool sign = before && isOneOf(*before, {"+", "-"});
+        const bool open = !before || isRelation(*before) || sign || product ||
+                          isOneOf(*before, {"(", "[", "{", ",", ":", "...", "with", "for"});
+        const bool closed = after.type == Tok::End || isRelation(after) || productAfter ||
+                            isOneOf(after, {")", "]", "}", ",", ":", "...", "+", "-", "with", "for"});
+        const bool single = tokens.size() == 2; // and the end
+        if (open && closed && (single || !(product || productAfter || (sign && isSum)))) return formula;
+        // Something like sin f'(x)^2, where parentheses would end what the sine is of
+        const bool argument = before && before->type == Tok::Function && !closed;
+        return (argument ? "1(" : "(") + formula + ")";
+    }
+
     NodePtr single(Tokens tokens) const { return parseSingle(tokens, context_.functions); }
 
     // Fitting takes a while, and most edits elsewhere don't change the outcome.
@@ -248,7 +357,7 @@ private:
             const Val v = c.lower(right, env);
             if (v.isList() || v.isPoint()) return;
             Curve curve;
-            curve.boundaries.push_back({Boundary::YofX, c.emit(v.x)});
+            curve.boundaries.push_back({Boundary::YofX, c.emit(v.x), {}, false, c.waves(v.x)});
             result_.curve = std::make_shared<const Curve>(std::move(curve));
         } catch (const Failure&) {
             // It just isn't drawn.
@@ -315,12 +424,8 @@ private:
     // If one side is just y and the other doesn't involve it, returns the other. The
     // same for x.
     int solvedFor(int coordinate, int a, int b) {
-        const bool forY = coordinate == c_.y();
-        for (const auto& [lone, other] : {std::pair(a, b), std::pair(b, a)}) {
-            if (lone != coordinate) continue;
-            const Program p = c_.emit(other);
-            if (!(forY ? p.usesY : p.usesX)) return other;
-        }
+        for (const auto& [lone, other] : {std::pair(a, b), std::pair(b, a)})
+            if (lone == coordinate && !c_.uses(other, coordinate)) return other;
         return -1;
     }
 
@@ -331,10 +436,11 @@ private:
         for (const bool forY : {true, false}) {
             const int value = solvedFor(forY ? c_.y() : c_.x(), a, b);
             if (value < 0) continue;
-            Program p = c_.emit(restricted(where(Env{{forY ? "y" : "x", value}}), value));
+            const int shown = restricted(where(Env{{forY ? "y" : "x", value}}), value);
+            Program p = c_.emit(shown);
             if (forY ? p.usesY : p.usesX) continue;
             curve.boundaries.push_back(
-                {forY ? Boundary::YofX : Boundary::XofY, std::move(p), {}, strict});
+                {forY ? Boundary::YofX : Boundary::XofY, std::move(p), {}, strict, c_.waves(shown)});
             return;
         }
         const int difference = c_.binary(Op::Sub, a, b), condition = where(Env{});
@@ -417,9 +523,12 @@ private:
         if (from >= to) fail("The range of " + result_.parameter + " must go from low to high");
         if (members.size() > kMaxCurves) fail("At most 500 curves fit on one line");
         Curve curve;
-        for (const Val& v : members)
-            curve.parametric.push_back({c_.emit(v.x), c_.emit(v.y), from, to,
-                                        context_.degrees ? 180 : 3.14159265358979323846});
+        for (const Val& v : members) {
+            Program x = c_.emit(v.x), y = c_.emit(v.y);
+            const bool straight = context_.simplify && x.isLinear() && y.isLinear();
+            curve.parametric.push_back({std::move(x), std::move(y), from, to,
+                                        context_.degrees ? 180 : 3.14159265358979323846, straight});
+        }
         setCurve(std::move(curve));
     }
 
@@ -451,7 +560,16 @@ private:
 
     void plain(Tokens body) {
         const auto list = parseList(body, context_.functions);
-        if (list.size() > 1 || isPoint(*list[0])) return points(list);
+        // A free t is the parameter of a curve, so it doesn't count as undefined here.
+        Env parameter;
+        if (!defs_.contains("t")) parameter.emplace("t", c_.x());
+        if (list.size() > 1) return points(list, parameter);
+        try {
+            const Val v = c_.lower(*list[0], parameter);
+            if (c_.holdsPoints(v)) return points(list, parameter, v);
+        } catch (const Failure& f) {
+            if (f.missing != "t") throw;
+        }
         const Val v = c_.lower(*list[0], {});
         const Val condition = restriction({{"y", v}});
         const Val shown = c_.broadcast({v, condition}, [&](const std::vector<Val>& i) -> Val {
@@ -470,22 +588,9 @@ private:
         for (const Val& v : c_.items(functions)) {
             Program p = c_.emit(v.x);
             if (p.usesY) fail(errorIfY);
-            curve.boundaries.push_back({Boundary::YofX, std::move(p)});
+            curve.boundaries.push_back({Boundary::YofX, std::move(p), {}, false, c_.waves(v.x)});
         }
         setCurve(std::move(curve));
-    }
-
-    // A free t is the parameter of a curve, so it doesn't count as undefined here.
-    bool isPoint(const Node& n) const {
-        Compiler c(defs_, context_.degrees, context_.simplify);
-        Env env;
-        if (!defs_.contains("t")) env.emplace("t", c.x());
-        try {
-            return c.holdsPoints(c.lower(n, env));
-        } catch (const Failure& f) {
-            if (f.missing != "t") throw;
-            return false;
-        }
     }
 
     // `n` is the expression that gave the value. If it's written as (a, b), the
@@ -495,8 +600,7 @@ private:
             Coordinate c{c_.constantValue(v)};
             if (!n || n->type != Node::Tuple) return c;
             const Node& written = *n->kids[i];
-            c.begin = written.begin;
-            c.end = written.end;
+            if (!isDerivative(written)) c.begin = written.begin, c.end = written.end;
             if (written.type == Node::Name && !isConstantName(written.name))
                 c.variable = written.name;
             return c;
@@ -512,14 +616,12 @@ private:
             points.push_back(pointFrom(written ? n.kids[i].get() : nullptr, c_.item(value, i)));
     }
 
-    void points(const std::vector<NodePtr>& list) {
+    // If there's only one item, its value may be known already.
+    void points(const std::vector<NodePtr>& list, const Env& parameter, std::optional<Val> known = {}) {
         c_.forbidCoordinates("Point coordinates can't depend on x or y");
-        Env parameter;
-        if (!defs_.contains("t")) parameter.emplace("t", c_.x());
         std::vector<Point> points;
-        std::vector<Val> curves;
         for (const NodePtr& item : list) {
-            const Val value = c_.lower(*item, parameter);
+            const Val value = known ? *known : c_.lower(*item, parameter);
             if (!c_.holdsPoints(value) && c_.length(value) > 0)
                 fail("Expected a list of points like (1, 2), (3, 4)");
             std::vector<Val> shown;
@@ -729,8 +831,28 @@ bool isComputed(const Column& column) {
     return !isBlank(column.header) && columnName(column.header).empty();
 }
 
-std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees, bool simplify) {
+namespace {
+
+// f'(x) or d/dx, in a line without errors. Regressions don't count, as a copy would look for the
+// same variables.
+bool mentionsDerivative(const Statement& s) {
+    if (!s.relations.empty() && s.relations[0].text == "~") return false;
+    const auto& t = s.tokens;
+    for (std::size_t i = 0; i < t.size(); ++i)
+        if (t[i].text == "'" || startsDerivative(Tokens(t).subspan(i))) return true;
+    return false;
+}
+
+// All lines, and what they define for each other.
+struct List {
     std::vector<Statement> statements;
+    Definitions defs;
+    std::set<std::string> functions;
+};
+
+List readList(std::span<const Input> lines) {
+    List list;
+    auto& [statements, defs, functions] = list;
     bool definesTheta = false;
     for (const Input& line : lines) {
         const Statement& s = statements.emplace_back(
@@ -738,8 +860,7 @@ std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees, bool s
         definesTheta |= s.defines == "theta";
     }
 
-    std::set<std::string> functions, repeated;
-    Definitions defs;
+    std::set<std::string> repeated;
     auto define = [&](const std::string& name) {
         if (!defs.try_emplace(name).second) repeated.insert(name);
     };
@@ -773,7 +894,14 @@ std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees, bool s
     }
     for (const std::string& name : repeated)
         defs[name].error = "'" + name + "' is defined more than once";
+    return list;
+}
 
+} // namespace
+
+std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees, bool simplify) {
+    List list = readList(lines);
+    auto& [statements, defs, functions] = list;
     std::vector<Analysis> results(lines.size());
     const Context context{defs, functions, degrees, simplify};
     auto attempt = [&](std::size_t i, auto action) {
@@ -807,8 +935,30 @@ std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees, bool s
             else if (!lines[i].columns.empty() || s.tokens.size() > 1)
                 StatementAnalyzer(s, lines[i], context, a).run();
         });
+        results[i].hasDerivative = results[i].kind != Kind::Error && mentionsDerivative(s);
     }
     return results;
+}
+
+Written writeDerivatives(std::span<const Input> lines, std::size_t index, bool degrees) {
+    const auto [statements, defs, functions] = readList(lines);
+    const Statement& s = statements[index];
+    std::set<std::string> names;
+    for (const Statement& other : statements)
+        for (const Token& t : other.tokens)
+            if (t.type == Tok::Name) names.insert(t.text);
+    for (const auto& [name, definition] : defs) names.insert(name);
+    std::string newName;
+    int i = 1;
+    do newName = s.defines.substr(0, s.defines.find('_')) + "_" + std::to_string(i++);
+    while (names.contains(newName));
+    try {
+        Analysis unused;
+        const Context context{defs, functions, degrees, true};
+        return {StatementAnalyzer(s, lines[index], context, unused).written(lines[index].text, newName), {}};
+    } catch (const Failure& f) {
+        return {{}, f.message};
+    }
 }
 
 std::vector<Analysis> analyze(const std::vector<std::string>& lines) {

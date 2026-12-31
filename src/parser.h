@@ -75,11 +75,17 @@ struct Node {
     std::vector<std::string> relations{};
     std::vector<std::string> names{};
     int count = 0;
-    std::size_t begin = 0, end = 0; // where a literal number is in the line
+    std::size_t begin = 0, end = 0; // where a literal number or a derivative is in the line
 };
 
 NodePtr makeNumber(double v);
 NodePtr makeNode(Node::Type type, std::string name = {});
+inline bool isDerivative(const Node& n) {
+    return n.type == Node::Derivative || (n.type == Node::Call && n.count > 0);
+}
+
+// Whether d/dx or d^2/dx^2 is next.
+bool startsDerivative(std::span<const Token> tokens);
 
 // `functions` are the names of functions that are defined; `params` hide them.
 // A whole side of an equation: one expression, or a comma-separated list.

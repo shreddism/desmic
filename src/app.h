@@ -2,6 +2,7 @@
 #pragma once
 #include <imgui.h>
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -16,6 +17,7 @@
 #include "formula_edit.h"
 #include "history.h"
 #include "plotter.h"
+#include "trace.h"
 
 struct SDL_Window;
 
@@ -89,6 +91,7 @@ private:
     std::size_t writtenRows() const { return rows_.size() - (!rows_.empty() && rows_.back().isBlank()); }
     void keepBlankLine();
     void dropBlankLine();
+    std::vector<Input> inputs() const; // of all rows
     void analyzeRows();
     void removeRow(std::size_t index);
     void handleUndoKeys();
@@ -118,6 +121,7 @@ private:
     void drawSliderSettings(Row& row, int focusField);
     void drawStyleMenu(const Row& row, Style& style);
     void drawValues(const Analysis& analysis);
+    void drawDerivativeButton(int index, RowChanges& changes);
     void playSliders(double seconds);
     // `freeStep` is the rounding used if the slider has no step of its own.
     void setSlider(Row& row, double value, double freeStep);
@@ -165,17 +169,19 @@ private:
     std::vector<Tick> ticks(bool isX) const;
     void drawPolarGrid(ImDrawList* dl) const;
     void drawGrid(ImDrawList* dl) const;
-    void updateCurves();
+    bool requestCurves(); // whether there's anything new to plot
+    void collectCurves(); // what there is to draw by now
+    std::chrono::duration<double> frameTime() const; // on the display that the window is on
     // Have plots ready for what's likely to come next.
     void prepareAhead();
     PlottedLines plottedLines() const;
     bool prepareSlider();
-    void prepareHistory();
+    void prepareSteps();
     void renderCurves();
     void connectPoints(ImDrawList* dl, const Row& row) const;
     void drawPoints(ImDrawList* dl, bool hovered) const;
     void drawIntersections(ImDrawList* dl, bool hovered) const;
-    void drawReadout(ImDrawList* dl, double x, double y, const std::string& parameter, bool below) const;
+    void drawReadout(ImDrawList* dl, ImVec2 at, const std::string& text, bool below) const;
     void resetView();
     void setView(const Document::View& view);
     void equalizeScales();
@@ -183,11 +189,11 @@ private:
     void setLog(bool isX, bool isLog);
     void convertAxis(bool isX, bool isLog);
     void zoom(double factorX, double factorY, ImVec2 about);
+    void scroll(float wheel);
     ImVec2 toScreen(double x, double y) const;
     std::pair<double, double> toWorld(ImVec2 p) const;
-    // World units per pixel, at that position on an axis.
-    double unitsAt(bool isX, double value) const;
-    std::string coordinates(double x, double y) const;
+    // `error` is how far off they may be, in pixels.
+    std::string coordinates(double x, double y, double error = 0) const;
 
     struct PointRef {
         int row; // index
@@ -196,8 +202,7 @@ private:
     std::optional<PointRef> pointNear(ImVec2 p, bool movableOnly);
     struct CurvePlace {
         int row; // index
-        double x, y;
-        std::string parameter{}; // of a parametric curve, to show with the coordinates
+        Trace trace;
     };
     std::optional<CurvePlace> curveNear(ImVec2 p) const;
     std::optional<Intersection> intersectionNear(ImVec2 p) const;
@@ -288,6 +293,8 @@ private:
     // other axis under the mouse.
     Axis scrollAxis_ = Axis::None;
     ImVec2 scrollAt_;
+    float scrolled_ = 0; // last, which led to this view:
+    View scrolledView_;
     Axis highlight_ = Axis::None;
     bool usingMouse_ = false;  // rather than typing
     bool touchScroll_ = false; // a finger is scrolling the expression list

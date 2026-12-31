@@ -4,15 +4,17 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <numbers>
 #include <numeric>
 #include <utility>
+
+#include "ranges.h"
 
 namespace desmic {
 namespace {
 
 constexpr std::size_t kMaxNodes = 400000, kMaxItems = 10000;
-constexpr double kDegree = std::numbers::pi / 180;
 
 } // namespace
 
@@ -22,6 +24,11 @@ int Compiler::number(Val v) {
     if (v.isList()) failType("This needs a number, not a list");
     if (v.isPoint()) failType("This needs a number, not a point");
     return v.x;
+}
+
+void Compiler::forbidCoordinates(std::string message) {
+    if (usedCoordinates_) fail(message);
+    forbidden_ = std::move(message);
 }
 
 bool Compiler::isConstant(Val v) const {
@@ -37,6 +44,11 @@ Compiler::Val Compiler::makeList(const std::vector<Val>& items) {
     for (const Val& v : items) {
         if (v.isList()) failType("Lists can't contain lists");
         if (v.isPoint() != items[0].isPoint()) failType("Can't mix points and numbers in a list");
+        if (maybeLists_.empty()) continue;
+        for (int part : {v.x, v.y})
+            if (part >= 0)
+                for (int i : nodesFor(part, true))
+                    if (maybeLists_.contains(i)) fail("This depends on what's in a list");
     }
     const auto [it, isNew] = sharedLists_.try_emplace(items, int(lists_.size()));
     if (isNew) lists_.push_back(items);
@@ -51,7 +63,7 @@ bool Compiler::holdsPoints(Val v) const {
 
 int Compiler::undefined() { return constant(kNaN); }
 
-int Compiler::angle(int a) { return degrees_ ? add(Op::Mul, a, constant(kDegree)) : a; }
+int Compiler::angle(int a) { return degrees_ ? add(Op::Mul, a, degree()) : a; }
 
 int Compiler::compare(const std::string& relation, int a, int b) {
     if (relation == "=") return add(Op::Equal, a, b);
@@ -78,6 +90,28 @@ Compiler::Val Compiler::select(int condition, Val a, Val b) {
     return {select(condition, a.x, b.x), select(condition, a.y, b.y)};
 }
 
+// ---------------------------------------------------------------- names
+
+Compiler::Env Compiler::keep(Keep keep, const std::set<std::string>& locals) {
+    keep_ = keep;
+    locals_ = locals;
+    Env env;
+    for (const std::string& name : locals) env.insert_or_assign(name, symbol(name, true));
+    return env;
+}
+
+int Compiler::symbol(const std::string& name, bool maybeList) {
+    const auto [it, isNew] = symbols_.try_emplace(name, -1);
+    if (isNew) it->second = parameter();
+    if (maybeList) maybeLists_.insert(it->second);
+    return it->second;
+}
+
+bool Compiler::isSymbol(int v, const std::string& name) const {
+    const auto it = symbols_.find(name);
+    return it != symbols_.end() && it->second == v;
+}
+
 // ---------------------------------------------------------------- the graph
 
 bool Compiler::Value::operator==(const Value& v) const {
@@ -86,7 +120,7 @@ bool Compiler::Value::operator==(const Value& v) const {
            std::bit_cast<std::uint64_t>(imm) == std::bit_cast<std::uint64_t>(v.imm);
 }
 
-std::size_t Compiler::ValueHash::operator()(const Value& v) const {
+std::size_t Compiler::hash(const Value& v) {
     std::size_t h = std::size_t(v.op);
     for (std::uint64_t part : {std::uint64_t(std::uint32_t(v.a)), std::uint64_t(std::uint32_t(v.b)),
                                std::uint64_t(std::uint32_t(v.c)), std::bit_cast<std::uint64_t>(v.imm)})
@@ -94,17 +128,37 @@ std::size_t Compiler::ValueHash::operator()(const Value& v) const {
     return h;
 }
 
+int& Compiler::placeOf(const Value& v) {
+    const std::size_t mask = shared_.size() - 1;
+    std::size_t i = hash(v) & mask;
+    while (shared_[i] >= 0 && !(nodes_[shared_[i]] == v)) i = (i + 1) & mask;
+    return shared_[i];
+}
+
 int Compiler::add(Op op, int a, int b, double imm, int c) {
-    if (!isInput(op) && !isLoop(op) && isConstant(a) && (b < 0 || isConstant(b)) && c < 0)
-        return constant(applyOp(op, constantValue(a), b < 0 ? 0 : constantValue(b), 0, imm));
+    if (!isInput(op) && !isLoop(op) && isConstant(a) && (b < 0 || isConstant(b)) && c < 0) {
+        const double v = applyOp(op, constantValue(a), b < 0 ? 0 : constantValue(b), 0, imm);
+        // To write it out again, 1/3 and sqrt(2) are better than their decimals.
+        const bool plain = v == std::floor(v) && !(std::fabs(v) > 1e15 && std::isfinite(v));
+        if (keep_ == Keep::Nothing || plain || std::isnan(v)) return constant(v);
+    }
     const Value v{op, a, b, c, imm};
-    if (const auto it = shared_.find(v); it != shared_.end()) return it->second;
+    if (2 * nodes_.size() >= shared_.size()) {
+        shared_.assign(std::max<std::size_t>(256, 4 * nodes_.size()), -1); // a power of two
+        for (std::size_t i = 0; i < nodes_.size(); ++i) placeOf(nodes_[i]) = int(i);
+    }
+    int& place = placeOf(v);
+    if (place >= 0) return place;
     if (nodes_.size() >= kMaxNodes) fail("Too complex");
     nodes_.push_back(v);
-    return shared_[v] = int(nodes_.size()) - 1;
+    return place = int(nodes_.size()) - 1;
 }
 
 int Compiler::power(int a, int b) {
+    if (keep_ != Keep::Nothing) {
+        if (isSymbol(a, "e")) return add(Op::Exp, b);
+        return isValue(b, 1) ? a : add(Op::Pow, a, b);
+    }
     if (simplifies_ && isValue(a, std::numbers::e)) return add(Op::Exp, b);
     if (!isConstant(b) || (isConstant(a) && constantValue(a) >= 0)) return add(Op::Pow, a, b);
     const double e = constantValue(b);
@@ -138,26 +192,37 @@ int Compiler::over(int a, int b) {
     return isValue(a, 0) ? constant(0) : isValue(b, 1) ? a : add(Op::Div, a, b);
 }
 
-// Marks what `root` depends on. Children always precede parents, so one backwards pass
-// finds everything.
-std::vector<char> Compiler::reachable(int root, bool intoLoops, int first) const {
-    std::vector<char> marked(root - first + 1);
-    marked[root - first] = true;
-    for (int i = root; i >= first; --i)
-        if (marked[i - first])
-            eachKid(nodes_[i], intoLoops, [&](int kid) {
-                if (kid >= first) marked[kid - first] = true;
-            });
-    return marked;
+std::vector<int> Compiler::nodesFor(int root, bool intoLoops, int first) const {
+    seen_.resize(nodes_.size());
+    seen_[root] = ++time_;
+    std::vector<int> found{root};
+    for (std::size_t i = 0; i < found.size(); ++i)
+        eachKid(nodes_[found[i]], intoLoops, [&](int kid) {
+            if (kid >= first && std::exchange(seen_[kid], time_) != time_) found.push_back(kid);
+        });
+    // Nodes always come after those that they need. If these are most of the graph, going through
+    // all of it is faster than sorting.
+    if (std::size_t(root - first) > 8 * found.size()) {
+        std::sort(found.begin(), found.end());
+    } else {
+        found.clear();
+        for (int i = first; i <= root; ++i)
+            if (seen_[i] == time_) found.push_back(i);
+    }
+    return found;
+}
+
+bool Compiler::uses(int root, int input) {
+    const auto used = nodesFor(simplify(root), false);
+    return std::binary_search(used.begin(), used.end(), input);
 }
 
 int Compiler::loop(Op op, int from, int to, int body, int parameter) {
     Loop l{body, parameter, {}};
-    const auto used = reachable(body, false);
-    for (int i = 0; i <= body; ++i)
-        if (used[i] && i != parameter && isInput(nodes_[i].op) && nodes_[i].op != Op::Const)
+    for (int i : nodesFor(body, false))
+        if (i != parameter && isInput(nodes_[i].op) && nodes_[i].op != Op::Const)
             l.free.push_back(i);
-    if (l.free.empty() && isConstant(from) && isConstant(to)) {
+    if (keep_ < Keep::Loops && l.free.empty() && isConstant(from) && isConstant(to)) {
         body = simplify(body);
         if (simplifies_)
             if (const auto solved = solve(op, from, to, body, parameter)) return *solved;
@@ -173,11 +238,9 @@ int Compiler::loop(Op op, int from, int to, int body, int parameter) {
 int Compiler::rebuild(int root, int parameter, int value, bool solving) {
     // Nodes older than the parameter can't depend on it.
     const int first = std::max(parameter, 0);
-    const auto used = reachable(root, true, first);
-    std::vector<int> results(root - first + 1);
+    const auto results = std::make_unique_for_overwrite<int[]>(root - first + 1);
     auto now = [&](int node) { return node < first ? node : results[node - first]; };
-    for (int i = first; i <= root; ++i) {
-        if (!used[i - first]) continue;
+    for (int i : nodesFor(root, true, first)) {
         const Value v = nodes_[i]; // a copy, as the vector grows
         int& result = results[i - first];
         result = i;
@@ -206,28 +269,26 @@ int Compiler::substitute(int in, int parameter, int value) {
 }
 
 int Compiler::simplify(int root) {
-    if (!simplifies_) return root;
-    const auto used = reachable(root, true);
-    for (int i = 0; i <= root; ++i)
-        if (used[i] && isLoop(nodes_[i].op)) return rebuild(root, -1, -1, true);
-    return root;
+    if (!simplifies_ || loops_.empty()) return root;
+    const auto used = nodesFor(root, true);
+    const bool any = std::any_of(used.begin(), used.end(), [&](int i) { return isLoop(nodes_[i].op); });
+    return any ? rebuild(root, -1, -1, true) : root;
 }
 
 int Compiler::derivative(int of, int parameter) {
     const int zero = constant(0), one = constant(1);
     if (parameter > of) return zero;
     // Nodes older than the parameter can't depend on it.
-    const auto used = reachable(of, true, parameter);
-    if (!used[0]) return zero;
-    std::vector<int> results(of - parameter + 1, zero);
+    const auto used = nodesFor(of, true, parameter);
+    if (used[0] != parameter) return zero;
+    const auto results = std::make_unique_for_overwrite<int[]>(of - parameter + 1);
     auto derived = [&](int node) { return node < parameter ? zero : results[node - parameter]; };
 
     auto square = [&](int a) { return add(Op::Mul, a, a); };
 
-    for (int i = parameter; i <= of; ++i) {
-        if (!used[i - parameter]) continue;
+    for (int i : used) {
         const Value v = nodes_[i];
-        if (i == parameter) results[0] = one;
+        results[i - parameter] = i == parameter ? one : zero;
         if (isInput(v.op)) continue;
         const int a = v.a, b = v.b, da = derived(a), db = derived(b);
         int& d = results[i - parameter];
@@ -248,6 +309,8 @@ int Compiler::derivative(int of, int parameter) {
             continue;
         }
         if (da == zero && db == zero && derived(v.c) == zero) continue;
+        // Where a branch is undefined, so is its derivative.
+        auto branch = [&](int c) { return isConstant(c) && std::isnan(constantValue(c)) ? c : derived(c); };
         switch (v.op) {
         case Op::Add: d = plus(da, db); break;
         case Op::Sub: d = minus(da, db); break;
@@ -272,14 +335,14 @@ int Compiler::derivative(int of, int parameter) {
         case Op::Atan2:
             d = over(minus(times(b, da), times(a, db)), add(Op::Add, square(a), square(b)));
             break;
-        case Op::Select: d = select(a, db, derived(v.c)); break;
+        case Op::Select: d = select(a, branch(b), branch(v.c)); break;
         case Op::Neg: d = add(Op::Neg, da); break;
         case Op::Abs: d = times(add(Op::Sign, a), da); break;
         case Op::Sqrt: d = over(da, add(Op::Mul, constant(2), i)); break;
         case Op::Cbrt: d = over(da, add(Op::Mul, constant(3), square(i))); break;
         case Op::Exp: d = times(i, da); break;
         case Op::Ln: d = over(da, a); break;
-        case Op::Log10: d = over(da, add(Op::Mul, a, constant(std::numbers::ln10))); break;
+        case Op::Log10: d = over(da, add(Op::Mul, a, add(Op::Ln, constant(10)))); break;
         case Op::Sin: d = times(add(Op::Cos, a), da); break;
         case Op::Cos: d = add(Op::Neg, times(add(Op::Sin, a), da)); break;
         case Op::Tan: d = over(da, square(add(Op::Cos, a))); break;
@@ -300,7 +363,7 @@ int Compiler::derivative(int of, int parameter) {
             d = times(times(i, add(Op::Digamma, add(Op::Add, a, one))), da);
             break;
         case Op::Erf:
-            d = times(times(constant(2 * std::numbers::inv_sqrtpi),
+            d = times(times(over(constant(2), add(Op::Sqrt, pi())),
                             add(Op::Exp, add(Op::Neg, square(a)))), da);
             break;
         case Op::Digamma: fail("Can't differentiate a factorial twice");
@@ -357,13 +420,13 @@ Compiler::Val Compiler::operation(Op op, Val a, std::optional<Val> b) {
         return broadcast({a}, [&](const std::vector<Val>& v) -> Val {
             if (v[0].isPoint()) return pointOperation(op, v[0]);
             const int result = add(op, takesAngle(op) ? angle(v[0].x) : v[0].x);
-            return degrees_ && givesAngle(op) ? add(Op::Div, result, constant(kDegree)) : result;
+            return degrees_ && givesAngle(op) ? add(Op::Div, result, degree()) : result;
         });
     }
     return broadcast({a, *b}, [&](const std::vector<Val>& v) -> Val {
         if (v[0].isPoint() || v[1].isPoint()) return pointOperation(op, v[0], v[1]);
         const int result = binary(op, v[0].x, v[1].x);
-        return degrees_ && givesAngle(op) ? add(Op::Div, result, constant(kDegree)) : result;
+        return degrees_ && givesAngle(op) ? add(Op::Div, result, degree()) : result;
     });
 }
 
@@ -394,6 +457,8 @@ Compiler::Val Compiler::lower(const Node& n, const Env& env) {
         });
     case Node::Member:
         return broadcast({lower(*n.kids[0], env)}, [&](const std::vector<Val>& v) -> Val {
+            for (const std::string& name : locals_) // which can be points
+                if (isSymbol(v[0].x, name)) return symbol(name + "." + n.name, true);
             if (!v[0].isPoint()) failType("Only points have ." + n.name);
             return n.name == "x" ? v[0].x : v[0].y;
         });
@@ -452,18 +517,37 @@ Compiler::Val Compiler::lowerPiecewise(const Node& n, const Env& env) {
 
 Compiler::Val Compiler::lowerName(const std::string& name, const Env& env) {
     if (const auto it = env.find(name); it != env.end()) return it->second;
-    if (!forbidden_.empty() && (name == "x" || name == "y")) fail(forbidden_);
-    if (name == "x") return x();
-    if (name == "y") return y();
+    // Locals are in `env`, except within the definitions of something else, where a name that
+    // they have as well is a different thing.
+    auto checkName = [&] {
+        if (locals_.contains(name)) fail("'" + name + "' stands for two different things here");
+    };
+    if (name == "x" || name == "y") {
+        if (!forbidden_.empty()) fail(forbidden_);
+        checkName();
+        usedCoordinates_ = true;
+        return name == "x" ? x() : y();
+    }
+    if (keep_ >= Keep::Constants && isConstantName(name)) return symbol(name);
     if (name == "e") return constant(std::numbers::e);
     if (name == "pi") return constant(std::numbers::pi);
     if (name == "tau") return constant(2 * std::numbers::pi);
     if (name == "infty") return constant(std::numeric_limits<double>::infinity());
     const auto def = defs_.find(name);
     if (def == defs_.end()) {
+        // Such as the t of a curve, or what a regression finds
+        if (keep_ != Keep::Nothing) return checkName(), symbol(name);
         throw Failure{"'" + (name == "theta" ? "θ" : name) + "' isn't defined", name};
     }
-    return expand(name, def->second, {});
+    const Val v = expand(name, def->second, {});
+    if (keep_ < (v.isList() ? Keep::Lists : Keep::Variables)) return v;
+    checkName();
+    // Two lists are combined up to the end of the shorter, even if just one of them is left in
+    // what's written.
+    if (v.isList() && !symbols_.contains(name) && !symbols_.contains(name + ".x") && ++keptLists_ > 1)
+        fail("This depends on what's in a list");
+    if (holdsPoints(v)) return {symbol(name + ".x", v.isList()), symbol(name + ".y", v.isList())};
+    return symbol(name, v.isList());
 }
 
 Compiler::Val Compiler::lowerCall(const Node& n, const Env& env) {
@@ -473,22 +557,28 @@ Compiler::Val Compiler::lowerCall(const Node& n, const Env& env) {
     std::vector<Val> args = lowerAll(n.kids, env);
     if (n.count == 0) return expand(n.name, def, args);
     if (args.size() != 1) fail("' only works for functions of one variable");
-    const int p = parameter();
-    return derivativeAt(expand(n.name, def, {p}), p, n.count, args[0]);
+    const auto key = std::pair(&def, n.count);
+    auto known = derived_.find(key);
+    if (known == derived_.end()) {
+        const int p = parameter();
+        const Val value = derivatives(expand(n.name, def, {p}), p, n.count);
+        known = derived_.emplace(key, Derived{p, value}).first;
+    }
+    return substitute(known->second.value, known->second.parameter, args[0]);
 }
 
 Compiler::Val Compiler::expand(const std::string& name, const Definition& def,
                                const std::vector<Val>& args) {
     // Without this memo, chains like f(x)=g(x)+g(x) would take exponential time.
-    const auto key = std::make_pair(name, args);
+    const auto key = std::pair(&def, args);
     if (const auto it = expanded_.find(key); it != expanded_.end()) return it->second;
     if (!def.error.empty()) fail("'" + name + "' has an error");
     if (def.body.size() != 1) fail("'" + name + "' isn't a single value");
-    if (!active_.insert(name).second) fail("'" + name + "' is defined in terms of itself");
+    if (!active_.insert(&def).second) fail("'" + name + "' is defined in terms of itself");
     Env env;
     for (std::size_t i = 0; i < args.size(); ++i) env.insert_or_assign(def.params[i], args[i]);
     const Val result = lower(*def.body[0], env);
-    active_.erase(name);
+    active_.erase(&def);
     expanded_.emplace(key, result);
     return result;
 }
@@ -498,24 +588,32 @@ Compiler::Val Compiler::lowerDerivative(const Node& n, const Env& env) {
     Env inner = env;
     inner.insert_or_assign(n.name, p);
     const Val value = lower(*n.kids[0], inner);
-    return derivativeAt(value, p, n.count, lowerName(n.name, env));
+    return substitute(derivatives(value, p, n.count), p, lowerName(n.name, env));
 }
 
-Compiler::Val Compiler::derivativeAt(Val value, int p, int count, Val at) {
-    return broadcast({value, at}, [&](const std::vector<Val>& v) -> Val {
-        auto derived = [&](int of) {
-            for (int i = 0; i < count; ++i) of = derivative(of, p);
-            return substitute(of, p, number(v[1]));
+Compiler::Val Compiler::derivatives(Val of, int p, int count) {
+    return broadcast({of}, [&](const std::vector<Val>& v) -> Val {
+        auto derived = [&](int node) {
+            for (int i = 0; i < count; ++i) node = derivative(node, p);
+            return node;
         };
         if (v[0].isPoint()) return {derived(v[0].x), derived(v[0].y)};
         return derived(v[0].x);
     });
 }
 
+Compiler::Val Compiler::substitute(Val in, int p, Val value) {
+    return broadcast({in, value}, [&](const std::vector<Val>& v) -> Val {
+        const int by = number(v[1]);
+        if (v[0].isPoint()) return {substitute(v[0].x, p, by), substitute(v[0].y, p, by)};
+        return substitute(v[0].x, p, by);
+    });
+}
+
 Compiler::Val Compiler::lowerLoop(const Node& n, const Env& env) {
     const int from = number(lower(*n.kids[0], env)), to = number(lower(*n.kids[1], env));
     Env inner = env;
-    if (n.op != Op::Integral && isConstant(from) && isConstant(to)) {
+    if (keep_ < Keep::Loops && n.op != Op::Integral && isConstant(from) && isConstant(to)) {
         // Writing out short ones is faster, and works for points too.
         const double first = constantValue(from), count = constantValue(to) - first + 1;
         if (count >= 1 && count < 41) {
@@ -530,6 +628,7 @@ Compiler::Val Compiler::lowerLoop(const Node& n, const Env& env) {
         }
     }
     const int p = parameter();
+    if (keep_ != Keep::Nothing) loopNames_.emplace(p, n.name);
     inner.insert_or_assign(n.name, p);
     return broadcast({lower(*n.kids[2], inner)}, [&](const std::vector<Val>& v) -> Val {
         if (v[0].isPoint() && n.op != Op::Product)
@@ -636,6 +735,7 @@ Compiler::Val Compiler::lowerIndex(const Node& n, const Env& env) {
             const double k = std::floor(constantValue(at) + 1e-9);
             return k >= 1 && k <= double(size) ? item(list, std::size_t(k) - 1) : nothing;
         }
+        if (keep_ > Keep::Constants) fail("This depends on what's in a list");
         const int whole = add(Op::Floor, at);
         Val result = nothing;
         for (std::size_t i = size; i-- > 0;)
@@ -765,24 +865,24 @@ Compiler::Val Compiler::lowerListFunction(const Node& n, const Env& env) {
 // ---------------------------------------------------------------- output
 
 Program Compiler::emit(int root, const std::vector<int>& parameters) const {
-    std::vector<int> lastUse(root + 1, -1);
-    lastUse[root] = root + 1;
-    for (int i = root; i >= 0; --i) {
-        if (lastUse[i] < 0) continue;
-        eachKid(nodes_[i], false, [&](int kid) {
-            if (lastUse[kid] < 0) lastUse[kid] = i;
-        });
+    const auto used = nodesFor(root, false);
+    // By node, and only set for those
+    const auto lastUse = std::make_unique_for_overwrite<int[]>(root + 1);
+    const auto reg = std::make_unique_for_overwrite<std::uint16_t[]>(root + 1);
+    for (int i : used) {
+        lastUse[i] = root + 1;
+        eachKid(nodes_[i], false, [&](int kid) { lastUse[kid] = i; });
     }
     Program p;
+    p.hasRange = simplifies_;
     p.inputs = std::uint16_t(2 + parameters.size());
     p.registers = p.inputs;
-    std::vector<std::uint16_t> reg(root + 1), available;
+    std::vector<std::uint16_t> available;
     auto newRegister = [&] {
         if (p.registers >= 20000) fail("Too complex");
         return p.registers++;
     };
-    for (int i = 0; i <= root; ++i) {
-        if (lastUse[i] < 0) continue;
+    for (int i : used) {
         const Value& v = nodes_[i];
         if (v.op == Op::X) {
             p.usesX = true;
@@ -819,12 +919,11 @@ Program Compiler::emit(int root, const std::vector<int>& parameters) const {
                 reg[i] = newRegister();
             }
             // Other ops work elementwise, so a result may reuse an operand's register.
-            std::vector<int> freed;
             eachKid(v, false, [&](int kid) {
                 if (lastUse[kid] != i || isInput(nodes_[kid].op)) return;
-                if (std::find(freed.begin(), freed.end(), kid) == freed.end()) freed.push_back(kid);
+                available.push_back(reg[kid]);
+                lastUse[kid] = -1; // only once, for a a
             });
-            for (int kid : freed) available.push_back(reg[kid]);
             if (!isLoop(v.op)) {
                 if (available.empty()) {
                     reg[i] = newRegister();
@@ -834,10 +933,95 @@ Program Compiler::emit(int root, const std::vector<int>& parameters) const {
                 }
             }
             p.code.push_back({v.op, reg[i], a, b, c, v.imm});
+            p.hasRange &= hasRange(v.op);
         }
     }
     p.result = reg[root];
     return p;
+}
+
+Waves Compiler::waves(int root) {
+    if (!simplifies_) return {};
+    root = simplify(root);
+    const auto used = nodesFor(root, true);
+    if (std::none_of(used.begin(), used.end(),
+                     [&](int i) { return nodes_[i].op == Op::Sin || nodes_[i].op == Op::Cos; }))
+        return {};
+    struct Traits {
+        bool wave = false;  // contains a sine or cosine
+        bool step = false;  // a condition, which is 1 or 0
+        bool varies = false; // depends on x or y
+        bool inner = false; // depends on the variable of a loop
+    };
+    std::vector<Traits> traits(root + 1);
+    std::vector<int> phases, divisors;
+    auto note = [](std::vector<int>& list, int node) {
+        if (std::find(list.begin(), list.end(), node) == list.end()) list.push_back(node);
+    };
+    for (int i : used) {
+        const Value& v = nodes_[i];
+        Traits& t = traits[i];
+        t.varies = v.op == Op::X || v.op == Op::Y;
+        t.inner = v.op == Op::Param;
+        bool steps = false;
+        eachKid(v, true, [&](int kid) {
+            t.wave |= traits[kid].wave, t.varies |= traits[kid].varies;
+            t.inner |= traits[kid].inner, steps |= traits[kid].step;
+        });
+        // It has a pole where this is 0, and may come back from the other end.
+        auto dividesBy = [&](int node) {
+            const Traits& d = traits[node];
+            if (d.varies && !d.wave && !d.inner) note(divisors, node);
+            return !d.varies || (!d.wave && !d.inner);
+        };
+        switch (v.op) {
+        case Op::Const: case Op::X: case Op::Y: case Op::Param: break;
+        case Op::Sin: case Op::Cos:
+            if (steps) return {};
+            // Those in loops make the loop a wave, which ends it below.
+            if (t.varies && !t.inner) note(phases, v.a);
+            t.wave = t.varies;
+            break;
+        case Op::Less: case Op::LessEqual: case Op::Equal:
+            if (t.wave || steps) return {};
+            t.step = true;
+            break;
+        case Op::Min: case Op::Max:
+            if (traits[v.a].step != traits[v.b].step) return {};
+            t.step = steps;
+            break;
+        case Op::Select: // only where a restriction ends the curve
+            if (traits[v.a].wave || traits[v.b].step || !isConstant(v.c) ||
+                !std::isnan(constantValue(v.c)))
+                return {};
+            break;
+        case Op::Pow:
+            if (steps) return {};
+            if (isConstant(v.a) || (isConstant(v.b) && constantValue(v.b) >= 0)) break;
+            if (!dividesBy(v.a)) return {};
+            break;
+        case Op::PowOdd:
+            if (steps || (v.imm < 0 && !dividesBy(v.a))) return {};
+            break;
+        case Op::Div:
+            if (steps || !dividesBy(v.b)) return {};
+            break;
+        // These are continuous wherever they're defined.
+        case Op::Add: case Op::Sub: case Op::Mul: case Op::Neg: case Op::Abs: case Op::PowEven:
+        case Op::Sqrt: case Op::Cbrt: case Op::Exp: case Op::Ln: case Op::Log10: case Op::Asin:
+        case Op::Acos: case Op::Atan: case Op::Sinh: case Op::Cosh: case Op::Tanh: case Op::Asinh:
+        case Op::Acosh: case Op::Atanh: case Op::Erf:
+            if (steps) return {};
+            break;
+        default:
+            if (t.varies) return {};
+        }
+    }
+    if (phases.empty() || phases.size() > 8 || divisors.size() > 8) return {};
+    Waves result;
+    for (const int node : phases) result.phases.push_back(emit(node, {}));
+    for (const int node : divisors) result.divisors.push_back(emit(node, {}));
+    return result;
 }
 
 Compiler::Evaluator::Evaluator(Compiler& c, std::vector<int> roots, std::vector<int> parameters)

@@ -78,11 +78,23 @@ data directories. Run it after changes to the interface.
   quadrature everywhere: near 0/0, with limits close together, and undefined across a pole.
 - The other integrals and sums are evaluated in `runLoops`. If only a limit varies within a
   block, as in `int_0^x f(t) dt`, each value continues from the previous one.
-- "Expression simplification" in the advanced settings turns off solved integrals, `runLoops`
-  and the rewritten powers in `Compiler::power`. New shortcuts like these must follow it too
-  (`Compiler::simplifies_`), as it's there to compare results with and without them.
+- `writeDerivatives` replaces f'(x) in the text of a line with a formula. `Compiler::keep` makes the
+  compiler use nodes that stand for names instead of the values of sliders, pi and so on, and
+  `formulaOf` tries again with fewer names if that fails, as for the size of a list.
+  `Compiler::Writer` (`writer.cpp`) tidies that up and makes text. It may only combine powers if the
+  result is defined for the same values: `sqrt(x)sqrt(x)` isn't `x`. After changes, compare random
+  expressions with their copies, as most mistakes only show in unusual ones.
+- "Expression simplification" in the advanced settings turns off solved integrals, `runLoops`,
+  the rewritten powers in `Compiler::power`, `Compiler::waves`, `Program::hasRange` and
+  `Parametric::straight`. New shortcuts like these must
+  follow it too (`Compiler::simplifies_`), as it's there to compare results with and without them.
 - `analyze()` looks at the whole list on every edit. It has to stay fast, and curves that
-  didn't change must compare equal so that they aren't plotted again.
+  didn't change must compare equal so that they aren't plotted again. All lines share one graph of
+  nodes, so go through what a curve needs with `nodesFor`, never through all of it for every item
+  of a list.
+- `rangesOf` (`ranges.cpp`) finds the range of an equation's values in a rectangle, so that `march`
+  only evaluates where the sign may change. A range may be too wide but never too narrow, and is
+  NaN if a value there may be undefined. A new `Op` works without one (`hasRange(Op)`), just slower.
 - `program.cpp` has the operations twice, with and without AVX2, and picks an `Evaluator` at
   startup (not with MSVC). What the AVX2 functions call has to be `DESMIC_INLINE`, or it runs
   without AVX2, is slow, and may round differently. Hardly anything else gains from AVX2. Don't
@@ -100,19 +112,45 @@ data directories. Run it after changes to the interface.
 - `Plotter` remembers plots by curve and view, so `request` often has the result right away.
   Anything new that a plot depends on must be part of `Curve`, `View` or the detail, or else old
   plots come back. Those seen for a moment are kept longer than those from the middle of a drag.
-- `App::prepareAhead` has idle threads plot the positions of a slider, or the steps next to the
-  current one in the history. The text must be exactly what `setSlider` writes, or it's no use.
-- `PackedGeometry` has to give back the same bits. `Segment::start` isn't stored, as
-  `measureRuns` calculates it again.
+- `App::prepareAhead` has idle threads plot the positions of a slider, or else the next steps of
+  scrolling and those next to the current one in the history. The text must be exactly what
+  `setSlider` writes, or it's no use. All of that pauses while something on the screen is plotted
+  (`Urgent`, `InBackground`), as the interface has to wait if every processor is busy.
+- `PackedGeometry` has to give back the same bits. `Segment::start` and `Geometry::extents` aren't
+  stored, as `measureRuns` and `measureExtents` calculate them again.
 - "Remember plots" in the advanced settings turns all of that off.
 - Plotting happens on worker threads, slightly past the edges of the view so that small
   pans need no new plot.
+- A frame that requested plots waits for them, for up to a third of the time between frames. So most
+  appear together with what caused them, and slow ones still don't hold anything up.
+- Curves that took longer than that the last time are first plotted as a draft, with 1/2 or 1/4 of
+  the detail. `Plotter` replaces it by itself once there was no request for a moment. A new request
+  stops a plot that does so (`Stoppable`). Drafts aren't remembered.
+- No fixed times for what happens in a frame: displays have 60 to 240 Hz and more, so go by
+  `App::frameTime`. A steady rate matters more than any single plot. Nothing in the interface's
+  thread may take a noticeable part of 4 ms, which includes going through all segments.
+- `CurveRenderer` sends large plots over several frames, in small pieces. In a single piece, some
+  drivers take 50 ms for what otherwise takes 2. Until then, it shows the one before.
+- Where a sine goes through a whole period between two samples, `drawBands` draws rectangles instead
+  of a line (`kFilled`). `Compiler::waves` finds the sines, and gives up if there may be a jump that
+  it doesn't know about: a rectangle across one would show something that isn't there.
+- `Pacer` in `main.cpp` holds back input until shortly before a frame is due, so that what's shown is
+  recent. It begins earlier again after a frame that came too late. On Wayland, that needs
+  `SDL_HINT_VIDEO_DOUBLE_BUFFER`, or else SDL keeps each finished frame until the next one is due.
+- `parallelFor` divides a slow plot between threads. Results must not depend on how many there are.
+- Hovering shows one coordinate rounded to pixels, and the other calculated from exactly that number
+  (`trace`). Rounding both to pixels would lose sin(x) when zoomed out.
+- ImGui takes either mouse movement or scrolling in a frame, and leaves the rest for the next.
+  `catchUpWithMouse` in `main.cpp` turns that off when there's nothing else, or the graph falls
+  behind.
 
 ### Adding to it
 
+- **A graph for testing:** `tests/graphs.h` has whole graphs whose lines depend on the first one.
+  `--bench` times all of them while that moves, and `testGraphs` checks their values.
 - **A math function:** `Op` in `program.h` (its order matters: `isLoop`, `isInput` and the
   parser's range of two-argument ops rely on it), `evaluate` in `program.cpp`, `derivative` in
-  `compiler.cpp`, and the table of names in `parser.cpp`.
+  `compiler.cpp`, `functionName` in `writer.cpp`, and the table of names in `parser.cpp`.
 - **Syntax:** `parser.cpp`, and also `formula.cpp`. The latter has its own tolerant version of
   the grammar, and must group things the same way or the display will be misleading.
 - **A saved setting:** `document.h` and both directions in `document.cpp`. Unknown lines are

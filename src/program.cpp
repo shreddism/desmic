@@ -468,6 +468,10 @@ double applyOp(Op op, double a, double b, double c, double imm) {
     return evaluator->one(op, a, b, c, imm);
 }
 
+void applyOp(Op op, const double* a, double imm, double* out, std::size_t n) {
+    evaluator->blocks[std::size_t(op)](out, a, a, a, imm, n);
+}
+
 bool useAvx2([[maybe_unused]] bool use) {
 #ifdef DESMIC_CHOOSE_AVX2
     const bool possible = !use || hasAvx2();
@@ -534,7 +538,30 @@ void runLoops(Op op, const Program& body, const double* inputs, const double* fr
 
 bool Program::operator==(const Program& o) const {
     return inputs == o.inputs && constants == o.constants && code == o.code && loops == o.loops &&
-           registers == o.registers && result == o.result && usesX == o.usesX && usesY == o.usesY;
+           registers == o.registers && result == o.result && usesX == o.usesX &&
+           usesY == o.usesY && hasRange == o.hasRange;
+}
+
+bool Program::isLinear() const {
+    if (usesY || inputs > 2) return false;
+    std::vector<char> varies(registers);
+    varies[0] = true;
+    for (const Instr& i : code) {
+        const bool a = varies[i.a], b = varies[i.b];
+        switch (i.op) {
+        case Op::Add: case Op::Sub: case Op::Neg: varies[i.dst] = a || b; break;
+        case Op::Mul:
+            if (a && b) return false;
+            varies[i.dst] = a || b;
+            break;
+        case Op::Div:
+            if (b) return false;
+            varies[i.dst] = a;
+            break;
+        default: return false;
+        }
+    }
+    return true;
 }
 
 void Program::eval(const double* xs, const double* ys, double* out, std::size_t n) const {

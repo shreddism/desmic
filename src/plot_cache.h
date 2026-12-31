@@ -23,12 +23,12 @@ public:
         std::shared_ptr<const PackedGeometry> plot;
         View view; // that it was made for, which covers the one asked for
     };
-    std::optional<Found> find(const Curve& curve, const View& view, int detail);
-    void add(std::shared_ptr<const Curve> curve, const View& view, int detail,
+    std::optional<Found> find(const Curve& curve, const View& view, double detail);
+    void add(std::shared_ptr<const Curve> curve, const View& view, double detail,
              std::shared_ptr<const PackedGeometry> plot);
     // Lets this one outlast any number of others that aren't marked, such as those that
     // dragging a slider leaves behind.
-    void keep(const Curve& curve, const View& view, int detail);
+    void keep(const Curve& curve, const View& view, double detail);
     void clear();
     std::size_t bytes() const { return passing_.bytes + kept_.bytes; }
 
@@ -37,7 +37,7 @@ private:
         std::size_t hash;
         std::shared_ptr<const Curve> curve;
         View view;
-        int detail;
+        double detail;
         std::shared_ptr<const PackedGeometry> plot;
         std::size_t bytes;
         bool kept = false;
@@ -48,7 +48,7 @@ private:
         std::size_t bytes = 0;
     };
     // Those with the same hash may be for other curves, and other views.
-    Entries::iterator closest(std::size_t hash, const Curve& curve, const View& view, int detail);
+    Entries::iterator closest(std::size_t hash, const Curve& curve, const View& view, double detail);
     void moveToFront(Entries::iterator entry, bool kept);
 
     std::size_t limit_, keepLimit_;

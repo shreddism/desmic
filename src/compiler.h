@@ -4,10 +4,11 @@
 #include <compare>
 #include <functional>
 #include <map>
+#include <numbers>
 #include <optional>
 #include <set>
 #include <string>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "parser.h"
@@ -41,6 +42,21 @@ public:
         auto operator<=>(const Val&) const = default;
     };
     using Env = std::map<std::string, Val>;
+
+    // For writing something out again instead of evaluating it: what stays the way it was
+    // written, rather than turning into its value. Each includes those before it.
+    enum class Keep {
+        Nothing,
+        Locals,    // what only has a meaning where the expression is, like a function's parameters
+        Constants, // pi, e
+        Variables, // sliders, points
+        Loops,     // sums, even short ones
+        Lists,     // variables with a list
+    };
+    // Has to come before everything else. Returns what the locals stand for.
+    Env keep(Keep keep, const std::set<std::string>& locals);
+    // Text for a value found that way, close to how one would write it by hand.
+    std::string write(Val v) const;
 
     Val lower(const Node& n, const Env& env);
     // The value of a definition, given its arguments.
@@ -88,18 +104,24 @@ public:
     int derivative(int of, int parameter);
     int substitute(int in, int parameter, int value);
 
-    // Makes x and y themselves unavailable, except through an environment.
-    void forbidCoordinates(std::string message) { forbidden_ = std::move(message); }
+    // Makes x and y themselves unavailable, except through an environment. Fails if they've been
+    // used already.
+    void forbidCoordinates(std::string message);
 
     bool isConstant(int v) const { return nodes_[v].op == Op::Const; }
     bool isConstant(Val v) const;
     double constantValue(int v) const { return nodes_[v].imm; }
+
+    bool uses(int root, int input); // whether a program for it would
 
     Program emit(int root) { return emit(simplify(root), {}); }
     // A program that is positive where the condition holds and negative elsewhere.
     Program emitCondition(int condition) {
         return emit(add(Op::Sub, condition, constant(0.5)));
     }
+
+    // Empty if there are none, or if the function may jump in a way that isn't described there.
+    Waves waves(int root);
 
     // Values of several nodes that depend only on the given parameters.
     class Evaluator {
@@ -123,9 +145,8 @@ private:
         double imm;
         bool operator==(const Value& v) const;
     };
-    struct ValueHash {
-        std::size_t operator()(const Value& v) const;
-    };
+    static std::size_t hash(const Value& v);
+    int& placeOf(const Value& v); // in shared_
     struct Loop {
         int body, parameter;
         std::vector<int> free; // inputs that the body uses, apart from its own parameter
@@ -133,6 +154,7 @@ private:
     };
 
     class IntegralSolver; // in integrals.cpp
+    class Writer;         // in writer.cpp
 
     int add(Op op, int a = -1, int b = -1, double imm = 0, int c = -1);
     // These leave out zeros and ones, which keeps results small, and defined wherever they
@@ -155,6 +177,12 @@ private:
     Val operation(Op op, Val a, std::optional<Val> b);
     Val fold(Op op, Val list);
 
+    // Stands for something by its name, with `keep`.
+    int symbol(const std::string& name, bool maybeList = false);
+    bool isSymbol(int v, const std::string& name) const;
+    int pi() { return keep_ != Keep::Nothing ? symbol("pi") : constant(std::numbers::pi); }
+    int degree() { return add(Op::Div, pi(), constant(180)); }
+
     std::vector<Val> lowerAll(const std::vector<NodePtr>& nodes, const Env& env);
     Val lowerName(const std::string& name, const Env& env);
     Val lowerCall(const Node& n, const Env& env);
@@ -166,30 +194,47 @@ private:
     Val lowerListFunction(const Node& n, const Env& env);
     Val lowerLoop(const Node& n, const Env& env);
     Val lowerDerivative(const Node& n, const Env& env);
-    // `count` times by a parameter, and then with `at` in its place.
-    Val derivativeAt(Val of, int parameter, int count, Val at);
+    // `count` times by a parameter, whose place something else can take afterwards.
+    Val derivatives(Val of, int parameter, int count);
+    Val substitute(Val in, int parameter, Val value);
     std::vector<double> constants(Val list, const std::string& what) const;
     std::vector<int> range(int from, std::optional<int> second, int to);
 
     Program emit(int root, const std::vector<int>& parameters) const;
     // What a value depends on. For loops, that's either their body or just what it uses.
     template <class F> void eachKid(const Value& v, bool intoLoops, F f) const;
-    // Element i is about node first + i; older ones are left out.
-    std::vector<char> reachable(int root, bool intoLoops, int first = 0) const;
+    // The nodes for a value, each after those that it needs, without those older than `first`.
+    // Takes no longer if there's a lot else in the graph, as in a list with hundreds of curves.
+    std::vector<int> nodesFor(int root, bool intoLoops, int first = 0) const;
 
     const Definitions& defs_;
     bool degrees_, simplifies_;
     std::vector<Value> nodes_;
-    std::unordered_map<Value, int, ValueHash> shared_;
+    std::vector<int> shared_; // where each node is, by hash; -1 for nothing
+    mutable std::vector<int> seen_; // by nodesFor: the last time that it came across each node
+    mutable int time_ = 0;
     std::vector<std::vector<Val>> lists_;
     std::map<std::vector<Val>, int> sharedLists_;
     std::vector<Loop> loops_;
     std::map<Loop, int> sharedLoops_;
-    std::map<std::pair<std::string, std::vector<Val>>, Val> expanded_;
-    std::set<std::string> active_;
+    std::map<std::pair<const Definition*, std::vector<Val>>, Val> expanded_;
+    struct Derived {
+        int parameter;
+        Val value;
+    };
+    std::map<std::pair<const Definition*, int>, Derived> derived_; // f', f'' and so on
+    std::set<const Definition*> active_;
     std::string forbidden_;
+    bool usedCoordinates_ = false; // while that was allowed
     int depth_ = 0;
     int nextParameter_ = 0;
+
+    Keep keep_ = Keep::Nothing;
+    std::set<std::string> locals_;
+    std::map<std::string, int> symbols_;
+    std::map<int, std::string> loopNames_; // by parameter
+    std::set<int> maybeLists_;             // symbols
+    int keptLists_ = 0;
 };
 
 template <class F> void Compiler::eachKid(const Value& v, bool intoLoops, F f) const {

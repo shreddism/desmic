@@ -94,6 +94,8 @@ struct Part {
         return false;
     }
 
+    // Where a line is a solid band, there's no point in looking for intersections.
+    bool isBand(std::size_t i) const { return geometry->segments[i].kind == kFilled; }
     Line segment(std::size_t i) const {
         const Segment& s = geometry->segments[i];
         const double x = (geometry->originX - frame->originX) / frame->unitsX;
@@ -196,6 +198,7 @@ Place closestPlace(const Part& part, Vec p) {
     double best = std::numeric_limits<double>::infinity();
     Place place{p};
     for (std::size_t i = part.first; i < part.last && part.isPath(); ++i) {
+        if (part.isBand(i)) continue;
         const Line s = part.segment(i);
         const Vec d = s.b - s.a;
         const double along = dot(d, d) > 0 ? std::clamp(dot(p - s.a, d) / dot(d, d), 0.0, 1.0) : 0;
@@ -425,7 +428,7 @@ std::vector<Intersection> intersections(const PlottedCurve& curve, std::span<con
     Grid grid(box);
     for (std::size_t p = own > 1 ? 0 : own; p < parts.size(); ++p)
         for (std::size_t i = parts[p].first; i < parts[p].last; ++i)
-            if (!grid.add(parts[p].segment(i), {std::uint32_t(p), std::uint32_t(i)})) return {};
+            if (!parts[p].isBand(i) && !grid.add(parts[p].segment(i), {std::uint32_t(p), std::uint32_t(i)})) return {};
 
     const double pixels = std::max(std::fabs(frame.originX / frame.unitsX), std::fabs(frame.originY / frame.unitsY));
     const double tolerance = std::max(1e-6, 1e-14 * pixels);
@@ -444,6 +447,7 @@ std::vector<Intersection> intersections(const PlottedCurve& curve, std::span<con
         const Part& a = parts[p];
         hits.clear();
         for (std::size_t i = a.first; i < a.last; ++i) {
+            if (a.isBand(i)) continue;
             const Line line = a.segment(i);
             visits += grid.find(line, nearby);
             if (visits > kMaxVisits) return {};

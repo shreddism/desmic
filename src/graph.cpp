@@ -1,5 +1,6 @@
 #include "app.h"
 
+#include <SDL3/SDL_video.h>
 #include <imgui_stdlib.h>
 
 #include <algorithm>
@@ -75,21 +76,6 @@ void outlinedText(ImDrawList* dl, ImVec2 p, ImU32 color, ImU32 outline, const st
     dl->AddText(p, color, text.c_str());
 }
 
-// Shows as many digits as are meaningful when a pixel stands for `units`.
-std::string readoutNumber(double v, double units) {
-    if (std::fabs(v) < units / 100) return "0";
-    if (std::fabs(v) >= 1e9 || (v != 0 && std::fabs(v) < 1e-5)) return shortNumber(v, 6);
-    char buffer[400];
-    const int decimals = std::clamp(int(std::ceil(-std::log10(std::max(units, 1e-16)))) + 1, 0, 16);
-    std::snprintf(buffer, sizeof buffer, "%.*f", decimals, v);
-    std::string s = buffer;
-    if (s.find('.') != s.npos) {
-        s.erase(s.find_last_not_of('0') + 1);
-        if (s.back() == '.') s.pop_back();
-    }
-    return s == "-0" ? "0" : s;
-}
-
 } // namespace
 
 double clampUnits(double units, double center) {
@@ -113,12 +99,6 @@ std::pair<double, double> App::toWorld(ImVec2 p) const {
             fromAxis(view_.cy - (p.y - graphPos_.y - view_.height / 2) * view_.unitsY, view_.logY)};
 }
 
-double App::unitsAt(bool isX, double value) const {
-    const double units = isX ? view_.unitsX : view_.unitsY;
-    if (!(isX ? view_.logX : view_.logY)) return units;
-    return std::max(std::fabs(value) * std::numbers::ln10 * units, 1e-300);
-}
-
 void App::zoom(double factorX, double factorY, ImVec2 about) {
     const double dx = about.x - graphPos_.x - view_.width / 2;
     const double dy = -(about.y - graphPos_.y - view_.height / 2);
@@ -128,6 +108,19 @@ void App::zoom(double factorX, double factorY, ImVec2 about) {
     view_.cy += dy * (view_.unitsY - nextY);
     view_.unitsX = nextX;
     view_.unitsY = nextY;
+}
+
+// Zooms by this many steps of the mouse wheel.
+void App::scroll(float wheel) {
+    const double factor = std::pow(0.88, wheel);
+    // As in Desmos, zooming in close to the origin leaves the origin where it is. Zooming
+    // out still pulls it toward the mouse, so going back and forth centers it there.
+    const ImVec2 origin = toScreen(0, 0);
+    const bool nearOrigin = std::fabs(scrollAt_.x - origin.x) < 50 &&
+                            std::fabs(scrollAt_.y - origin.y) < 50;
+    zoom(scrollAxis_ == Axis::Y ? 1 : factor, scrollAxis_ == Axis::X ? 1 : factor,
+         wheel > 0 && nearOrigin ? origin : scrollAt_);
+    limitView();
 }
 
 // Numbers end near 10^308, and so do logarithmic axes.
@@ -220,8 +213,10 @@ void App::drawGraph() {
     // The graph itself goes underneath all windows.
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     dl->PushClipRect(graphPos_, {graphPos_.x + size.x, graphPos_.y + size.y});
+    const bool requested = requestCurves();
     drawGrid(dl);
-    updateCurves();
+    if (requested) plotter_.waitForPlots(frameTime() / 3);
+    collectCurves();
     updateIntersections();
     dl->AddCallback(
         [](const ImDrawList*, const ImDrawCmd* cmd) {
@@ -328,16 +323,11 @@ void App::handleWheel(bool hovered) {
     // Some systems turn Shift+scroll into horizontal scrolling.
     const float wheel = io.MouseWheel != 0 || !io.KeyShift ? io.MouseWheel : io.MouseWheelH;
     if (wheel != 0) {
-        const double factor = std::pow(0.88, wheel);
-        // As in Desmos, zooming in close to the origin leaves the origin where it is. Zooming
-        // out still pulls it toward the mouse, so going back and forth centers it there.
-        const ImVec2 origin = toScreen(0, 0);
-        const bool nearOrigin = std::fabs(io.MousePos.x - origin.x) < 50 &&
-                                std::fabs(io.MousePos.y - origin.y) < 50;
-        zoom(axis == Axis::Y ? 1 : factor, axis == Axis::X ? 1 : factor,
-             wheel > 0 && nearOrigin ? origin : io.MousePos);
         scrollAxis_ = axis;
         scrollAt_ = io.MousePos;
+        scroll(wheel);
+        scrolled_ = wheel;
+        scrolledView_ = view_;
     }
     // Shift also types capitals, so be sure it's meant.
     if (scrollAxis_ != Axis::None || (io.KeyShift && usingMouse_)) highlight_ = axis;
@@ -434,33 +424,19 @@ std::optional<App::PointRef> App::pointNear(ImVec2 p, bool movableOnly) {
 
 std::optional<App::CurvePlace> App::curveNear(ImVec2 at) const {
     const bool touch = ImGui::GetIO().MouseSource == ImGuiMouseSource_TouchScreen;
-    const double reach = touch ? kFingerDistance : kGrabDistance;
-    const auto [mx, my] = toWorld(at);
+    const auto [x, y] = toWorld(at);
     std::optional<CurvePlace> best;
-    double bestDistance = reach;
+    double bestDistance = touch ? kFingerDistance : kGrabDistance;
     for (int i = 0; i < int(rows_.size()); ++i) {
         const Row& r = rows_[i];
         if (!r.visible || !r.analysis.curve) continue;
-        auto consider = [&](double x, double y) {
-            const ImVec2 p = toScreen(x, y);
-            const double distance = std::hypot(p.x - at.x, p.y - at.y);
-            if (!(distance < bestDistance)) return false;
-            bestDistance = distance;
-            best = CurvePlace{i, x, y};
-            return true;
-        };
-        // Follow the mouse exactly along functions. Elsewhere, and where they're
-        // steep, use the closest spot on the drawn line.
-        bool found = false;
-        for (const Boundary& b : r.analysis.curve->boundaries) {
-            if (b.type == Boundary::YofX) found |= consider(mx, b.function(mx, mx));
-            if (b.type == Boundary::XofY) found |= consider(b.function(my, my), my);
-        }
-        if (found) continue;
-        if (const auto geometry = plotter_.result(r.id))
-            if (const auto p = nearestOnLine(*geometry, mx, my, reach))
-                if (consider(p->x, p->y) && !geometry->parameters.empty() && r.analysis.parameter != "θ")
-                    best->parameter = readoutNumber(p->t, p->tUnits);
+        const auto geometry = plotter_.result(r.id);
+        auto place = trace(*r.analysis.curve, geometry.get(), view_, x, y, bestDistance,
+                           r.analysis.parameter != "θ");
+        if (!place) continue;
+        const ImVec2 p = toScreen(place->x, place->y);
+        bestDistance = std::hypot(p.x - at.x, p.y - at.y);
+        best = CurvePlace{i, std::move(*place)};
     }
     return best;
 }
@@ -506,7 +482,8 @@ void App::movePoint(PointRef ref, double x, double y) {
     const Point point = r.analysis.points[ref.point];
     // y comes later in the text, so changing it first keeps x's position valid.
     for (const auto& [c, value, units] :
-         {std::tuple(point.y, y, unitsAt(false, y)), std::tuple(point.x, x, unitsAt(true, x))}) {
+         {std::tuple(point.y, y, view_.unitsAt(false, y)),
+          std::tuple(point.x, x, view_.unitsAt(true, x))}) {
         if (!std::isfinite(value)) continue;
         if (c.column >= 0) {
             r.input.columns[c.column].cells[c.row] = formatNumber(roundTo(value, pixelStep(units)));
@@ -549,9 +526,17 @@ void App::drawButtons() {
 
 // ---------------------------------------------------------------- curves
 
-void App::updateCurves() {
+std::chrono::duration<double> App::frameTime() const {
+    const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_));
+    const double rate = mode && mode->refresh_rate > 0 ? mode->refresh_rate : 60;
+    return std::chrono::duration<double>(1 / rate);
+}
+
+bool App::requestCurves() {
     plotter_.remember(preferences_.rememberPlots);
-    items_.clear();
+    plotter_.setPace(frameTime() / 3); // as long as the wait below
+    int selected = -1;
+    bool requested = false;
     for (Row& r : rows_) {
         if (!r.visible || !r.analysis.curve) {
             if (r.plotted) plotter_.remove(r.id);
@@ -566,7 +551,17 @@ void App::updateCurves() {
             r.plottedView = plotter_.request(r.id, r.analysis.curve, view_, detail);
             r.plotted = r.analysis.curve;
             r.plottedDetail = detail;
+            requested = true;
         }
+        if (r.id == selected_) selected = r.id;
+    }
+    plotter_.intersect(selected);
+    return requested;
+}
+
+void App::collectCurves() {
+    items_.clear();
+    for (const Row& r : rows_) {
         const Style& s = r.style;
         const Color c = baseColor(s);
         // One from before an axis became logarithmic would end up somewhere else.
@@ -578,7 +573,7 @@ void App::updateCurves() {
 
 void App::prepareAhead() {
     if (!preferences_.rememberPlots) prepared_ = {};
-    else if (!prepareSlider()) prepareHistory();
+    else if (!prepareSlider()) prepareSteps();
 }
 
 PlottedLines App::plottedLines() const {
@@ -630,9 +625,9 @@ bool App::prepareSlider() {
     return true;
 }
 
-// Most of the steps next to this one are remembered. This is for those that aren't, for
-// example because the window had another size then.
-void App::prepareHistory() {
+// What's next if scrolling goes on, and steps in the history. Most of those next to this one are
+// remembered, but not if the window had another size then, for example.
+void App::prepareSteps() {
     if (held_) return;
     Prepared& p = prepared_;
     PlottedLines settings{{}, {}, settings_.degrees, preferences_.simplify,
@@ -642,6 +637,16 @@ void App::prepareHistory() {
         return;
     p = {-1, history_.revision(), std::make_shared<const PlottedLines>(settings), {}, view_, {}};
     std::vector<Upcoming> upcoming;
+    // Touchpads scroll by any amount, so there's no telling where that leads.
+    if (scrolledView_ == view_ && scrolled_ != 0 && scrolled_ == std::round(scrolled_)) {
+        const auto lines = std::make_shared<const PlottedLines>(plottedLines());
+        const View now = view_;
+        for (const float wheel : {scrolled_, scrolled_, scrolled_}) {
+            scroll(wheel);
+            upcoming.push_back({lines, view_});
+        }
+        view_ = now;
+    }
     for (const int steps : {-1, 1, -2, 2}) {
         const History::State* state = history_.nearby(steps);
         if (!state) continue;
@@ -657,10 +662,6 @@ void App::prepareHistory() {
 }
 
 void App::updateIntersections() {
-    int id = -1;
-    for (const Row& r : rows_)
-        if (r.id == selected_ && r.plotted) id = r.id;
-    plotter_.intersect(id);
     auto found = plotter_.intersections();
     if (found == intersections_) return;
     // Labels stay with their intersections when those move, as while dragging a slider.
@@ -688,7 +689,8 @@ void App::renderCurves() {
     renderer_.draw(items_, view_, int(std::lround(graphPos_.x * s)),
                    int(std::lround(graphPos_.y * s)), int(std::lround(view_.width * s)),
                    int(std::lround(view_.height * s)),
-                   int(std::lround(io.DisplaySize.y * io.DisplayFramebufferScale.y)), s);
+                   int(std::lround(io.DisplaySize.y * io.DisplayFramebufferScale.y)), s,
+                   frameTime());
 }
 
 // ---------------------------------------------------------------- grid
@@ -891,8 +893,12 @@ void App::drawGrid(ImDrawList* dl) const {
 
 // ---------------------------------------------------------------- points and tracing
 
-std::string App::coordinates(double x, double y) const {
-    return "(" + readoutNumber(x, unitsAt(true, x)) + ", " + readoutNumber(y, unitsAt(false, y)) + ")";
+std::string App::coordinates(double x, double y, double error) const {
+    auto text = [&](bool isX, double value) {
+        const double units = view_.unitsAt(isX, value);
+        return error > 0 ? exactNumber(value, units, error * units) : exactNumber(value, units);
+    };
+    return "(" + text(true, x) + ", " + text(false, y) + ")";
 }
 
 void App::connectPoints(ImDrawList* dl, const Row& r) const {
@@ -918,6 +924,9 @@ void App::drawIntersections(ImDrawList* dl, bool hovered) const {
                           ? intersectionNear(mouse)
                           : std::nullopt;
     auto same = [](const Intersection& a, const Intersection& b) { return a.x == b.x && a.y == b.y; };
+    auto readout = [&](const Intersection& i) {
+        drawReadout(dl, toScreen(i.x, i.y), coordinates(i.x, i.y, 1e-6), false);
+    };
     auto dot = [&](const Intersection& i, bool strong) {
         const ImVec2 p = toScreen(i.x, i.y);
         dl->AddCircleFilled(p, strong ? 6.5f : 5.5f, blend(0));
@@ -930,9 +939,9 @@ void App::drawIntersections(ImDrawList* dl, bool hovered) const {
                             p.y >= graphPos_.y && p.y <= graphPos_.y + float(view_.height);
         if (!inView || (near && same(i, *near))) continue;
         dot(i, true);
-        drawReadout(dl, i.x, i.y, {}, false);
+        readout(i);
     }
-    if (near) dot(*near, true), drawReadout(dl, near->x, near->y, {}, false); // on top
+    if (near) dot(*near, true), readout(*near); // on top
 }
 
 void App::drawPoints(ImDrawList* dl, bool hovered) const {
@@ -940,16 +949,15 @@ void App::drawPoints(ImDrawList* dl, bool hovered) const {
     // What the readout describes: a point if one is close, otherwise a curve. Intersections
     // have their own.
     const Style* readout = nullptr;
-    double readoutX = 0, readoutY = 0;
+    ImVec2 readoutAt;
+    std::string readoutText;
     bool onCurve = false;
-    std::string parameter; // shown in front of the coordinates
     if (hovered && drag_ == Drag::None && !intersectionNear(mouse)) {
-        if (auto place = curveNear(mouse)) {
+        if (const auto place = curveNear(mouse)) {
             readout = &rows_[place->row].style;
-            readoutX = place->x;
-            readoutY = place->y;
+            readoutAt = toScreen(place->trace.x, place->trace.y);
+            readoutText = place->trace.text;
             onCurve = true;
-            parameter = std::move(place->parameter);
         }
     }
 
@@ -981,10 +989,9 @@ void App::drawPoints(ImDrawList* dl, bool hovered) const {
             }
             if (highlighted) {
                 readout = &s;
-                readoutX = x;
-                readoutY = y;
+                readoutAt = p;
+                readoutText = coordinates(x, y);
                 onCurve = false;
-                parameter.clear();
             }
             if (s.point == PointStyle::Filled) {
                 dl->AddCircleFilled(p, radius, color);
@@ -1004,21 +1011,17 @@ void App::drawPoints(ImDrawList* dl, bool hovered) const {
     }
     if (!readout) return;
 
-    const ImVec2 p = toScreen(readoutX, readoutY);
     if (onCurve) {
-        dl->AddCircleFilled(p, 5.5f, blend(0));
-        dl->AddCircleFilled(p, 4, color(*readout));
+        dl->AddCircleFilled(readoutAt, 5.5f, blend(0));
+        dl->AddCircleFilled(readoutAt, 4, color(*readout));
     }
     // Labels sit above and to the right of a point, so its readout goes below.
     const bool below = !onCurve && readout->label && !readout->labelText.empty();
-    drawReadout(dl, readoutX, readoutY, parameter, below);
+    drawReadout(dl, readoutAt, readoutText, below);
 }
 
 // A box with the coordinates, next to that position.
-void App::drawReadout(ImDrawList* dl, double x, double y, const std::string& parameter, bool below) const {
-    const ImVec2 p = toScreen(x, y);
-    std::string text = coordinates(x, y);
-    if (!parameter.empty()) text = "(" + parameter + ", " + text + ")";
+void App::drawReadout(ImDrawList* dl, ImVec2 p, const std::string& text, bool below) const {
     const ImVec2 extent = ImGui::CalcTextSize(text.c_str());
     ImVec2 at{p.x + 16, below ? p.y + 16 : p.y - extent.y - 16};
     if (at.x + extent.x + 8 > graphPos_.x + float(view_.width)) at.x = p.x - extent.x - 14;

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <numbers>
 #include <span>
 #include <string>
@@ -17,13 +18,17 @@
 
 #include "document.h"
 #include "formula_edit.h"
+#include "graphs.h"
 #include "history.h"
 #include "intersections.h"
 #include "plot.h"
 #include "packed.h"
+#include "parallel.h"
 #include "plot_cache.h"
 #include "plotter.h"
 #include "program.h"
+#include "ranges.h"
+#include "trace.h"
 #include "vector_math.h"
 
 using namespace desmic;
@@ -646,6 +651,9 @@ static void testCalculus() {
     at("d/dx x^2+1", 3, 7);
     at("3 d/dx x^2", 3, 18);
     at("d/dx d/dx sin(x)", 1, -std::sin(1.0));
+    // Undefined where the function is
+    at("d/dx {x>0: x^2}", 3, 6);
+    at("d/dx {x>0: x^2}", -3, kNaN);
     at("y=d/dx x^2/2", 3, 3);
     const auto r = analyze(std::vector<std::string>{"f(x)=x^3", "f'(2)", "f''(2)", "y=f'(x)", "f'([1,2])", "g(t)=(t^2,t^3)", "g'(2)",
                                                     "d/da a^2", "a=5", "c=f'(1)", "y=f(a)+f'(a)(x-a)", "F(x)=int_0^x f(t) dt", "F(2)", "F'(2)", "d/dy (x y)=y"});
@@ -1251,10 +1259,11 @@ static void testPlots() {
     };
     CHECK(ringError(1) > 0.05, "rings are too easy a test (off by %g)", ringError(1));
     CHECK(ringError(kMaxDetail) < 0.01, "rings are off by %g", ringError(kMaxDetail));
-    // The wave goes up and down more than five times in each of these 0.6 pixel wide columns.
+    // The wave goes up and down almost 200 times in each of these 0.6 pixel wide columns. Because
+    // of floor, it can't be sure that this is continuous, and has to follow it.
     auto fullColumns = [&](int detail) {
         std::vector<std::pair<float, float>> range(1600);
-        for (const Segment& s : plotOf("5sin(3000x)", v, detail).segments) {
+        for (const Segment& s : plotOf("5sin(100000x)floor(1.5+0x)", v, detail).segments) {
             const int i = int((0.5 * (s.ax + s.bx) + 480) / 0.6);
             if (i < 0 || i >= int(range.size())) continue;
             range[i].first = std::min({range[i].first, s.ay, s.by});
@@ -1324,7 +1333,7 @@ static void testRegions() {
 
     const Geometry mixed = plotOf("x^2<y<=4", v);
     bool any[2] = {};
-    for (const Segment& s : mixed.segments) any[s.dashed != 0] = true;
+    for (const Segment& s : mixed.segments) any[s.kind == kDashed] = true;
     CHECK(any[0] && any[1], "strict and inclusive edges");
 
     // Each curve is traced once, however long the range.
@@ -1528,9 +1537,236 @@ static void testPacking() {
         g.parameters.emplace_back(number(), number());
         for (int k = 0; k < 3; ++k) g.triangles.push_back({number(), number()});
     }
-    measureRuns(g.segments);
+    g.ends = {1000, 3000};
+    measureRuns(g);
     CHECK(sameBits(PackedGeometry(g).unpack(), g), "arbitrary numbers changed by packing");
     CHECK(sameBits(PackedGeometry(Geometry{}).unpack(), Geometry{}), "nothing to pack");
+}
+
+// Whatever the zoom, the numbers that are shown must belong together.
+static void testTracing() {
+    struct Shown {
+        double x = NAN, y = NAN, t = NAN;
+        std::string text = "nothing";
+    };
+    auto shown = [](const char* s, const View& v, double x, double y) {
+        const Curve curve = *one(s).curve;
+        const Geometry g = plot(curve, v);
+        Shown r;
+        if (const auto found = trace(curve, &g, v, x, y, 12, true)) {
+            r.text = found->text;
+            if (std::sscanf(r.text.c_str(), "(%lf, (%lf, %lf))", &r.t, &r.x, &r.y) != 3)
+                r.t = NAN, std::sscanf(r.text.c_str(), "(%lf, %lf)", &r.x, &r.y);
+        }
+        return r;
+    };
+    auto check = [](const char* s, const Shown& r, double difference, double tolerance) {
+        CHECK(std::fabs(difference) <= tolerance, "%s: %s is off by %g", s, r.text.c_str(), difference);
+    };
+    for (const double units : {1e-9, 0.02, 2.0, 300.0}) {
+        const View v{520, 0, units, units, 940, 800};
+        const double x = 520 + 3.7234 * units;
+        const Shown r = shown("sin(x)", v, x, std::sin(x));
+        check("sin(x)", r, r.y - std::sin(r.x), 1e-5);
+        CHECK(std::fabs(r.x - x) < 0.1 * units, "sin(x): %s isn't under the mouse", r.text.c_str());
+    }
+    CHECK(shown("sin(x)", View{0, 0, 2, 2, 940, 800}, 101.93, 3).text == "(101.9, 0.979715)", "got %s",
+          shown("sin(x)", View{0, 0, 2, 2, 940, 800}, 101.93, 3).text.c_str());
+    // The function's value right at the mouse can be far away where it's steep.
+    const View flat{0, 0, 0.5, 0.01, 940, 800};
+    Shown r = shown("sin(x)", flat, 40.2, 0.52);
+    CHECK(std::fabs(r.x - 40.2) < 6, "steep: %s", r.text.c_str());
+    check("steep", r, r.y - std::sin(r.x), 1e-3);
+    r = shown("x=sin(y)", View{0, 0, 2, 2, 940, 800}, 1, 101.93);
+    check("x=sin(y)", r, r.x - std::sin(r.y), 1e-5);
+    for (const double units : {0.02, 1.0}) {
+        r = shown("x^2+y^2=25", View{0, 0, units, units, 940, 800}, 3.05, 4.05);
+        check("circle", r, std::hypot(r.x, r.y) - 5, 1e-4);
+        r = shown("(3cos(2pi t),3sin(2pi t))", View{0, 0, units, units, 940, 800}, 0.1, 3);
+        check("parametric x", r, r.x - 3 * std::cos(2 * std::numbers::pi * r.t), 1e-4);
+        check("parametric y", r, r.y - 3 * std::sin(2 * std::numbers::pi * r.t), 1e-4);
+    }
+    r = shown("x^2", View{2, 4, 0.01, 0.01, 940, 800, true, true}, 105, 11000);
+    check("log axes", r, r.y / (r.x * r.x) - 1, 1e-4);
+    r = shown("x-10^12", View{1e12, 0, 0.01, 0.01, 940, 800}, 1e12 + 1.2345, 1.2345);
+    check("far from the origin", r, r.y - (r.x - 1e12), 1e-5);
+    r = shown("sqrt(x)", View{0, 0, 1, 1, 940, 800}, 0.0004, 0);
+    check("end of the domain", r, r.y - std::sqrt(r.x), 1e-4);
+    CHECK(shown("1/x", View{0, 0, 0.02, 0.02, 940, 800}, 3, 5).text == "nothing", "nothing is near");
+
+    // While the plot of a changed curve isn't there yet
+    const View v{0, 0, 0.02, 0.02, 940, 800};
+    const Geometry old = plotOf("[1,2,3]x", v);
+    CHECK(!trace(*one("(t,3)").curve, &old, v, 1, 2, 12, true), "an outdated plot is ignored");
+
+    CHECK(exactNumber(std::cos(std::numbers::pi / 2), 0.02) == "0", "rounding errors aren't shown");
+    CHECK(exactNumber(1.23456789, 50) == "1.23457" && exactNumber(2, 50) == "2", "calculated numbers");
+    CHECK(exactNumber(3e-9, 0.02, 2e-8) == "0" && exactNumber(3e-9, 0.02) == "3e-09", "small ones");
+    CHECK(readoutNumber(1234.5678, 0.02) == "1234.568" && readoutNumber(-0.0001, 0.02) == "0", "rounded to pixels");
+}
+
+// Curves that go up and down more than once per pixel are drawn as rectangles.
+static void testBands() {
+    const View v{0, 0, 0.02, 0.02, 900, 600};
+    auto bands = [&](const char* s, const View& view) {
+        std::vector<Segment> found;
+        for (const Segment& segment : plotOf(s, view).segments)
+            if (segment.kind == kFilled) found.push_back(segment);
+        return found;
+    };
+    const auto wave = plotOf("5sin(1000x)", v).segments;
+    CHECK(wave.size() == 1 && wave[0].kind == kFilled && std::fabs(wave[0].ay + 250) < 0.01 &&
+              std::fabs(wave[0].by - 250) < 0.01 && wave[0].ax < -450 && wave[0].bx > 450,
+          "a plain wave has %zu segments", wave.size());
+    const auto sideways = bands("x=3cos(5000y)", v);
+    CHECK(sideways.size() == 1 && std::fabs(sideways[0].bx - 150) < 0.01 && sideways[0].by > 300,
+          "a wave along y");
+
+    struct Case {
+        const char* text;
+        double (*f)(double);
+        double tolerance; // pixels
+    };
+    for (const Case& c : {Case{"x sin(3000x)", [](double x) { return x * std::sin(3000 * x); }, 1},
+                          Case{"sin(1000x)/x", [](double x) { return std::sin(1000 * x) / x; }, 1},
+                          Case{"sin(1000x)^2+x", [](double x) { return std::pow(std::sin(1000 * x), 2) + x; }, 1},
+                          Case{"1/x+sin(2000x)", [](double x) { return 1 / x + std::sin(2000 * x); }, 1},
+                          Case{"sin(1000x)+sin(1414x)", [](double x) { return std::sin(1000 * x) + std::sin(1414 * x); }, 2}}) {
+        const auto found = bands(c.text, v);
+        double most = 0;
+        std::size_t compared = 0;
+        for (const Segment& s : found) {
+            if (s.ax < -400 || s.bx > 400 || s.bx - s.ax > 1.5 || s.ay < -300 || s.by > 300) continue;
+            double low = INFINITY, high = -INFINITY;
+            for (int i = 0; i <= 20000; ++i) {
+                const double y = c.f((s.ax + (s.bx - s.ax) * i / 20000.) * 0.02) / 0.02;
+                low = std::min(low, y), high = std::max(high, y);
+            }
+            most = std::max({most, std::fabs(low - s.ay), std::fabs(high - s.by)});
+            ++compared;
+        }
+        CHECK(compared > 50 && most < c.tolerance, "%s: %zu bands, off by up to %g", c.text, compared, most);
+    }
+
+    // Where a curve jumps, a band would connect what isn't.
+    CHECK(bands("floor(x)+sin(1000x)", v).empty() && bands("{x<1:sin(1000x),3}", v).empty() &&
+              bands("tan(x)+sin(1000x)", v).empty() && bands("1/sin(1000x)", v).empty(),
+          "bands across jumps");
+    for (const Segment& s : bands("1/x+sin(2000x)", v))
+        CHECK(!(s.ax < 0 && s.bx > 0), "a band across a pole");
+    for (const Segment& s : bands("5sin(1000x){x>1}", v))
+        CHECK(s.ax >= 49, "a band outside of the restriction, at %g", s.ax);
+    CHECK(!bands("5sin(1000x){x>1}", v).empty(), "no bands with a restriction");
+    CHECK(bands("5sin(x)", v).empty() && bands("int_0^1 sin(1000x t) dt", v).empty(), "needless bands");
+    const std::vector<Input> plain{Input{"5sin(1000x)"}};
+    CHECK(plot(*analyze(plain, false, false)[0].curve, v).segments.size() > 1,
+          "bands without simplification");
+    const auto degrees = plot(*analyze(plain, true)[0].curve, v).segments;
+    CHECK(degrees.size() > 100, "in degrees, it's a normal curve");
+
+    // Hovering finds a place in the band where the curve really is.
+    const Curve curve = *one("5sin(1000x)").curve;
+    const Geometry g = plot(curve, v);
+    for (const double y : {-4.5, 0.3, 2.0}) {
+        const auto found = trace(curve, &g, v, 3.01, y, 12, false);
+        CHECK(found && std::fabs(found->y - y) < 0.02 && std::fabs(found->x - 3.01) < 0.03 &&
+                  std::fabs(5 * std::sin(1000 * found->x) - found->y) < 1e-6,
+              "hovering at %g: %s", y, found ? found->text.c_str() : "nothing");
+    }
+    CHECK(!trace(curve, &g, v, 3, 5.5, 12, false), "hovering above the band");
+}
+
+static void testParallel() {
+    std::vector<std::atomic<int>> calls(3000);
+    parallelFor(30, [&](std::size_t i) {
+        std::this_thread::sleep_for(std::chrono::microseconds(20)); // so that others help
+        parallelFor(100, [&](std::size_t k) { ++calls[100 * i + k]; });
+    });
+    CHECK(std::all_of(calls.begin(), calls.end(), [](int n) { return n == 1; }), "everything is done once");
+
+    // The threads must not make a difference, also where the budget runs out.
+    const View v{0, 0, 0.01, 0.01, 1280, 800};
+    for (const char* s : {"sin(1000x)", "sin(x y)>0.2", "sum_{n=1}^{50} sin(n x)/n", "(20t cos(400t),20t sin(300t))"}) {
+        const Geometry a = plotOf(s, v);
+        const InBackground background;
+        const Geometry b = plotOf(s, v);
+        auto same = [](const auto& p, const auto& q) {
+            return p.size() == q.size() && (p.empty() || !std::memcmp(p.data(), q.data(), p.size() * sizeof p[0]));
+        };
+        CHECK(same(a.segments, b.segments) && same(a.triangles, b.triangles) && a.ends == b.ends,
+              "%s: threads change the plot", s);
+    }
+
+    Plotter plotter([] {});
+    plotter.request(1, one("sin(x)").curve, v);
+    plotter.waitForPlots(std::chrono::seconds(20));
+    CHECK(plotter.idle() && plotter.result(1), "waiting for a plot");
+
+    std::atomic<bool> stop = true;
+    std::atomic<int> count = 0;
+    {
+        const Stoppable stoppable(stop);
+        parallelFor(1000, [&](std::size_t) { ++count; });
+        CHECK(count == 0 && stopped(), "stopping");
+        for (const char* s : {"sin(x y)>0.2", "sin(200x)", "x^2+y^2=25", "(cos(20t),sin(31t))"}) plotOf(s, v);
+    }
+    CHECK(!stopped(), "still stopped");
+    std::thread background;
+    {
+        const Urgent urgent;
+        background = std::thread([&] {
+            const InBackground inBackground;
+            parallelFor(1000, [&](std::size_t) { ++count; });
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CHECK(count == 0, "something in the background didn't pause");
+    }
+    background.join();
+    CHECK(count == 1000, "it didn't go on after that");
+}
+
+// Slow curves have less detail while they change.
+static void testDrafts() {
+    const View v{0, 0, 0.02, 0.02, 700, 500};
+    const Plotter* self = nullptr;
+    std::mutex mutex;
+    std::vector<std::shared_ptr<const Geometry>> seen;
+    Plotter plotter([&] {
+        std::lock_guard lock(mutex);
+        seen.push_back(self->result(1));
+    });
+    self = &plotter;
+    auto wait = [&] {
+        for (int i = 0; i < 4000 && !plotter.idle(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return plotter.idle();
+    };
+    auto wasSeen = [&](const Geometry& g) {
+        std::lock_guard lock(mutex);
+        return std::any_of(seen.begin(), seen.end(), [&](const auto& s) { return s && sameBits(*s, g); });
+    };
+    auto curve = [](int i) { return one("sin(x y)=0." + std::to_string(i)).curve; };
+    plotter.setPace(std::chrono::nanoseconds(1));
+    plotter.request(1, curve(1), v);
+    CHECK(wait() && sameBits(*plotter.result(1), plot(*curve(1), v)), "the first, in full");
+    for (int i = 2; i < 6; ++i) plotter.request(1, curve(i), v);
+    plotter.waitForPlots(std::chrono::seconds(20));
+    CHECK(wait() && sameBits(*plotter.result(1), plot(*curve(5), v)), "the last, in full");
+    CHECK(wasSeen(plot(*curve(5), v, 0.5)) || wasSeen(plot(*curve(5), v, 0.25)), "no draft");
+    // Drafts aren't remembered as if they were the real thing.
+    plotter.request(1, curve(6), v);
+    plotter.request(1, curve(5), v);
+    CHECK(wait() && sameBits(*plotter.result(1), plot(*curve(5), v)), "back to an earlier one");
+
+    plotter.setPace(std::chrono::seconds(100));
+    plotter.request(1, curve(7), v);
+    CHECK(wait() && sameBits(*plotter.result(1), plot(*curve(7), v)), "with enough time");
+    CHECK(!wasSeen(plot(*curve(7), v, 0.5)), "a needless draft");
+    plotter.setPace(std::chrono::nanoseconds(1));
+    plotter.request(1, curve(8), v);
+    plotter.waitForPlots(std::chrono::seconds(20));
+    plotter.remove(1); // while it may be getting the rest of the detail
+    CHECK(wait() && !plotter.result(1), "removing a draft");
 }
 
 static void testPlotCache() {
@@ -1603,7 +1839,7 @@ static void testRemembering() {
     plotter.request(1, slow, v);
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
     plotter.request(1, b, v);
-    CHECK(shows(b, v), "back while something else is plotted");
+    CHECK(wait([&] { return shows(b, v); }), "back while something else is plotted");
     CHECK(wait([&] { return plotter.idle(); }) && shows(b, v), "a late result");
 
     const auto lines = std::make_shared<const PlottedLines>(
@@ -1898,9 +2134,304 @@ static void testDocuments() {
     }
 }
 
+// ---------------------------------------------------------------- whole graphs
+
+// One of kGraphs with its first line moved somewhere
+struct MovedGraph {
+    std::vector<std::string> lines;
+    std::vector<Analysis> analyses;
+
+    MovedGraph(const Graph& graph, double phase) : lines(moved(graph, phase)), analyses(analyze(lines)) {}
+
+    const Analysis& operator[](const std::string& line) const {
+        const auto found = std::find(lines.begin(), lines.end(), line);
+        if (found != lines.end()) return analyses[std::size_t(found - lines.begin())];
+        CHECK(false, "there's no line %s", line.c_str());
+        return analyses[0];
+    }
+    double value(std::size_t line) const { return analyses[line].value; }
+    // Of y = f(x), or the difference between the sides of an equation
+    double at(const std::string& line, double x, double y = 0) const {
+        const Program* p = programOf((*this)[line]);
+        return p ? (*p)(x, y) : NAN;
+    }
+    std::pair<double, double> point(const std::string& line, std::size_t i = 0) const {
+        const auto& points = (*this)[line].points;
+        if (i >= points.size()) return {NAN, NAN};
+        return {points[i].x.value, points[i].y.value};
+    }
+    std::pair<double, double> along(const std::string& line, double t, std::size_t i = 0) const {
+        const auto& curve = (*this)[line].curve;
+        if (!curve || i >= curve->parametric.size()) return {NAN, NAN};
+        return {curve->parametric[i].x(t, t), curve->parametric[i].y(t, t)};
+    }
+};
+
+static void testGraphs() {
+    using std::sin, std::cos, std::hypot;
+    using P = std::pair<double, double>;
+    auto apart = [](P a, P b) { return std::hypot(a.first - b.first, a.second - b.second); };
+    for (const double phase : {0.3, 1.9, 3.5, 5.2}) {
+        std::size_t next = 0;
+        auto graph = [&] {
+            const Graph& g = kGraphs[next++];
+            MovedGraph m(g, phase);
+            for (std::size_t i = 0; i < m.lines.size(); ++i)
+                CHECK(m.analyses[i].kind != Kind::Error, "%s, %s: %s", g.name, m.lines[i].c_str(),
+                      m.analyses[i].error.c_str());
+            return m;
+        };
+        auto same = [&](double a, double b, const char* what) {
+            CHECK(std::fabs(a - b) <= 1e-8 * std::max(1.0, std::fabs(b)), "%s: %s is %.12g instead of %.12g",
+                  kGraphs[next - 1].name, what, a, b);
+        };
+        {
+            const MovedGraph m = graph(); // derivatives
+            const double c = m.value(0), x = 1.7;
+            auto f = [](double x) { return 2 * sin(x) + x * x * x / 40; };
+            auto slope = [](double x) { return 2 * cos(x) + 3 * x * x / 40; };
+            same(m.at("y = f'(x)", x), slope(x), "f'");
+            same(m.at("y = f''(x)", x), -2 * sin(x) + 6 * x / 40, "f''");
+            same(m.at("y = f'(c)(x-c) + f(c)", c + 2), f(c) + 2 * slope(c), "the tangent");
+            same(m.at("y = f(c) - (x-c)/f'(c)", c + 2), f(c) - 2 / slope(c), "the normal");
+            same(m.at("y = int_0^x f(t) dt", x), 2 - 2 * cos(x) + x * x * x * x / 160, "the integral");
+            same(m["k = (1+f'(c)^2)/f''(c)"].value,
+                 (1 + slope(c) * slope(c)) / (-2 * sin(c) + 6 * c / 40), "the center's height");
+            same(m.at("(x - c + f'(c) k)^2 + (y - f(c) - k)^2 = k^2 (1+f'(c)^2)", c, f(c)), 0,
+                 "where the circle of curvature touches");
+        }
+        {
+            const MovedGraph m = graph(); // Taylor polynomials
+            const double c = m.value(0), x = c + 0.01, f = 3 * sin(x) * std::exp(-x * x / 20);
+            same(m.at("y = f(x)", x), f, "f");
+            CHECK(std::fabs(m.at("y = T_4(x)", x) - f) < 1e-9, "the 4th is off by %g",
+                  m.at("y = T_4(x)", x) - f);
+            const double third = m.at("y = T_3(x)", x) - f, wider = m.at("y = T_3(x)", c + 0.02) -
+                                 m.at("y = f(x)", c + 0.02);
+            CHECK(std::fabs(wider / third - 16) < 1, "the error of the 3rd grows by %g", wider / third);
+        }
+        {
+            const MovedGraph m = graph(); // a triangle
+            const P a = m.point(m.lines[0]), b = m.point("B = (0, 4)"), c = m.point("C = (6, -2)");
+            const P o = m.point(m.lines[13]), h = m.point("H = A + B + C - 2O");
+            const P i = m.point("I = (distance(B, C)A + distance(C, A)B + distance(A, B)C)/p");
+            CHECK(m.lines[13].starts_with("O = "), "the circumcenter has moved in the list");
+            same(apart(o, a), apart(o, b), "the circumcenter's distance to B");
+            same(apart(o, a), apart(o, c), "the circumcenter's distance to C");
+            same((h.first - a.first) * (b.first - c.first) + (h.second - a.second) * (b.second - c.second), 0,
+                 "the altitude from A");
+            auto toSide = [&](P p, P q) {
+                return std::fabs((q.first - p.first) * (i.second - p.second) -
+                                 (q.second - p.second) * (i.first - p.first)) / apart(p, q);
+            };
+            const double r = toSide(a, b);
+            same(toSide(b, c), r, "the incenter's distance to BC");
+            same(toSide(c, a), r, "the incenter's distance to CA");
+            same(m.at("distance((x, y), I) = abs(d)/(2p)", i.first, i.second + r), 0, "the incircle");
+            same(m.at("distance((x, y), A) = distance((x, y), B)", o.first, o.second), 0, "a bisector");
+        }
+        {
+            const MovedGraph m = graph(); // a Bezier curve
+            const P a = m.point(m.lines[0]), points[] = {a, {-1, 5}, {3, -4}, {7, 3}};
+            auto bezier = [&](double t, bool slope) {
+                const double u = 1 - t;
+                const double weights[2][4] = {{u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t},
+                                              {-3 * u * u, 3 * u * u - 6 * u * t, 6 * u * t - 3 * t * t, 3 * t * t}};
+                P sum{0, 0};
+                for (int k = 0; k < 4; ++k)
+                    sum.first += weights[slope][k] * points[k].first, sum.second += weights[slope][k] * points[k].second;
+                return sum;
+            };
+            same(apart(m.along("Z(t)", 0.3), bezier(0.3, false)), 0, "the curve");
+            const P third = m.along("Z'(t)/3", 0.7), slope = bezier(0.7, true);
+            same(apart(third, {slope.first / 3, slope.second / 3}), 0, "its derivative");
+            same(apart(m.along("L(Q(A, B, C, v), Q(B, C, D, v), t)", 0.4), bezier(0.4, false)), 0, "the construction");
+            const char* normals = "[Z(s) + t(-Z'(s).y, Z'(s).x)/12 for s = [0, 0.05...1]]";
+            for (const int k : {0, 7, 20}) {
+                const P d = bezier(k / 20., true), from = m.along(normals, 0, k), to = m.along(normals, 1, k);
+                same(apart(from, bezier(k / 20., false)), 0, "the beginning of a normal");
+                same(apart(to, {from.first - d.second / 12, from.second + d.first / 12}), 0, "the end of a normal");
+            }
+        }
+        {
+            const MovedGraph m = graph(); // conic sections
+            const double a = m.value(0);
+            const P e = m.point("E = (a cos(u), b sin(u))");
+            same(m.at("x^2/a^2 + y^2/b^2 = 1", e.first, e.second), 0, "a point on the ellipse");
+            // The tangent goes along the ellipse there.
+            same(m.at("x E.x/a^2 + y E.y/b^2 = 1", e.first - a * sin(1), e.second + 2 * cos(1)), 0, "the tangent");
+            same(m.at("y^2 = 4a x", a, 2 * a), 0, "the parabola");
+            if (a > 2) same(apart(e, m.point("(q, 0), (-q, 0)")) + apart(e, m.point("(q, 0), (-q, 0)", 1)), 2 * a, "the way between the foci");
+        }
+        {
+            const MovedGraph m = graph(); // level lines
+            const P p = m.point(m.lines[0]);
+            const double dx = cos(p.first) * cos(p.second) + p.second / 12, dy = -sin(p.first) * sin(p.second) + p.first / 12;
+            same(m.at("0 = g(x, y) - g(P.x, P.y)", p.first, p.second), 0, "the level line through P");
+            const char* gradient = "P + t(g_1(P.x, P.y), g_2(P.x, P.y))";
+            same(apart(m.along(gradient, 1), {p.first + dx, p.second + dy}), 0, "the gradient");
+            same(m.at("0 = g_1(P.x, P.y)(x-P.x) + g_2(P.x, P.y)(y-P.y)", p.first - dy, p.second + dx), 0, "the tangent");
+            CHECK(m["[-1.5, -1...1.5] = g(x, y)"].curve->boundaries.size() == 7, "seven level lines");
+        }
+        {
+            const MovedGraph m = graph(); // polar curves
+            const double a = m.value(0), t = 2.2;
+            same(apart(m.along("r = a cos(b theta)", t), {a * cos(3 * t) * cos(t), a * cos(3 * t) * sin(t)}), 0, "the rose");
+            same(m.along("r = a/(1 + 0.6cos(theta))", 0).first, a / 1.6, "the ellipse");
+        }
+        {
+            const MovedGraph m = graph(); // an oscillator
+            const double b = m.value(0), x = 1.3, h = 4 * std::exp(-b * x) * cos(3 * x);
+            const double slope = -4 * std::exp(-b * x) * (b * cos(3 * x) + 3 * sin(3 * x));
+            same(m.at("y = h'(x) {x > 0}", x), slope, "the speed");
+            same(m.at("y = (h'(x)^2 + w^2 h(x)^2)/(2w^2) {x > 0}", x), (slope * slope + 9 * h * h) / 18, "the energy");
+            same(apart(m.along("(h(9t), h'(9t)/w)", x / 9), {h, slope / 3}), 0, "the phase");
+            CHECK(std::isnan(m.at("y = h(x) {x > 0}", -1)), "the oscillator before it starts");
+        }
+        {
+            const MovedGraph m = graph(); // waves
+            const double w = m.value(0), x = -0.8;
+            same(m.at("y = f(x) + g(x)", x), 2 * sin(2 * x - w) + 2 * sin(2.4 * x + w), "the sum");
+            same(m.at("y = f'(x) + g'(x)", x), 4 * cos(2 * x - w) + 4.8 * cos(2.4 * x + w), "the derivative");
+            CHECK(m["y = 2sin(k x - w N)/N"].curve->boundaries.size() == 6, "six waves");
+        }
+        {
+            const MovedGraph m = graph(); // Fourier series
+            const double a = m.value(0), x = 0.9;
+            double slope = 0, area = 0;
+            for (int k = 0; k <= 9; ++k)
+                slope += 8 / std::pow(std::numbers::pi, 2) * (k % 2 ? -1 : 1) * a * cos((2 * k + 1) * a * x) / (2 * k + 1);
+            for (int k = 1; k < 18; k += 2) area += 4 / std::numbers::pi * (1 - cos(k * a * x)) / (k * k * a);
+            same(m.at("y = v'(x) - 3", x), slope - 3, "the derivative of the triangle wave");
+            same(m.at("y = int_0^x s(t) dt", x), area, "the integral of the square wave");
+        }
+        {
+            const MovedGraph m = graph(); // normal distributions
+            const double mean = m.value(0), top = 8 / (1.5 * std::sqrt(2 * std::numbers::pi));
+            same(m.at("y = 8p(x)", mean + 1.5), top * std::exp(-0.5), "the density");
+            same(m.at("y = 8p''(x)", mean + 1.5), 0, "where the density turns");
+            same(m.at("y = 4int_{-20}^{x} p(t) dt", mean + 1.5), 2 + 2 * std::erf(std::sqrt(0.5)), "the area");
+        }
+        {
+            const MovedGraph m = graph(); // a direction field
+            const double a = m.value(0);
+            const auto& arrows = m["[(i, j) + t D((1, f(i, j))) for i = [-9...9], j = [-6...6]]"];
+            CHECK(arrows.curve && arrows.curve->parametric.size() == 19 * 13, "all arrows");
+            for (const int i : {-9, 0, 4}) {
+                const std::size_t k = std::size_t(i + 9 + 19 * (2 + 6)); // where y is 2
+                const double slope = a * sin(i) - 1, length = 0.35 / hypot(1, slope);
+                const P to = m.along("[(i, j) + t D((1, f(i, j))) for i = [-9...9], j = [-6...6]]", 1, k);
+                same(apart(to, {i + length, 2 + slope * length}), 0, "an arrow");
+            }
+            // A solution has the slope that the field says.
+            const char* solution = "y = a (b sin(x) - cos(x))/(1+b^2) + 3e^(-b x)";
+            const double x = 0.6, y = m.at(solution, x);
+            const double slope = (m.at(solution, x + 1e-5) - m.at(solution, x - 1e-5)) / 2e-5;
+            CHECK(std::fabs(slope - (a * sin(x) - 0.5 * y)) < 1e-6, "the solution has the slope %g", slope);
+        }
+        CHECK(next == kGraphs.size(), "graphs without a test");
+    }
+}
+
+// Shortcuts for plots must not change them.
+static void testRanges() {
+    unsigned seed = 7;
+    auto random = [&] { return double((seed = seed * 1664525 + 1013904223) >> 8) / (1 << 24); };
+    std::size_t known = 0, exact = 0;
+    for (const char* s : {"x+y", "x-y", "x y", "x x", "x/y", "x^2+y^2", "x^y", "x^20", "min(x,y)", "max(x,y)", "-x", "abs(x)",
+                          "sign(x)", "floor(x y)", "ceil(x)", "round(x)", "sqrt(x)", "cbrt(x+y)", "e^x", "2^x", "ln(x)",
+                          "log(x)", "sin(x)", "cos(x y)", "tan(x)", "asin(x)", "acos(x)", "atan(x)", "sinh(x)", "cosh(x)",
+                          "tanh(x)", "asinh(x)", "acosh(x)", "atanh(x)", "erf(x)", "x^(1/3)", "x^(2/3)", "x^(-1/3)",
+                          "x^(-2/3)", "x^(-5)", "{x<y: x^2, y<=1: y, x=2: 1, 3}", "{x>0: sin(x)}", "sin(x)cos(y)-x/y",
+                          "sqrt((x-1)^2+(y-2)^2)-3", "ln(x^2+y^2)-x y/9", "sum_{n=1}^{5} sin(n x)/n", "mod(x,2)", "distance((x,y),(1,2))",
+                          "sin(1e7 x)", "1/x+1/x^2", "e^(e^x)"}) {
+        const Analysis a = one(std::string("0=") + s + "+0y");
+        const Program* p = programOf(a);
+        CHECK(p, "%s: %s", s, a.error.c_str());
+        if (!p) continue;
+        for (int i = 0; i < 400; ++i) {
+            const double size = std::pow(10, 3 * random() - 2.5);
+            Range x, y, result;
+            x.low = 12 * random() - 6, y.low = 12 * random() - 6;
+            x.high = x.low + size * random(), y.high = y.low + size * random();
+            rangesOf(*p, &x, &y, &result, 1);
+            if (std::isnan(result.low)) continue;
+            ++known;
+            double least = INFINITY, most = -INFINITY;
+            bool inside = true;
+            for (int k = 0; k < 40; ++k) {
+                // The corners as well
+                const double u = k < 4 ? k % 2 : random(), v = k < 4 ? k / 2 : random();
+                const double value = (*p)(x.low + u * (x.high - x.low), y.low + v * (y.high - y.low));
+                inside &= value >= result.low && value <= result.high;
+                least = std::min(least, value), most = std::max(most, value);
+            }
+            CHECK(inside, "%s has values from %.17g to %.17g for x from %.17g to %.17g and y from %.17g to %.17g, outside of %.17g to %.17g",
+                  s, least, most, x.low, x.high, y.low, y.high, result.low, result.high);
+            exact += result.high - result.low < 2 * (most - least) + 1e-9;
+        }
+    }
+    CHECK(known > 10000 && exact > known / 2, "ranges for %zu, and useful ones for %zu", known, exact);
+
+    auto rangeOf = [](const char* s, Range x, Range y) {
+        const Analysis a = one(s);
+        Range r;
+        rangesOf(*programOf(a), &x, &y, &r, 1);
+        return r;
+    };
+    CHECK((rangeOf("0=x^2+y", {-1, 2}, {3, 4}) == Range{-8, -3}) && (rangeOf("x^2+y=0", {-1, 2}, {3, 4}) == Range{3, 8}),
+          "the range of a parabola");
+    CHECK(std::isnan(rangeOf("1/x+y=0", {-1, 2}, {3, 4}).low) && std::isnan(rangeOf("sqrt(x)+y=0", {-1, 2}, {3, 4}).low),
+          "ranges with undefined values in them");
+
+    std::vector<std::shared_ptr<const Curve>> curves;
+    for (const Graph& g : kGraphs)
+        for (const Analysis& a : analyze(moved(g, 2.1)))
+            if (a.curve) curves.push_back(a.curve);
+    for (const char* s : {"x^2+y^2=25", "sin(x y)>0.2", "tan(x y)=1", "floor(x)+floor(y)=2", "1/(x y)<1", "x^y=y^x", "x>2",
+                          "round(x)=y", "sqrt(x)+sqrt(y)=2", "1<x^2+y^2<=9{x>0}", "{x<y: x^2, y<3: y, 2}<x y", "mod(x,2)<y"})
+        curves.push_back(one(s).curve);
+    std::size_t lines = 0;
+    for (const View& v : {View{0, 0, 0.02, 0.02, 900, 600}, View{3.3, -1.2, 0.0007, 0.0007, 700, 500},
+                          View{0.5, 0.7, 0.004, 0.005, 700, 500, true, true}}) {
+        for (const auto& curve : curves) {
+            Curve plain = *curve;
+            for (Program& p : plain.regions) p.hasRange = false;
+            for (Boundary& b : plain.boundaries) b.function.hasRange = false;
+            for (Parametric& p : plain.parametric) p.straight = false;
+            const Geometry g = plot(*curve, v), expected = plot(plain, v);
+            if (curve->parametric.empty()) {
+                CHECK(sameBits(g, expected), "a plot differs if parts of it are skipped");
+                continue;
+            }
+            CHECK(g.ends.size() == expected.ends.size(), "lines are missing");
+            for (std::size_t i = 0, a = 0, b = 0; i < g.ends.size(); a = g.ends[i], b = expected.ends[i], ++i) {
+                if (!curve->parametric[i].straight) continue;
+                CHECK((a == g.ends[i]) == (b == expected.ends[i]), "a straight line is missing");
+                if (a == g.ends[i] || b == expected.ends[i]) continue;
+                ++lines;
+                const Segment &from = g.segments[a], &to = g.segments[g.ends[i] - 1];
+                const Segment &from2 = expected.segments[b], &to2 = expected.segments[expected.ends[i] - 1];
+                CHECK(std::hypot(from.ax - from2.ax, from.ay - from2.ay) < 0.01 &&
+                          std::hypot(to.bx - to2.bx, to.by - to2.by) < 0.01 &&
+                          near(g.parameters[a].first, expected.parameters[b].first) &&
+                          near(g.parameters[g.ends[i] - 1].second, expected.parameters[expected.ends[i] - 1].second),
+                      "a straight line has other ends");
+            }
+        }
+    }
+    CHECK(lines > 300, "only %zu straight lines", lines);
+    auto isStraight = [](const char* s) { return one(s).curve->parametric[0].straight; };
+    CHECK(isStraight("(1-t)(1,2)+t(3,5)") && isStraight("(t/2,3-t)") && !isStraight("(t^2,t)") &&
+              !isStraight("(t,1/t)") && !isStraight("(t,2t){t>0.5}") && !isStraight("(cos(t),0)"),
+          "which curves are straight");
+    CHECK(!unsimplified("(t,2t)").curve->parametric[0].straight && !unsimplified("x^2=y^2").curve->boundaries[0].function.hasRange,
+          "shortcuts without simplification");
+}
+
 static void benchmark() {
     const View v{0, 0, 0.01, 0.01, 2560, 1440};
-    std::puts("Plot times at 2560x1440 (one thread):");
+    std::puts("Plot times at 2560x1440:");
     for (const char* s : {"x^2", "sin(x)", "tan(x)", "sin(1/x)", "sin(1000x)", "x^2+y^2=25",
                           "sin(x)+cos(y)=0.5", "sin(x y)=cos(x)+y/3",
                           "y<sin(x)", "x^2+y^2<25", "sin(x y)>0.2", "(cos(20t),sin(31t))", "r=5sin(7theta/3)",
@@ -1917,6 +2448,29 @@ static void benchmark() {
             best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count());
         }
         std::printf("  %-22s %7.2f ms  %zu primitives\n", s, best, n);
+    }
+    std::puts("Whole graphs while the first line changes, median and most:");
+    for (const Graph& graph : kGraphs) {
+        constexpr int kSteps = 60;
+        std::vector<double> understanding, plotting;
+        std::size_t curves = 0;
+        for (int i = 0; i < kSteps; ++i) {
+            using Clock = std::chrono::steady_clock;
+            const auto lines = moved(graph, i / 9.);
+            const auto start = Clock::now();
+            const auto analyses = analyze(lines);
+            const auto middle = Clock::now();
+            curves = 0;
+            for (const Analysis& a : analyses)
+                if (a.curve) plot(*a.curve, v), ++curves;
+            const auto end = Clock::now();
+            understanding.push_back(std::chrono::duration<double, std::milli>(middle - start).count());
+            plotting.push_back(std::chrono::duration<double, std::milli>(end - middle).count());
+        }
+        for (auto* times : {&understanding, &plotting}) std::sort(times->begin(), times->end());
+        std::printf("  %-50s list %5.2f %5.2f ms, %2zu curves one after the other %6.2f %6.2f ms\n",
+                    graph.name, understanding[kSteps / 2], understanding.back(), curves,
+                    plotting[kSteps / 2], plotting.back());
     }
     std::puts("Going back to a plot:");
     for (const char* s : {"x^2", "sin(1000x)", "sin(x y)=cos(x)+y/3", "sin(x y)>0.2",
@@ -1960,6 +2514,138 @@ static void benchmark() {
     }
 }
 
+static Written writtenOut(const std::vector<std::string>& lines, std::size_t index, bool degrees = false) {
+    std::vector<Input> inputs;
+    for (const std::string& line : lines) inputs.emplace_back().text = line;
+    return writeDerivatives(inputs, index, degrees);
+}
+
+static void testWrittenDerivatives() {
+    // The last line of each, with its derivatives written out
+    const std::pair<std::vector<std::string>, const char*> formulas[] = {
+        {{"f(x)=x^2+sin(x)", "f'(x)"}, "2x+cos(x)"},
+        {{"a=2", "b=3", "f(x)=a sin(b x)", "y=f''(x)"}, "y=-a b^2 sin(b x)"},
+        {{"a=1", "b=2", "c=3", "f(x)=a x^3+b x^2+c x+1", "f'(x)"}, "3a x^2+2b x+c"},
+        {{"d^2/dx^2 sqrt(1+x^2)"}, "1/(x^2+1)^{3/2}"},
+        {{"d/dx (x^2-1)/(x^2+1)"}, "4x/(x^2+1)^2"},
+        {{"d/dx x ln(x)"}, "ln(x)+1"},
+        {{"d/dx e^(-x^2/2)/sqrt(2pi)"}, "-x e^{-x^2/2}/sqrt(2pi)"},
+        {{"d/dx 1/sqrt(x)"}, "-1/(2x^{3/2})"},
+        {{"d/dx cbrt(x)"}, "1/(3x^{2/3})"},
+        {{"n=3", "d/dx x^n"}, "n x^{n-1}"},
+        {{"d/dx 3*2^x"}, "3*2^x ln(2)"},
+        {{"d/dx 0.3x^2+x/3"}, "0.6x+x/3"},
+        {{"d/dx |x|"}, "sign(x)"},
+        {{"v_max=2", "d/dx v_max x"}, "v_{max}"},
+        // Restrictions and branches
+        {{"f(x)=x^2 {x>0}", "f'(x)"}, "2x{x>0}"},
+        {{"f(x)={x<0: -x, x<2: x^2, 4}", "f'(x)"}, "{x<0: -1, x<2: 2x, 0}"},
+        {{"f(x)={0<x<=1: x^2}", "f'(x)"}, "{0<x<=1: 2x}"},
+        // Sums and integrals, whose variables may need another name
+        {{"f(x)=sum_{n=1}^{5} x^n/n!", "f'(x)"}, "sum_{n=1}^{5}n x^{n-1}/n!"},
+        {{"f(x)=sum_{n=1}^{3} x^n", "sum_{n=1}^{5} f'(n)"}, "sum_{n=1}^{5} (sum_{n_1=1}^{3}n_1 n^{n_1-1})"},
+        {{"f(x)=int_0^x sin(t^2) dt", "f'(x)"}, "sin(x^2)"},
+        {{"f(x)=int_0^1 sin(x t) dt", "f'(x)"}, "int_{0}^{1}t cos(t x) dt"},
+        // Points and lists
+        {{"P=(1,2)", "Q=(3,4)", "f(t)=(1-t)P+t Q", "f'(t)"}, "(Q.x-P.x, Q.y-P.y)"},
+        {{"L=[1,2,3]", "f(x)=L x^2", "f'(x)"}, "2L x"},
+        {{"L=[1,2,3]", "f(x)=total(L) x^2", "f'(x)"}, "12x"},
+        {{"f(x)=x^2", "f'([1,2])"}, "[2, 4]"},
+        // The rest of the line stays the way it is.
+        {{"f(x)=x^2+x", "2 f'(x)  - f(x)"}, "2 (2x+1)  - f(x)"},
+        {{"f(x)=x^2+x", "1-f'(x)"}, "1-(2x+1)"},
+        {{"f(x)=x^2", "1-f'(x)"}, "1-2x"},
+        {{"f(x)=3x", "2f'(x)"}, "2(3)"},
+        {{"f(x)=x^2+x", "sin f'(x)^2"}, "sin 1(2x+1)^2"},
+        {{"f(x)=x^2", "y<f'(x) {f'(x)<1}"}, "y<2x {2x<1}"},
+        {{"f(t)=(t^2,t)", "f'(3).x"}, "(6, 1).x"},
+        // New names
+        {{"f(x)=x^3", "g_1=2", "g(x)=f'(x)"}, "g_2(x)=3x^2"},
+        {{"f(x)=x^3", "a=2", "m=f'(a)"}, "m_1=3a^2"},
+        // Where a formula with the same names would mean something else
+        {{"a=2", "f(x)=a x^2", "[f'(x) for a=[1,3]]"}, "[4x for a=[1,3]]"},
+        // Still polar
+        {{"f(x)=2x", "r=f'(theta)"}, "r=2+0theta"},
+    };
+    for (const auto& [lines, expected] : formulas) {
+        const Written w = writtenOut(lines, lines.size() - 1);
+        CHECK(w.text == expected, "%s is written as %s, expected %s %s", lines.back().c_str(), w.text.c_str(), expected, w.error.c_str());
+        const auto analyses = analyze(lines);
+        CHECK(analyses.back().hasDerivative, "%s has a derivative %s", lines.back().c_str(), analyses.back().error.c_str());
+        auto with = lines;
+        with.push_back(w.text);
+        const Analysis copy = analyze(with).back();
+        CHECK(copy.kind == analyses.back().kind, "%s is a different kind of line: %s", w.text.c_str(), copy.error.c_str());
+    }
+    CHECK(writtenOut({"d/dx sin(2x+1)"}, 0, true).text == "pi cos(2x+1)/90", "in degrees");
+    CHECK(writtenOut({"d/dx arcsin(x)"}, 0, true).text == "180/(pi sqrt(1-x^2))", "an angle in degrees");
+    CHECK(!writtenOut({"d/dx x!"}, 0).error.empty(), "a factorial's derivative has no formula");
+    for (const char* s : {"x^2", "\"f'(x)", "f'(x)", "d^2/dx", "a=1"})
+        CHECK(!one(s).hasDerivative, "%s has no derivative", s);
+    CHECK(!analyze(std::vector<std::string>{"f(x)=x^2", "x_1=[1,2]", "y_1=[2,4]", "y_1~m f'(x_1)"})[3].hasDerivative, "a regression");
+    // It's no number that dragging the point could change.
+    const auto point = analyze(std::vector<std::string>{"f(x)=x^2", "(1, f'(2))"})[1].points;
+    CHECK(point.size() == 1 && point[0].x.isLiteral() && !point[0].y.isLiteral(), "a derivative as a coordinate");
+
+    // The copy goes along with sliders that are moved later.
+    auto same = [](std::vector<std::string> lines, const std::vector<std::string>& later, bool degrees) {
+        const std::size_t line = lines.size() - 1;
+        const Written w = writtenOut(lines, line, degrees);
+        lines.push_back(w.text);
+        std::copy(later.begin(), later.end(), lines.begin());
+        std::vector<Input> inputs;
+        for (const std::string& l : lines) inputs.emplace_back().text = l;
+        const auto now = analyze(inputs, degrees);
+        const Program *p = programOf(now[line]), *q = programOf(now[line + 1]);
+        CHECK(p && q, "%s and %s: %s", lines[line].c_str(), w.text.c_str(), w.error.c_str());
+        if (!p || !q) return;
+        for (double x : {-1.7, -0.6, 0.35, 0.8, 1.9, 3.2}) {
+            const double a = (*p)(x, 0), b = (*q)(x, 0);
+            CHECK(std::isfinite(a) ? std::fabs(a - b) <= 1e-8 * std::max(1.0, std::fabs(a)) : !std::isfinite(b),
+                  "%s at %g is %.12g, but %s is %.12g", lines[line].c_str(), x, a, w.text.c_str(), b);
+        }
+    };
+    for (const bool degrees : {false, true})
+        for (const char* f : {"a sin(b x)/(1+x^2)", "e^(-a x)cos(b x+1)", "x^a b^x", "ln(a+x^2)^b", "sqrt(x+a)^2 b", "arctan(x,a)+arcsin(x/9)",
+                              "sinh(a x)tanh(b x)", "arccos(x/4)-arccosh(a+x^2+1)", "erf(a x)/arctan(x+5)", "(x^a+1)^(1/3)", "sqrt(1+sqrt(b+x^2))",
+                              "{x<a: b x^2, x<b: sin(x), a x}", "max(a x,x^2)min(x,b)", "mod(x,a)|x-1|", "sum_{n=1}^{4} sin(n a x)/n",
+                              "prod_{n=1}^{3} (x+n a)", "int_0^x t^a dt+b", "int_x^{a x} cos(t) dt", "log(a+b+x)log_2(x+7)", "tan(x/a)^2"})
+            for (const char* line : {"y=f'(x)", "f''(x)", "3-f'(2x)^2"})
+                same({"a=2", "b=3", std::string("f(x)=") + f, line}, {"a=1.5", "b=2.5"}, degrees);
+    // In whole graphs too
+    for (const Graph& graph : kGraphs) {
+        const auto before = moved(graph, 0.2), after = moved(graph, 0.7);
+        const auto analyses = analyze(before);
+        for (std::size_t i = 0; i < before.size(); ++i) {
+            if (!analyses[i].hasDerivative) continue;
+            const Written w = writtenOut(before, i);
+            CHECK(!w.text.empty(), "%s: %s", before[i].c_str(), w.error.c_str());
+            auto lines = after;
+            lines.push_back(w.text);
+            const auto now = analyze(lines);
+            const Analysis &a = now[i], &b = now.back();
+            CHECK(a.kind == b.kind && b.error.empty(), "%s: %s", w.text.c_str(), b.error.c_str());
+            CHECK(near(b.value, a.value) && a.points.size() == b.points.size(), "%s isn't %s", w.text.c_str(), before[i].c_str());
+            for (std::size_t k = 0; k < std::min(a.points.size(), b.points.size()); ++k)
+                CHECK(near(a.points[k].x.value, b.points[k].x.value) && near(a.points[k].y.value, b.points[k].y.value), "points of %s", w.text.c_str());
+            const Program *p = programOf(a), *q = programOf(b);
+            if (p && q)
+                for (double x : {-2.0, 0.4, 3.0}) {
+                    const double u = (*p)(x, 1), v = (*q)(x, 1);
+                    CHECK(std::isnan(u) ? std::isnan(v) : std::fabs(u - v) < 1e-8 * (1 + std::fabs(u)), "%s isn't %s at %g", w.text.c_str(), before[i].c_str(), x);
+                }
+        }
+    }
+    // Long ones don't take forever.
+    std::vector<std::string> chain{"f_0(x)=sin(x)"};
+    for (int i = 1; i < 40; ++i) {
+        const std::string last = "f_" + std::to_string(i - 1) + "(x)";
+        chain.push_back("f_" + std::to_string(i) + "(x)=" + last + "cos(" + last + ")");
+    }
+    chain.push_back("y=f_39'(x)");
+    CHECK(!writtenOut(chain, 40).error.empty(), "2^40 terms are too long to write out");
+}
+
 static void testEverything() {
     testExpressions();
     testPoints();
@@ -1975,6 +2661,13 @@ static void testEverything() {
     testPlaying();
     testDocuments();
     testPacking();
+    testTracing();
+    testBands();
+    testParallel();
+    testDrafts();
+    testGraphs();
+    testWrittenDerivatives();
+    testRanges();
     testPlotCache();
     testRemembering();
     testHistory();

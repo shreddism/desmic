@@ -62,6 +62,12 @@ distance from the origin. Functions can take and give points, as in `M(P) = (P +
 A. In a point, `t` is the parameter of a curve unless you define it: add `t = 0.5` and
 `(1-t)A + tB` becomes a point that the slider moves along the segment.
 
+A line with a derivative has a "Write out derivative" button. It adds a copy of the line below, with
+a formula in place of the derivative: `y = f'(x)` becomes `y = 2a x` if `f(x) = a x^2`. Sliders and
+points keep their names there, so the copy moves along with them. If the line is a definition, such
+as `g(x) = f'(x)`, the copy gets a name that isn't used yet, like `g_1`. The copy doesn't change
+if you edit f later. The derivative of a factorial can't be written this way.
+
 Letters next to each other multiply, so names are one letter plus an optional
 subscript: `a`, `a_1`, `v_{max}`. Implicit multiplication binds tighter than
 division: `1/2x` is `1/(2x)`. A sum or product takes everything up to the next `+` or
@@ -195,11 +201,14 @@ text and the six graph colors for the whole app, starting from the light or dark
 
 "Advanced" has "Expression simplification", which is on unless you turn it off. It calculates
 integrals, sums and powers in faster ways where there are any, for example with
-`(e^(x y)-1)/(x y)` instead of `int_0^1 e^(t x y) dt`. Graphs should look the same without it,
-only slower, so turning it off is a way to check them. This is for the whole app too.
+`(e^(x y)-1)/(x y)` instead of `int_0^1 e^(t x y) dt`. It also fills in waves that go up and down
+within a pixel, such as `sin(1000x)`, instead of following them, and skips the parts of the view
+where an equation or inequality can't have an edge. Graphs should look the same
+without it, only slower and with less of such waves, so turning it off is a way to check them.
+This is for the whole app too.
 
 "Plot detail", also there, helps when a very dense pattern has parts missing or shows shapes
-that shouldn't be there, as `sin(3000x)` or `cos(3(x^2+y^2))=0` do at 1x. Functions and
+that shouldn't be there, as `tan(3000x)` or `cos(3(x^2+y^2))=0` do at 1x. Functions and
 parametric curves may then be evaluated at more places before desmic gives up on following
 them, and equations and inequalities are checked on a finer grid: every 4 pixels at 1x, and
 every pixel at 4x. Dense graphs can take up to 16 times as long to plot at 4x.
@@ -215,13 +224,16 @@ calculated ahead of time. All of this can use up to 256 MB of memory. Turning it
   derivatives and simplification happen there
 - `integrals` finds formulas for integrals, such as `(e^(x y)-1)/(x y)` for
   `int_0^1 e^(t x y) dt`, which are much faster to plot than adding up the integrand
+- `writer` turns what `compiler` has calculated back into text, such as the formula of a derivative
 - `expression` works out what each line means: a curve, points, a slider, a table...
 - `program` is the bytecode evaluator, which works on blocks of points; `vector_math` has
   the sine, exponential and so on of many values at once for it
 - `regression` finds the best values for a regression
 - `formula` lays out expressions for display, and `formula_edit` edits their text accordingly
 - `plot` turns a curve into line segments and triangles; `plotter` runs that on worker
-  threads
+  threads, and `parallel` divides a slow plot between several
+- `ranges` finds out where an equation can't have a solution, so that `plot` can skip that
+- `trace` finds the exact coordinates to show when hovering over a curve
 - `plot_cache` remembers plots, and `packed` makes them small for that
 - `intersections` finds where curves meet, starting from their plots; `plotter` runs that too
 - `document` reads and writes files; `history` keeps the steps for undo

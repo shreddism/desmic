@@ -1,14 +1,18 @@
 // Plots curves on background threads so the interface never waits for math, and remembers
-// them. Threads with nothing else to do plot what may be shown next.
+// them. Threads with nothing else to do plot what may be shown next. Curves that would fall behind
+// while they're moving have less detail until they stop.
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -34,6 +38,7 @@ struct Upcoming {
     View view;
     int changed = -1; // the line that has another text, if any
     std::string text{};
+    bool operator==(const Upcoming& other) const;
 };
 
 class Plotter {
@@ -56,6 +61,13 @@ public:
     // Those found last, or null. `onResult` is also called for new ones.
     std::shared_ptr<const std::vector<Intersection>> intersections() const;
     bool idle() const; // apart from what's below
+    // Until there's a plot for every request, if only a draft, but not for longer than that. Most
+    // take less time than a frame, and waiting for them is better than showing the previous one
+    // again. Doesn't wait for those that took longer the last time.
+    void waitForPlots(std::chrono::duration<double> most) const;
+    // How long a plot should take. Curves for which that isn't enough are shown as a draft with
+    // less detail first, and in full once there are no new requests. 0 is for no drafts.
+    void setPace(std::chrono::duration<double> most);
 
     // Without this, every request is calculated, and nothing is prepared. It's on at first.
     void remember(bool on);
@@ -67,34 +79,53 @@ public:
 
 private:
     using Clock = std::chrono::steady_clock;
+    using Seconds = std::chrono::duration<double>;
+    using Stop = std::shared_ptr<std::atomic<bool>>; // see Stoppable
+    static constexpr int kDrafts = 2; // each has half the detail of the one before
     struct Slot {
         std::shared_ptr<const Curve> curve;
         View view;
         int detail = 1;
-        bool pending = false, running = false;
+        bool pending = false;
+        int running = 0; // threads that are at it, for this request or an earlier one
         std::uint64_t serial = 0;    // tells apart slots that reuse an id
         std::uint64_t requested = 0; // number of the last request
         std::uint64_t lastStart = 0; // least recently started goes first
+        Clock::time_point requestTime;
+        std::shared_ptr<const PackedGeometry> remembered; // the result, if it's not a small one
+        Seconds cost[kDrafts + 1]{}; // of a plot in full and of the drafts; 0 if unknown
+        Seconds expected{};          // for what was requested last
+        bool draft = false;          // the result is one, and has to be replaced
+        Clock::time_point refineTime; // but not before this
+        Stop refining;                // set while that happens
         std::shared_ptr<const Geometry> result;
         std::shared_ptr<const Curve> resultCurve; // what that shows
         View resultView;
-        int resultDetail = 1;
+        double resultDetail = 1;
         std::uint64_t resultRequest = 0;
         Clock::time_point resultTime;
     };
     void show(Slot& slot, std::shared_ptr<const Geometry> geometry,
-              std::shared_ptr<const Curve> curve, const View& view, int detail,
+              std::shared_ptr<const Curve> curve, const View& view, double detail,
               std::uint64_t request);
     void keepIfSeen(const Slot& slot);
+    void announce(std::unique_lock<std::mutex>& lock);
+    bool settled(Seconds most = Seconds::max()) const;
     void work();
     void findIntersections(std::unique_lock<std::mutex>& lock);
     Slot* nextSlot(int& id);
+    Slot* nextDraft(int& id); // whose time has come
+    std::optional<Clock::time_point> nextDraftTime() const;
+    int draftFor(const Slot& slot) const;
+    void plotSlot(std::unique_lock<std::mutex>& lock, int id, Slot& slot, bool refine);
+    void showRemembered(std::unique_lock<std::mutex>& lock, int id, Slot& slot);
     bool nextUpcoming(std::size_t& index) const;
     void prepareNext(std::unique_lock<std::mutex>& lock, std::size_t index);
 
     std::function<void()> onResult_;
     mutable std::mutex mutex_;
     std::condition_variable wake_;
+    mutable std::condition_variable announced_;
     std::map<int, Slot> slots_;
     std::uint64_t counter_ = 0;
     int intersected_ = -1;
@@ -102,11 +133,16 @@ private:
     std::shared_ptr<const std::vector<Intersection>> intersections_;
     PlotCache cache_; // empty unless this is on:
     bool remembers_ = true;
+    Seconds pace_{};
     std::vector<Upcoming> upcoming_;
     std::vector<bool> begun_; // which of those
+    struct Preparing {
+        Upcoming what;
+        Stop stop;
+    };
+    std::list<Preparing> preparing_; // one for each thread that does so
     std::size_t aroundUpcoming_ = 0, upcomingBytes_ = 0;
-    std::uint64_t upcomingSerial_ = 0; // tells apart what `prepare` was called with
-    unsigned preparing_ = 0, mostPreparing_ = 0; // threads
+    unsigned mostPreparing_ = 0;
     bool stopping_ = false;
     std::vector<std::thread> threads_;
 };

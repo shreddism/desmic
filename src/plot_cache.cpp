@@ -50,8 +50,11 @@ std::size_t bytesOf(const Program& p) {
 
 std::size_t bytesOf(const Curve& c) {
     std::size_t sum = sizeof c;
-    for (const Boundary& b : c.boundaries)
+    for (const Boundary& b : c.boundaries) {
         sum += sizeof b + bytesOf(b.function) + (b.domain ? bytesOf(*b.domain) : 0);
+        for (const Program& p : b.waves.phases) sum += bytesOf(p);
+        for (const Program& p : b.waves.divisors) sum += bytesOf(p);
+    }
     for (const Program& p : c.regions) sum += bytesOf(p);
     for (const Parametric& p : c.parametric) sum += sizeof p + bytesOf(p.x) + bytesOf(p.y);
     return sum;
@@ -60,7 +63,7 @@ std::size_t bytesOf(const Curve& c) {
 } // namespace
 
 PlotCache::Entries::iterator PlotCache::closest(std::size_t hash, const Curve& curve,
-                                                const View& view, int detail) {
+                                                const View& view, double detail) {
     auto best = passing_.entries.end();
     double bestDistance = 0;
     const auto [first, last] = index_.equal_range(hash);
@@ -85,14 +88,14 @@ void PlotCache::moveToFront(Entries::iterator entry, bool kept) {
     entry->kept = kept;
 }
 
-std::optional<PlotCache::Found> PlotCache::find(const Curve& curve, const View& view, int detail) {
+std::optional<PlotCache::Found> PlotCache::find(const Curve& curve, const View& view, double detail) {
     const auto entry = closest(hashOf(curve), curve, view, detail);
     if (entry == passing_.entries.end()) return std::nullopt;
     moveToFront(entry, entry->kept);
     return Found{entry->plot, entry->view};
 }
 
-void PlotCache::add(std::shared_ptr<const Curve> curve, const View& view, int detail,
+void PlotCache::add(std::shared_ptr<const Curve> curve, const View& view, double detail,
                     std::shared_ptr<const PackedGeometry> plot) {
     const std::size_t hash = hashOf(*curve);
     const auto old = closest(hash, *curve, view, detail);
@@ -120,7 +123,7 @@ void PlotCache::clear() {
     kept_ = {};
 }
 
-void PlotCache::keep(const Curve& curve, const View& view, int detail) {
+void PlotCache::keep(const Curve& curve, const View& view, double detail) {
     const auto entry = closest(hashOf(curve), curve, view, detail);
     if (entry == passing_.entries.end()) return;
     moveToFront(entry, true);

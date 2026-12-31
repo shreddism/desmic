@@ -37,6 +37,8 @@ inline bool isInput(Op op) { return op <= Op::Param; }
 
 // Reference scalar semantics; also used for constant folding. Not for loops.
 double applyOp(Op op, double a, double b, double c, double imm);
+// The same for many values, of an operation on a single one.
+void applyOp(Op op, const double* a, double imm, double* out, std::size_t n);
 
 // AVX2 is used by itself if the processor has it. This is for testing and comparing, and not for
 // while something is being evaluated. Returns false, and changes nothing, if there is no choice.
@@ -78,6 +80,10 @@ public:
     std::uint16_t registers = 2;
     std::uint16_t result = 0;
     bool usesX = false, usesY = false;
+    // Set if rangesOf knows all operations in it, and may be used.
+    bool hasRange = false;
+
+    bool isLinear() const; // a + b x, so its graph is straight
 };
 
 struct Program::Loop {
@@ -85,6 +91,14 @@ struct Program::Loop {
     std::vector<std::uint16_t> outer; // registers with the values of its other variables
     bool continues = true; // results may continue from each other, see runLoops
     bool operator==(const Loop&) const = default;
+};
+
+// What's known about a function that goes up and down with sines and cosines. It's continuous
+// wherever it's defined, except where a divisor is 0.
+struct Waves {
+    std::vector<Program> phases; // what the sines and cosines are taken of
+    std::vector<Program> divisors;
+    bool operator==(const Waves&) const = default;
 };
 
 // `inputs` has the values of all the body's inputs but the last.

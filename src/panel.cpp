@@ -78,11 +78,15 @@ void App::dropBlankLine() {
     changed_ = true;
 }
 
-void App::analyzeRows() {
-    changed_ = false;
+std::vector<Input> App::inputs() const {
     std::vector<Input> lines;
     for (const Row& r : rows_) lines.push_back(r.input);
-    auto results = analyze(lines, settings_.degrees, preferences_.simplify);
+    return lines;
+}
+
+void App::analyzeRows() {
+    changed_ = false;
+    auto results = analyze(inputs(), settings_.degrees, preferences_.simplify);
     for (std::size_t i = 0; i < rows_.size(); ++i) {
         Row& r = rows_[i];
         // Curves that didn't change are kept as they are and needn't be replotted.
@@ -535,6 +539,21 @@ void App::drawRowDetails(int i, RowChanges& changes) {
             ImGui::TextDisabled("= (%.10g, %.10g)", x.value, y.value);
     }
     if (!a.parameter.empty()) drawParameterRange(r);
+    if (a.hasDerivative) drawDerivativeButton(i, changes);
+}
+
+void App::drawDerivativeButton(int i, RowChanges& changes) {
+    const InterfaceFont font;
+    const bool pressed = ImGui::Button("Write out derivative");
+    ImGui::SetItemTooltip("Add a copy with the derivative's formula");
+    if (!pressed) return;
+    Written copy = writeDerivatives(inputs(), std::size_t(i), settings_.degrees);
+    if (copy.text.empty()) {
+        message_ = copy.error;
+        return;
+    }
+    changes.insertAt = i + 1;
+    changes.insertText = std::move(copy.text);
 }
 
 void App::drawValues(const Analysis& a) {

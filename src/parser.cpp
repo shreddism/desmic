@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <utility>
 
 namespace desmic {
@@ -218,6 +219,37 @@ NodePtr makeOp(Op op, NodePtr a, NodePtr b = nullptr) {
     n->kids.push_back(std::move(a));
     if (b) n->kids.push_back(std::move(b));
     return n;
+}
+
+struct DerivativeOperation {
+    std::string variable;
+    int count;
+    std::size_t length; // in tokens
+};
+
+std::optional<DerivativeOperation> readDerivative(std::span<const Token> tokens) {
+    std::size_t at = 0;
+    auto is = [&](Tok type, const char* text) {
+        return at < tokens.size() && tokens[at].type == type && tokens[at].text == text;
+    };
+    auto accept = [&](Tok type, const char* text) { return is(type, text) && ++at; };
+    // 0 if it isn't a whole number up to 10
+    auto order = [&]() -> int {
+        if (!accept(Tok::Symbol, "^")) return 1;
+        const bool braces = accept(Tok::Symbol, "{");
+        const double v = at < tokens.size() && tokens[at].type == Tok::Number ? tokens[at].number : 0;
+        ++at;
+        if (braces && !accept(Tok::Symbol, "}")) return 0;
+        return v == std::floor(v) && v >= 1 && v <= 10 ? int(v) : 0;
+    };
+    if (!accept(Tok::Name, "d")) return std::nullopt;
+    const int count = order();
+    if (count == 0 || !accept(Tok::Symbol, "/") || !accept(Tok::Name, "d")) return std::nullopt;
+    if (at >= tokens.size() || tokens[at].type != Tok::Name || isConstantName(tokens[at].text))
+        return std::nullopt;
+    const std::string& variable = tokens[at++].text;
+    if (order() != count) return std::nullopt;
+    return DerivativeOperation{variable, count, at};
 }
 
 class Parser {
@@ -517,34 +549,15 @@ private:
 
     // d/dx, or d^2/dx^2. Returns nothing if that isn't what follows.
     NodePtr derivative() {
-        const std::size_t start = at_;
-        auto n = makeNode(Node::Derivative);
-        n->count = 1;
-        auto order = [&]() -> int {
-            if (!accept("^")) return 1;
-            const bool braces = accept("{");
-            const double v = peek().type == Tok::Number ? peek().number : 0;
-            ++at_;
-            if (braces && !accept("}")) return 0;
-            return v == std::floor(v) && v >= 1 && v <= 10 ? int(v) : 0;
-        };
-        auto isD = [&] { return peek().type == Tok::Name && peek().text == "d"; };
-        if (isD()) {
-            ++at_;
-            n->count = order();
-            if (n->count > 0 && accept("/") && isD()) {
-                ++at_;
-                if (peek().type == Tok::Name && !isConstantName(peek().text)) {
-                    n->name = tokens_[at_++].text;
-                    if (order() == n->count) {
-                        n->kids.push_back(term());
-                        return n;
-                    }
-                }
-            }
-        }
-        at_ = start;
-        return nullptr;
+        const auto operation = readDerivative(tokens_.subspan(at_));
+        if (!operation) return nullptr;
+        auto n = makeNode(Node::Derivative, operation->variable);
+        n->count = operation->count;
+        n->begin = peek().begin;
+        at_ += operation->length;
+        n->kids.push_back(term());
+        n->end = tokens_[at_ - 1].end;
+        return n;
     }
 
     NodePtr exponent() {
@@ -580,6 +593,7 @@ private:
                 while (accept("'")) ++n->count;
                 if (!accept("(")) fail("'" + t.text + "' is a function; write " + t.text + "(...)");
                 n->kids = arguments();
+                if (n->count > 0) n->begin = t.begin, n->end = tokens_[at_ - 1].end;
             } else if (isSymbol("'")) {
                 fail("'" + t.text + "' isn't a function, so it has no derivative");
             }
@@ -715,6 +729,8 @@ private:
 };
 
 } // namespace
+
+bool startsDerivative(std::span<const Token> tokens) { return readDerivative(tokens).has_value(); }
 
 std::vector<NodePtr> parseList(std::span<const Token> tokens, const std::set<std::string>& functions,
                                const std::vector<std::string>& params) {

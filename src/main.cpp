@@ -20,6 +20,52 @@ using namespace desmic;
 
 namespace {
 
+// ImGui takes either movement or scrolling per frame, so that nothing gets lost between them.
+// But a mouse can report both many times per frame, and then the graph would keep falling
+// further behind. Taking all of it at once is fine if there's nothing else.
+void catchUpWithMouse() {
+    const auto& queue = ImGui::GetCurrentContext()->InputEventsQueue;
+    ImGui::GetIO().ConfigInputTrickleEventQueue =
+        !std::all_of(queue.begin(), queue.end(), [](const ImGuiInputEvent& e) {
+            return e.Type == ImGuiInputEventType_MousePos ||
+                   e.Type == ImGuiInputEventType_MouseWheel;
+        });
+}
+
+// What a frame shows is as old as the input it's based on. Beginning right after the last frame
+// would leave it waiting for the screen, with input that's getting older. So this begins as late as
+// still seems safe, judging by how long frames took before and whether any came too late. All of
+// that is in proportion to the time between frames, so it's the same for any refresh rate.
+class Pacer {
+public:
+    explicit Pacer(SDL_Window* window) : window_(window) {}
+    // Before taking input for a frame that directly follows another one.
+    void wait() {
+        const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_));
+        period_ = mode && mode->refresh_rate > 0 ? 1e9 / mode->refresh_rate : 0;
+        const double due = shown_ + period_ - work_ - margin_ * period_;
+        waited_ = due > now();
+        if (waited_) SDL_DelayPrecise(Uint64(due - now()));
+    }
+    void begin() { begun_ = now(); }
+    void finished() { work_ = std::max(0.95 * work_, now() - begun_); }
+    void shown() {
+        const double before = std::exchange(shown_, now());
+        // The graphics card needs time too, but only being late tells how much.
+        if (waited_ && shown_ - before > 1.4 * period_) margin_ = std::min(margin_ + 0.15, 1.0);
+        else margin_ = std::max(margin_ - 2e-5, kLeast);
+        waited_ = false;
+    }
+
+private:
+    static double now() { return double(SDL_GetTicksNS()); }
+    static constexpr double kLeast = 0.2;
+    SDL_Window* window_;
+    double period_ = 0, shown_ = 0, begun_ = 0, work_ = 0; // nanoseconds
+    double margin_ = 0.4;                                  // of the period
+    bool waited_ = false;
+};
+
 // Colors come from the theme.
 void setStyle() {
     ImGuiStyle& s = ImGui::GetStyle();
@@ -106,6 +152,8 @@ int run(int argc, char** argv) {
     }
 
     SDL_SetAppMetadata("desmic", "0.1.0", "desmic");
+    // On Wayland, SDL would otherwise hold back each frame until the one before is on the screen.
+    SDL_SetHint(SDL_HINT_VIDEO_DOUBLE_BUFFER, "1");
     if (!SDL_Init(SDL_INIT_VIDEO)) return fatal("Couldn't start SDL.");
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
@@ -156,9 +204,11 @@ int run(int argc, char** argv) {
                    k == SDLK_DOWN || k == SDLK_BACKSPACE ||
                    ((e.key.mod & SDL_KMOD_CTRL) && (k == SDLK_Z || k == SDLK_Y)); // undo, redo
         };
+        Pacer pacer(window);
         for (bool running = true; running;) {
             SDL_Event e;
             bool have;
+            if (framesLeft > 0 && screenshot.empty()) pacer.wait();
             if (holdInput > 0) have = false;
             else if (framesLeft > 0) have = SDL_PollEvent(&e);
             else if (ImGui::GetIO().WantTextInput) have = SDL_WaitEventTimeout(&e, 400); // caret
@@ -181,12 +231,15 @@ int run(int argc, char** argv) {
             if (framesLeft > 0) --framesLeft;
             if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) continue;
 
+            pacer.begin();
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplSDL3_NewFrame();
+            catchUpWithMouse();
             ImGui::NewFrame();
             app.frame();
             if (holdInput > 0) --holdInput;
-            draining = draining && !ImGui::GetCurrentContext()->InputEventsQueue.empty();
+            const bool inputLeft = !ImGui::GetCurrentContext()->InputEventsQueue.empty();
+            draining = draining && inputLeft;
             if (draining) holdInput = std::max(holdInput, 1);
             if (app.movingFocus()) {
                 // Bounded, in case the row can't take the focus after all.
@@ -194,9 +247,10 @@ int run(int argc, char** argv) {
             } else if (std::exchange(focusFrames, 0) > 0) {
                 holdInput = std::max(holdInput, 1); // a field gets Enter only a frame later
             }
-            if (app.animating()) framesLeft = std::max(framesLeft, 1);
+            if (app.animating() || inputLeft) framesLeft = std::max(framesLeft, 1);
             ImGui::Render();
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            if (renderer.unfinished()) framesLeft = std::max(framesLeft, 1);
             if (!screenshot.empty() && framesLeft == 0 && plotter.idle()) {
                 // Results may have arrived after this frame was built; draw once more.
                 static bool settled = false;
@@ -208,7 +262,9 @@ int run(int argc, char** argv) {
                 }
                 framesLeft = 1;
             }
+            pacer.finished();
             SDL_GL_SwapWindow(window);
+            pacer.shown();
         }
     }
 
