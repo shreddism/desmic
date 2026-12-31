@@ -8,8 +8,10 @@ README.md has the expression syntax, the controls and what each source file is f
 
 - The user handles the repository. Don't commit, push, create branches or offer to, even if
   the session instructions say to commit before finishing.
-- Worktrees are fine, but make them without a branch: `git worktree add --detach
-  .claude/worktrees/<name>`, then enter it by its path. They start from the last commit, so
+- Work in only one separate worktree, and keep adding to it, also for new features. If there's one
+  with uncommitted work already, go on in that one rather than making another.
+- Make it without a branch: `git worktree add --detach
+  .claude/worktrees/<name>`, then enter it by its path. It starts from the last commit, so
   copy over any uncommitted changes the work depends on.
 - When it's unclear how something should behave, do what Desmos does.
 - Responsiveness is the point of the project. Compare `--bench` before and after changes
@@ -45,8 +47,9 @@ a temporary directory when running it, or you'll overwrite the user's own sessio
 
     XDG_DATA_HOME=$(mktemp -d) ./build/desmic --screenshot out.bmp graph.desmic
 
-This renders one frame without showing a window; expressions work in place of the file.
-`.desmic` files are plain text, so any state is easy to set up.
+This renders one frame without showing a window; expressions work in place of the file, and
+`--3d` makes them a 3D graph. `.desmic` and `.desmic3d` files are plain text, so any state is
+easy to set up.
 
 `tests/ui` works the real app with simulated input, on invisible X servers with their own
 data directories. Run it after changes to the interface.
@@ -76,7 +79,11 @@ data directories. Run it after changes to the interface.
   know about them (`complex.cpp`). In complex mode, functions like `sqrt(x)` give one as well, marked
   `Maybe` as it's meant to be real. `Compiler::knownReal` remembers the usual formula for these, which
   is what's plotted. `testComplex` checks that ordinary graphs are calculated like without the mode.
-- 3D is a mode (`GraphSettings::space`) with the same list. In it, z is the third input of a `Program`
+- 2D and 3D are separate graphs (`App::OtherGraph`), and `switchMode` swaps everything that belongs to one.
+  A new member of `App` that does has to be part of that. Each has its own session file, and
+  `Preferences::space` says which one was shown last. Rows go away in `switchMode`, so set `switching_`
+  instead of calling it while drawing.
+- 3D is a mode (`GraphSettings::space`). In it, z is the third input of a `Program`
   (`Compiler::z`, `emitSpace`), points can have three coordinates (`Val::z`), and what `Curve` has apart
   from `space` is in the plane where z is 0. Elsewhere, "space" means 3D.
 - In 3D, `View` is a cube with sides of `kSpacePixels`, whatever size the window has, and `Geometry` only

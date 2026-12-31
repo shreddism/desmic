@@ -160,12 +160,13 @@ class App:
         self.data = os.path.join(folder, "data", "desmic")
         os.makedirs(self.data)
         os.makedirs(os.path.join(folder, "runtime"), mode=0o700)
+        space = document.startswith("3d\n")
         with open(self.path("preferences"), "w") as f:
-            f.write(f"expression-size {TEXT_SIZE}\n")
+            f.write(f"expression-size {TEXT_SIZE}\n" + ("3d\n" if space else ""))
         self.shots = 0
         self.pipe = None
         if document:
-            with open(self.path("session.desmic"), "w") as f:
+            with open(self.path("session.desmic3d" if space else "session.desmic"), "w") as f:
                 f.write("desmic 1\n" + document)
         self.server = XServer()
         self.start()
@@ -175,7 +176,7 @@ class App:
     def path(self, name):
         return os.path.join(self.data, name)
 
-    def start(self):
+    def start(self, *arguments):
         environment = {k: v for k, v in os.environ.items()
                        if k not in ("WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")}
         environment.update(
@@ -196,7 +197,7 @@ class App:
                 ([sanitizer[1]] if sanitizer else []) + [self.inject]))
         self.log = os.path.join(self.folder, "output.txt")
         with open(self.log, "a") as log:
-            self.process = subprocess.Popen([self.binary], env=environment, cwd=self.folder,
+            self.process = subprocess.Popen([self.binary, *arguments], env=environment, cwd=self.folder,
                                             stdout=log, stderr=log)
         self.wait(lambda: self.pixel(WIDTH // 2, HEIGHT // 2) != (0, 0, 0), "the window")
         self.server.focus(self.server.windows()[-1])
@@ -355,10 +356,18 @@ class App:
         blue, green, red = self.server.pixels()[(round(y) * WIDTH + round(x)) * 4:][:3]
         return red, green, blue
 
-    def session(self):
-        """What the app saves by itself, a moment after the last change."""
+    def in_3d(self):
+        """Whether that's the present mode, which the app keeps in its preferences."""
         try:
-            with open(self.path("session.desmic")) as f:
+            with open(self.path("preferences")) as f:
+                return "3d\n" in f
+        except FileNotFoundError:
+            return False
+
+    def session(self):
+        """What the app saves by itself, a moment after the last change, for the present mode."""
+        try:
+            with open(self.path("session.desmic3d" if self.in_3d() else "session.desmic")) as f:
                 return [line.strip() for line in f]
         except FileNotFoundError:
             return []

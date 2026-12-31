@@ -74,10 +74,23 @@ void SDLCALL onDialog(void* saving, const char* const* files, int) {
     if (dialogWake) dialogWake();
 }
 
-constexpr SDL_DialogFileFilter kFilters[] = {{"desmic graphs", "desmic"}, {"All files", "*"}};
+constexpr SDL_DialogFileFilter kOpenFilters[] = {{"desmic graphs", "desmic;desmic3d"}, {"All files", "*"}};
+constexpr SDL_DialogFileFilter kSaveFilters[] = {{"desmic graphs", "desmic"}, {"All files", "*"}};
+constexpr SDL_DialogFileFilter kSaveSpaceFilters[] = {{"desmic 3D graphs", "desmic3d"}, {"All files", "*"}};
 
-std::string withExtension(const std::string& path) {
-    return toPath(path).has_extension() ? path : path + ".desmic";
+// Adds the one for the mode if there's none, and replaces the one for the other mode.
+std::string withExtension(const std::string& path, bool space) {
+    if (isFileFor(!space, path))
+        return path.substr(0, path.size() - std::string_view(extensionFor(!space)).size()) + extensionFor(space);
+    return toPath(path).has_extension() ? path : path + extensionFor(space);
+}
+
+std::optional<Document> readGraph(const std::string& path, std::string& error) {
+    const auto text = readFile(path);
+    if (!text) error = "The file can't be read.";
+    auto d = text ? readDocument(*text, error) : std::nullopt;
+    if (d && isFileFor(true, path)) d->settings.space = true;
+    return d;
 }
 
 } // namespace
@@ -102,12 +115,13 @@ Document App::document(bool complete) const {
         d.settings.seed = 0;
     if (complete) {
         d.file = path_;
-        if (!reset_) d.view = Document::View{view_.cx, view_.cy, view_.unitsX, view_.unitsY};
-        if (settings_.space || !(space_ == SpaceView{})) d.spaceView = space_;
+        if (settings_.space) d.spaceView = space_;
+        else if (!reset_) d.view = Document::View{view_.cx, view_.cy, view_.unitsX, view_.unitsY};
     }
     return d;
 }
 
+// Replaces the graph that's shown. The document must be for the present mode.
 void App::load(const Document& d) {
     for (const Row& r : rows_) plotter_.remove(r.id);
     rows_.clear();
@@ -146,47 +160,129 @@ bool App::isModified() const {
     return writeDocument(document(false)) != savedContent_;
 }
 
-void App::startSession() {
-    load({});
-    markSaved();
+// Begins with nothing in either mode.
+void App::startBlank(bool space) {
+    for (const bool mode : {!space, space}) {
+        Document blank;
+        blank.settings.space = mode;
+        load(blank);
+        markSaved();
+        if (mode != space) switchMode();
+    }
+}
+
+// Shows the graph of the other mode, as it was left, and keeps this one for later.
+void App::switchMode() {
+    if (session_) writeSession();
+    const bool modified = isModified();
+    for (Row& r : rows_) {
+        plotter_.remove(r.id); // it still remembers the plot
+        r.plotted = nullptr;
+    }
+    const double width = view_.width, height = view_.height;
+    std::swap(rows_, other_.rows);
+    std::swap(nextColor_, other_.nextColor);
+    std::swap(settings_, other_.settings);
+    std::swap(view_, other_.view);
+    std::swap(space_, other_.space);
+    std::swap(reset_, other_.reset);
+    std::swap(history_, other_.history);
+    std::swap(newHistory_, other_.newHistory);
+    std::swap(path_, other_.path);
+    std::swap(savedContent_, other_.savedContent);
+    other_.modified = modified;
+    view_.width = width, view_.height = height; // the window's
+    if (session_) preferences_.space = settings_.space;
+
+    drag_ = Drag::None;
+    scrolled_ = 0;
+    scrollAxis_ = Axis::None;
+    scrollStays_ = false;
+    selected_ = -1;
+    labeled_.clear();
+    prepared_ = {};
+    focus_ = int(rows_.size()) - 1;
+    changed_ = true;
+}
+
+// Adds the line that was meant for the other mode, unless it's there from the last time.
+void App::bringLine() {
+    const auto line = std::exchange(brought_, std::nullopt);
+    if (!line) return;
+    auto at = std::find_if(rows_.begin(), rows_.end(), [&](const Row& r) { return r.input == line->input; });
+    if (at == rows_.end()) {
+        const std::size_t end = writtenRows();
+        addRow(end);
+        at = rows_.begin() + std::ptrdiff_t(end);
+        static_cast<RowData&>(*at) = *line;
+        at->inFolder = false;
+        at->visible = true;
+        keepBlankLine();
+        at = rows_.begin() + std::ptrdiff_t(end);
+    }
+    focus_ = int(at - rows_.begin());
+}
+
+void App::startSession(bool space) {
     char* folder = SDL_GetPrefPath("", "desmic");
     if (!folder) {
         SDL_Log("The session can't be saved: %s", SDL_GetError());
-        return;
+        return startBlank(space);
     }
-    sessionPath_ = std::string(folder) + "session.desmic";
+    sessionFolder_ = folder;
     SDL_free(folder);
-    session_ = true;
 
-    const auto text = readFile(sessionPath_);
+    // There used to be one session for both modes.
+    const std::string plane = sessionFolder_ + "session" + extensionFor(false);
+    const std::string solid = sessionFolder_ + "session" + extensionFor(true);
+    std::string error;
+    std::error_code ec;
+    if (const auto old = readGraph(plane, error); old && old->settings.space && !fs::exists(toPath(solid), ec)) {
+        fs::rename(toPath(plane), toPath(solid), ec);
+        space = true;
+    }
+
+    startBlank(space || preferences_.space);
+    for (int i = 0; i < 2; ++i) { // and back to this mode
+        switchMode();
+        loadSession();
+    }
+    session_ = true;
+    preferences_.space = settings_.space;
+}
+
+// The one of the present mode
+void App::loadSession() {
+    const std::string path = sessionPath();
+    const auto text = readFile(path);
     if (!text) return;
     std::string error;
-    const auto d = readDocument(*text, error);
+    auto d = readDocument(*text, error);
     if (!d) {
         // Keep it, rather than let the new session overwrite it.
         std::error_code ec;
-        fs::rename(toPath(sessionPath_), toPath(sessionPath_ + ".unreadable"), ec);
+        fs::rename(toPath(path), toPath(path + ".unreadable"), ec);
         return;
     }
+    d->settings.space = settings_.space;
     if (!d->file.empty()) {
         // Loading the file first gives the content to compare with for changes.
-        const auto original = readFile(d->file);
-        const auto saved = original ? readDocument(*original, error) : std::nullopt;
-        if (saved) load(*saved);
+        const auto saved = readGraph(d->file, error);
+        const bool same = saved && saved->settings.space == settings_.space;
+        if (same) load(*saved);
         path_ = d->file;
-        savedContent_ = saved ? writeDocument(document(false)) : "";
+        savedContent_ = same ? writeDocument(document(false)) : "";
     }
     load(*d);
 }
 
-void App::startWithFile(const std::string& path) {
-    load({});
-    markSaved();
+void App::startWithFile(const std::string& path, bool space) {
+    startBlank(space || isFileFor(true, path));
     openFile(path);
 }
 
-void App::startWithExpressions(const std::vector<std::string>& expressions) {
-    load({});
+void App::startWithExpressions(const std::vector<std::string>& expressions, bool space) {
+    startBlank(space);
     if (!expressions.empty()) {
         rows_.clear();
         nextColor_ = 0;
@@ -209,13 +305,29 @@ void App::loadPreferences() {
 
 // ---------------------------------------------------------------- actions
 
+void App::requestOpen(const std::string& path) {
+    if (pending_ != Action::None) return;
+    std::string error;
+    const auto d = readGraph(path, error);
+    if (!d) return openFile(path); // which says what's wrong
+    // It replaces the graph of its own mode, so that's the one to ask about.
+    if (d->settings.space != settings_.space) switchMode();
+    request(Action::OpenPath, path);
+}
+
 void App::request(Action action, const std::string& path) {
     if (pending_ != Action::None) return; // already asking
     pendingPath_ = path;
+    askedOther_ = false;
     // Quitting a session keeps everything, so there's nothing to ask.
     const bool keepsChanges = action == Action::Quit && session_;
     if (keepsChanges || !isModified()) return perform(action);
+    ask(action);
+}
+
+void App::ask(Action action) {
     pending_ = action;
+    focus_ = -1; // typing would go to the list behind the question
     if (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(window_);
 }
 
@@ -230,23 +342,28 @@ void App::perform(Action action) {
         markSaved();
         break;
     }
-    case Action::OpenDialog: showFileDialog(false); break;
     case Action::OpenPath: openFile(pendingPath_); break;
     case Action::Quit:
-        if (session_) writeSession();
+        if (session_) {
+            writeSession();
+        } else if (other_.modified && !std::exchange(askedOther_, true)) {
+            switchMode();
+            ask(Action::Quit);
+            break;
+        }
         quit_ = true;
         break;
     }
 }
 
 void App::openFile(const std::string& path) {
-    const auto text = readFile(path);
-    std::string error = "The file can't be read.";
-    const auto d = text ? readDocument(*text, error) : std::nullopt;
+    std::string error;
+    const auto d = readGraph(path, error);
     if (!d) {
         message_ = "Couldn't open " + path + "\n" + error;
         return;
     }
+    if (d->settings.space != settings_.space) switchMode();
     load(*d);
     std::error_code ec;
     const fs::path absolute = fs::absolute(toPath(path), ec);
@@ -255,7 +372,8 @@ void App::openFile(const std::string& path) {
 }
 
 void App::save(bool chooseName) {
-    if (path_.empty() || chooseName) showFileDialog(true);
+    // Files from when both modes used the same kind get a new name in 3D.
+    if (path_.empty() || chooseName || isFileFor(!settings_.space, path_)) showFileDialog(true);
     else saveTo(path_);
 }
 
@@ -276,13 +394,14 @@ void App::saveTo(const std::string& path) {
 
 void App::showFileDialog(bool saving) {
     if (std::exchange(dialogOpen_, true)) return;
-    const char* location = path_.empty() ? nullptr : path_.c_str();
+    typedPath_ = saving && !path_.empty() ? withExtension(path_, settings_.space) : path_;
+    const char* location = typedPath_.empty() ? nullptr : typedPath_.c_str();
     static char savingTag;
     if (saving)
-        SDL_ShowSaveFileDialog(onDialog, &savingTag, window_, kFilters, int(std::size(kFilters)),
-                               location);
+        SDL_ShowSaveFileDialog(onDialog, &savingTag, window_, settings_.space ? kSaveSpaceFilters : kSaveFilters,
+                               int(std::size(kSaveFilters)), location);
     else
-        SDL_ShowOpenFileDialog(onDialog, nullptr, window_, kFilters, int(std::size(kFilters)),
+        SDL_ShowOpenFileDialog(onDialog, nullptr, window_, kOpenFilters, int(std::size(kOpenFilters)),
                                location, false);
 }
 
@@ -296,13 +415,12 @@ void App::handleFileDialogs() {
         dialogOpen_ = false;
         if (!a.path) {
             pathPrompt_ = a.saving ? PathPrompt::Save : PathPrompt::Open;
-            typedPath_ = path_;
         } else if (a.path->empty()) {
             pending_ = Action::None; // canceled
         } else if (!a.saving) {
-            openFile(*a.path);
+            requestOpen(*a.path);
         } else {
-            const std::string path = withExtension(*a.path);
+            const std::string path = withExtension(*a.path, settings_.space);
             std::error_code ec;
             if (path != *a.path && fs::exists(toPath(path), ec)) {
                 // The dialog only asked about replacing the name without the extension.
@@ -327,7 +445,7 @@ void App::updateFiles() {
 
     if (!fileWindowOpen()) {
         if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_N)) request(Action::New);
-        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O)) request(Action::OpenDialog);
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O)) showFileDialog(false);
         if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S)) save(false);
         if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_S)) save(true);
     }
@@ -357,8 +475,8 @@ void App::updateFiles() {
 
 void App::writeSession() {
     seenSession_ = writtenSession_ = writeDocument(document(true));
-    if (!writeFile(sessionPath_, writtenSession_))
-        SDL_Log("Couldn't save the session to %s", sessionPath_.c_str());
+    if (!writeFile(sessionPath(), writtenSession_))
+        SDL_Log("Couldn't save the session to %s", sessionPath().c_str());
 }
 
 void App::drawFileMenu() {
@@ -375,7 +493,7 @@ void App::drawFileMenu() {
     if (!path_.empty()) ImGui::SetItemTooltip("%s", path_.c_str());
     if (!beginMenu("file")) return;
     if (ImGui::MenuItem("New", "Ctrl+N")) request(Action::New);
-    if (ImGui::MenuItem("Open...", "Ctrl+O")) request(Action::OpenDialog);
+    if (ImGui::MenuItem("Open...", "Ctrl+O")) showFileDialog(false);
     ImGui::Separator();
     if (ImGui::MenuItem("Save", "Ctrl+S")) save(false);
     if (ImGui::MenuItem("Save as...", "Ctrl+Shift+S")) save(true);
@@ -415,7 +533,7 @@ void App::drawFileWindows() {
         std::string path = typedPath_;
         if (path.starts_with("~/"))
             if (const char* home = SDL_GetUserFolder(SDL_FOLDER_HOME)) path = home + path.substr(2);
-        if (saving && !path.empty()) path = withExtension(path);
+        if (saving && !path.empty()) path = withExtension(path, settings_.space);
         std::error_code ec;
         const bool replaces = saving && !path.empty() && fs::exists(toPath(path), ec);
         if (replaces) ImGui::Text("%s will be replaced.", fromPath(toPath(path).filename()).c_str());
@@ -428,7 +546,7 @@ void App::drawFileWindows() {
         } else if (accept && !path.empty()) {
             pathPrompt_ = PathPrompt::None;
             if (saving) saveTo(path);
-            else openFile(path);
+            else requestOpen(path);
         }
         ImGui::EndPopup();
         return;

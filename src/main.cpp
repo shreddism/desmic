@@ -137,12 +137,15 @@ void handleTouch(App& app, SDL_Window* window, const SDL_Event& e) {
 
 int run(int argc, char** argv) {
     std::string screenshot;
+    bool space = false;
     std::vector<std::string> expressions;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--help" || arg == "-h") {
-            const char* usage = "Usage: desmic [--screenshot IMAGE.bmp] [FILE.desmic | EXPRESSION...]\n"
-                                "Without arguments, continues where the last session left off.";
+            const char* usage = "Usage: desmic [--3d] [--screenshot IMAGE.bmp] [FILE | EXPRESSION...]\n"
+                                "Opens a file that ends in .desmic, or in .desmic3d for a graph in 3D.\n"
+                                "Without a file or expressions, continues where the last session left off.\n"
+                                "--3d starts in 3D mode.";
 #ifdef _WIN32 // where programs with windows have no terminal to write to
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "desmic", usage, nullptr);
 #else
@@ -150,7 +153,8 @@ int run(int argc, char** argv) {
 #endif
             return 0;
         }
-        if (arg == "--screenshot" && i + 1 < argc) screenshot = argv[++i];
+        if (arg == "--3d") space = true;
+        else if (arg == "--screenshot" && i + 1 < argc) screenshot = argv[++i];
         else expressions.push_back(arg);
     }
 
@@ -189,10 +193,10 @@ int run(int argc, char** argv) {
         };
         Plotter plotter(wake);
         App app(plotter, renderer, scene, window, wake);
-        if (expressions.size() == 1 && expressions[0].ends_with(".desmic"))
-            app.startWithFile(expressions[0]);
-        else if (!expressions.empty() || !screenshot.empty()) app.startWithExpressions(expressions);
-        else app.startSession();
+        if (expressions.size() == 1 && (isFileFor(false, expressions[0]) || isFileFor(true, expressions[0])))
+            app.startWithFile(expressions[0], space);
+        else if (!expressions.empty() || !screenshot.empty()) app.startWithExpressions(expressions, space);
+        else app.startSession(space);
 
         // Frames are drawn only in response to events. ImGui can need a couple of
         // extra ones to settle, e.g. after a click opens or moves something.

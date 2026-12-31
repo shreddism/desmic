@@ -80,6 +80,10 @@ struct GraphSettings {
     bool operator==(const GraphSettings&) const = default;
 };
 
+// How the names of files end. A graph in 3D is another kind of file.
+constexpr const char* extensionFor(bool space) { return space ? ".desmic3d" : ".desmic"; }
+inline bool isFileFor(bool space, std::string_view path) { return path.ends_with(extensionFor(space)); }
+
 struct Document {
     struct View {
         double cx = 0, cy = 0, unitsX = 0, unitsY = 0;
@@ -87,7 +91,7 @@ struct Document {
     std::vector<RowData> rows;
     std::optional<View> view; // empty means the default view; in units of the axes
     GraphSettings settings{};
-    std::optional<SpaceView> spaceView{}; // the same in 3D
+    std::optional<SpaceView> spaceView{}; // the same in 3D, which has only this one
     std::string file; // only in the automatically saved session: the file it came from
 };
 
@@ -106,6 +110,7 @@ struct Preferences {
     bool simplify = true; // calculate with formulas for integrals and other shortcuts
     int plotDetail = 1; // up to kMaxDetail
     bool rememberPlots = true; // and prepare those that may come next
+    bool space = false; // the last session ended in 3D mode
     bool operator==(const Preferences&) const = default;
 };
 std::string writePreferences(const Preferences& preferences);

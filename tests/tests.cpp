@@ -2115,6 +2115,9 @@ static void testDocuments() {
     CHECK(back->settings == d.settings && back->rows[0].style == r.style, "settings");
     CHECK(back->rows[3].input == d.rows[3].input && back->rows[3].moreStyles == d.rows[3].moreStyles && back->rows[3].style.swatch == 3, "table");
 
+    CHECK(isFileFor(true, "a/b.desmic3d") && !isFileFor(false, "a/b.desmic3d") && isFileFor(false, "b.desmic") &&
+              !isFileFor(true, "b.desmic"), "kinds of files");
+
     Preferences p;
     p.theme = kDarkTheme;
     p.theme.colors[5] = {0.1f, 0.2f, 0.3f};
@@ -2123,6 +2126,7 @@ static void testDocuments() {
     p.simplify = false;
     p.rememberPlots = false;
     p.plotDetail = 3;
+    p.space = true;
     CHECK(readPreferences("plot-detail 99").plotDetail == kMaxDetail && readPreferences("plot-detail nan").plotDetail == 1, "impossible plot detail");
     CHECK(readPreferences(writePreferences(p)) == p && readPreferences("junk\ngrid 1") == Preferences{}, "preferences");
 

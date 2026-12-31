@@ -139,6 +139,10 @@ void App::frame() {
     const ImGuiIO& io = ImGui::GetIO();
     if (io.MouseDelta.x != 0 || io.MouseDelta.y != 0 || io.MouseWheel != 0) usingMouse_ = true;
     if (io.InputQueueCharacters.Size > 0) usingMouse_ = false;
+    if (std::exchange(switching_, false)) {
+        if (!dialogOpen_) switchMode(), bringLine(); // the dialog is about the present graph
+        brought_.reset();
+    }
     updateFiles();
     handleUndoKeys();
     sliderInUse_ = -1;
@@ -193,15 +197,7 @@ void App::drawUndoButton(bool redo) {
 }
 
 void App::undo(bool redo) {
-    const History::State before = currentState();
-    const History::State* state;
-    // Steps that only moved the view of the other mode wouldn't show, so go on to the next.
-    do {
-        state = &(redo ? history_.redo() : history_.undo());
-    } while ((redo ? history_.canRedo() : history_.canUndo()) && sameRows(state->rows, before.rows) &&
-             (settings_.space ? sameView(state->space, before.space)
-                              : sameView(inCurrentAxes(state->view), before.view)));
-    restore(*state);
+    restore(redo ? history_.redo() : history_.undo());
 }
 
 History::State App::currentState() const {
@@ -748,8 +744,8 @@ void App::drawRowDetails(int i, RowChanges& changes) {
             tooltip("Makes i the imaginary unit. It's also in the settings.");
         }
         if (a.needsSpace) {
-            if (ImGui::Button("Switch to 3D mode")) setSpace(true);
-            tooltip("Makes z the third coordinate. The way back is in the settings.");
+            if (ImGui::Button("Graph in 3D mode")) switching_ = true, brought_ = r;
+            tooltip("Adds this line to your 3D graph. The way back is in the settings.");
         }
         if (!a.missing.empty() && ImGui::Button(("Add slider for " + a.missing).c_str())) {
             changes.insertAt = i + 1;

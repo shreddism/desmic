@@ -1544,13 +1544,14 @@ def numbers(text):
     return [float(n) for n in text.strip("()").split(",")]
 
 
-@scenario("z=x^2-y^2", "(1,2,3)")
+@scenario("z=x^2-y^2", "(1,2)")
 def space_mode(app):
-    """Into 3D and back, with one list and a view for each; rotating, zooming, undo, restarting."""
+    """Into 3D and back, with a graph for each; rotating, zooming, undo, restarting."""
     middle = 810, 400
     app.expect("nothing in 2D", lambda: is_colored(app.pixel(830, 420)), False)
-    app.click(115, 133)  # Switch to 3D mode
-    app.expect("the mode", lambda: app.lines("3d"), ["3d"])
+    app.click(115, 133)  # Graph in 3D mode
+    app.expect("the mode", app.in_3d, True)
+    app.expect_rows("z=x^2-y^2")  # only that line comes along
     app.expect("a surface", lambda: is_colored(app.pixel(830, 420)), True)
     app.shot()
     app.click(*SETTINGS)
@@ -1571,21 +1572,140 @@ def space_mode(app):
     app.settle()
     app.quit()
     app.start()
+    app.expect_rows("z=x^2-y^2")
     app.expect("a surface after a restart", lambda: is_colored(app.pixel(650, 610)), True)
     app.click(*SETTINGS)
     app.click(1152, 726)  # 2D mode
-    app.expect("the mode", lambda: app.lines("3d"), [])
+    app.expect("the mode", app.in_3d, False)
     app.expect("nothing in 2D", lambda: is_colored(app.pixel(650, 610)), False)
-    app.expect_rows("z=x^2-y^2", "(1,2,3)")
+    app.expect_rows("z=x^2-y^2", "(1,2)")
+    app.type("y=3")  # changes only this graph
+    app.expect_rows("z=x^2-y^2", "(1,2)", "y=3")
+    app.click(115, 133)  # the line is there already
+    app.expect("the mode", app.in_3d, True)
+    app.expect_rows("z=x^2-y^2")
+    app.click(200, 98)
+    app.type("(0,0,1)")
+    app.expect_rows("z=x^2-y^2", "(0,0,1)")
+    app.click(*SETTINGS)
+    app.click(1152, 726)
+    app.expect("the mode", app.in_3d, False)
+    app.expect_rows("z=x^2-y^2", "(1,2)", "y=3")
+    app.ctrl("z")  # what was done here, not in 3D
+    app.expect_rows("z=x^2-y^2", "(1,2)")
     app.click(*SETTINGS)
     app.click(*MODE)
-    app.expect("the mode", lambda: app.lines("3d"), ["3d"])
+    app.expect("the mode", app.in_3d, True)
+    app.ctrl("z")
+    app.expect_rows("z=x^2-y^2")
     app.expect("the same view", app.space_view, [0, 0, 0, zoomed, zoomed, zoomed, -10, 42])
     app.click(*RESET)
     app.expect("the default view", app.space_view, [0, 0, 0, unit, unit, unit, 30, 22])
 
 
-@scenario("(1,2,3)", "a=2", "(a,-1,0)", document="desmic 1\n3d\n")
+def write(app, name, text):
+    with open(os.path.join(app.folder, name), "w") as f:
+        f.write("desmic 1\n" + text)
+
+
+def open_file(app, name):
+    app.ctrl("o")
+    time.sleep(0.4)
+    app.replace(name)
+    app.key("Return")
+
+
+@scenario("(1,2,3)", document="3d\n")
+def space_files(app):
+    """Files of both kinds, each of which replaces only the graph of its own mode."""
+    app.ctrl("s")
+    time.sleep(0.4)
+    app.type("graph")
+    app.key("Return")
+    saved = os.path.join(app.folder, "graph.desmic3d")
+    app.wait(lambda: os.path.exists(saved), "the file with the ending for 3D")
+    write(app, "plane.desmic", "row y=x\n")
+    write(app, "cone.desmic3d", "row z^2=x^2+y^2\n")  # the name is enough
+    write(app, "old.desmic", "3d\nrow (3,2,1)\n")  # from when there was only one kind
+    open_file(app, "plane.desmic")
+    app.expect("the mode", app.in_3d, False)
+    app.expect_rows("y=x")
+    app.type("a=3")
+    app.expect_rows("y=x", "a=3")
+    open_file(app, "cone.desmic3d")  # the change in 2D stays, so there's no question
+    app.expect("the mode", app.in_3d, True)
+    app.expect_rows("z^2=x^2+y^2")
+    app.type("b=1")
+    app.expect_rows("z^2=x^2+y^2", "b=1")
+    app.click(*SETTINGS)
+    time.sleep(0.3)
+    app.click(1152, 726)  # 2D mode
+    app.expect("the mode", app.in_3d, False)
+    app.expect_rows("y=x", "a=3")
+    open_file(app, "old.desmic")  # asks about the 3D graph
+    time.sleep(0.4)
+    app.shot()
+    app.expect("the mode", app.in_3d, True)
+    app.expect_rows("z^2=x^2+y^2", "b=1")
+    app.click(645, 414)  # Don't save
+    app.expect_rows("(3,2,1)")
+    app.ctrl("s")  # suggests the name with the new ending
+    time.sleep(0.4)
+    app.shot()
+    app.key("Return")
+    app.wait(lambda: os.path.exists(os.path.join(app.folder, "old.desmic3d")), "the converted file")
+
+
+@scenario("y=x^2", "a=1")
+def arguments(app):
+    """Starting with --3d or a file, and an old session in 3D."""
+    app.quit()
+    app.start("--3d")
+    app.expect("the mode", app.in_3d, True)
+    app.expect_rows()
+    app.type("z=x")
+    app.expect_rows("z=x")
+    app.quit()
+    app.start()
+    app.expect_rows("z=x")
+
+    # With files, the session stays as it is. Quitting asks about both graphs.
+    app.quit()
+    write(app, "plane.desmic", "row y=1\n")
+    app.start("--3d", "plane.desmic")  # the file knows better
+    app.type("y=2")
+    app.click(*SETTINGS)
+    app.click(*MODE)
+    time.sleep(0.3)
+    app.type("z=y")
+    app.process.terminate()
+    time.sleep(0.6)
+    app.shot("first question")
+    app.click(645, 414)  # Don't save
+    time.sleep(0.4)
+    app.shot("second question")
+    if app.process.poll() is not None:
+        raise Failed("It didn't ask about the 2D graph")
+    app.close_pipe()
+    app.click(645, 414)
+    app.quit()
+    app.expect("the mode of the session", app.in_3d, True)
+    app.expect_rows("z=x")
+
+    # From before each mode had a session.
+    os.remove(app.path("session.desmic3d"))
+    with open(app.path("preferences")) as f:
+        rest = f.read().replace("3d\n", "")
+    with open(app.path("preferences"), "w") as f:
+        f.write(rest)
+    with open(app.path("session.desmic"), "w") as f:
+        f.write("desmic 1\n3d\nrow (1,2,3)\n")
+    app.start()
+    app.expect("the mode of the old session", app.in_3d, True)
+    app.expect_rows("(1,2,3)")
+
+
+@scenario("(1,2,3)", "a=2", "(a,-1,0)", document="3d\n")
 def space_points(app):
     """Dragging points in 3D: at the same height, and up with Shift. Sliders follow."""
     def expect(row, *place):
@@ -1611,7 +1731,74 @@ def space_points(app):
         raise Failed(f"Used {used / 100} s of processor time in 3 s")
 
 
-@scenario("y=x^2", "(cos(u),sin(u),v)", document="desmic 1\n3d\n")
+@scenario("z=sin(x)", document="3d\n")
+def space_axes(app):
+    """With Shift, dragging and scrolling at an edge with numbers in 3D changes only that axis."""
+    unit = 10 / 800
+    zoomed = round(unit * 0.88, 4)
+
+    def expect(*view):
+        app.wait(lambda: app.space_view() and all(abs(a - b) < 0.05 if i < 3 else abs(a - b) < 1e-4
+                 for i, (a, b) in enumerate(zip(app.space_view(), [*view, 30, 22]))), f"the view {view}")
+
+    def on_edge(x, y, z):
+        return is_blue(app.pixel(*map(round, app.in_space(x, y, z))))
+
+    app.move(*app.in_space(5, 0, -5))
+    app.expect("no highlight yet", lambda: on_edge(5, 1, -5), False)
+    with app.holding("Shift_L"):
+        app.expect("a highlight", lambda: on_edge(5, 1, -5), True)
+        app.shot()
+        app.drag(app.in_space(5, 0, -5), app.in_space(5, 3, -5))
+        app.shot()
+    app.expect("no highlight", lambda: on_edge(5, 1, -5), False)
+    expect(0, -3, 0, unit, unit, unit)  # exactly as far as the mouse, also with perspective
+    with app.holding("Shift_L"):
+        app.scroll(1)  # y is still 0 at the mouse
+        expect(0, -2.64, 0, unit, zoomed, unit)
+        app.move(*app.in_space(-1, 5, -5))
+        app.expect("the highlight of x", lambda: on_edge(1, 5, -5), True)
+        app.shot()
+        app.drag(app.in_space(-1, 5, -5), app.in_space(3, 5, -5))
+        expect(-4, -2.64, 0, unit, zoomed, unit)
+        app.move(*app.in_space(5, -5, 2))
+        app.expect("the highlight of z", lambda: on_edge(5, -5, 1), True)
+        app.shot()
+        app.scroll(1)  # and z is 2
+        expect(-4, -2.64, 0.24, unit, zoomed, zoomed)
+        app.drag(app.in_space(5, -5, 2), app.in_space(5, -5, 1))
+        expect(-4, -2.64, 1.12, unit, zoomed, zoomed)
+    app.ctrl("z")
+    expect(-4, -2.64, 0.24, unit, zoomed, zoomed)
+    app.click(*RESET)
+    expect(0, 0, 0, unit, unit, unit)
+    app.move(810, 400)
+    with app.holding("Shift_L"):  # away from the edges, it's everything
+        app.scroll(1)
+    expect(0, 0, 0, zoomed, zoomed, zoomed)
+
+
+@scenario("z=sin(x)", document="3d\nhide-box\n")
+def space_scroll(app):
+    """Without the box, scrolling with Shift stays on the axis it began on when others get closer."""
+    unit = 10 / 800
+    x, y = app.in_space(0, 2, 0)
+    app.move(x, y - 12)
+    with app.holding("Shift_L"):
+        app.scroll(-25)  # brings the other two to the mouse
+        app.wait(lambda: app.space_view() and app.space_view()[4] > 20 * unit, "y to be zoomed out")
+        app.settle()
+        app.shot()
+        view = app.space_view()
+        app.expect("only y to change", lambda: view[:1] + view[2:4] + view[5:], [0, 0, unit, unit, 30, 22])
+        if abs(view[4] - unit / 0.88 ** 25) > 0.001:
+            raise Failed(f"Some of the scrolling is missing: {view}")
+        app.move(*app.in_space(0, 1.9, 3))  # another axis, after moving there
+        app.scroll(1)
+        app.expect("z to change", lambda: app.space_view()[5], round(unit * 0.88, 4))
+
+
+@scenario("y=x^2", "(cos(u),sin(u),v)", document="3d\n")
 def space_ranges(app):
     """Extending a curve to 3D, and the ranges of a surface's two parameters."""
     app.expect("only a line", lambda: is_colored(app.pixel(*map(round, app.in_space(1, 1, 2)))), False)

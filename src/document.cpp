@@ -378,6 +378,7 @@ std::string writePreferences(const Preferences& p) {
         w.put("", "expression-size", number(p.expressionSize));
     if (!p.simplify) w.put("", "no-simplification");
     if (!p.rememberPlots) w.put("", "no-remembered-plots");
+    if (p.space) w.put("", "3d");
     if (p.plotDetail != Preferences{}.plotDetail) w.put("", "plot-detail", number(p.plotDetail));
     return w.text;
 }
@@ -395,6 +396,7 @@ Preferences readPreferences(std::string_view text) {
             readClamped(value, p.expressionSize, kMinExpressionSize, kMaxExpressionSize);
         if (key == "no-simplification") p.simplify = false;
         if (key == "no-remembered-plots") p.rememberPlots = false;
+        if (key == "3d") p.space = true;
         if (int detail; key == "plot-detail" && readNumbers(value, &detail, 1))
             p.plotDetail = std::clamp(detail, 1, kMaxDetail);
         return true;

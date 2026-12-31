@@ -730,7 +730,7 @@ void App::prepareSteps() {
         const auto lines = std::make_shared<const PlottedLines>(plottedLines());
         const View now = view_, spaceNow = space_.view;
         for (int i = 0; i < 3; ++i) {
-            if (settings_.space) zoomSpace(std::pow(0.88, scrolled_));
+            if (settings_.space) scrollSpace(scrolled_);
             else scroll(scrolled_);
             upcoming.push_back({lines, shownView()});
         }

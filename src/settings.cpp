@@ -162,12 +162,12 @@ void App::drawSettings() {
     drawAdvanced();
     ImGui::SameLine(half);
     if (ImGui::Button(s.space ? "2D mode" : "3D mode")) {
-        setSpace(!s.space);
+        switching_ = true;
         ImGui::CloseCurrentPopup();
     }
-    ImGui::SetItemTooltip(s.space ? "Back to a graph in the plane"
-                                  : "Graph surfaces, curves and points in space, with z as the third coordinate.\n"
-                                    "The expressions stay the same.");
+    ImGui::SetItemTooltip(s.space ? "Go to your 2D graph. This one stays as it is."
+                                  : "Go to your 3D graph, with surfaces, curves and points in space.\n"
+                                    "This one stays as it is.");
     ImGui::EndPopup();
     ImGui::PopStyleVar();
 }

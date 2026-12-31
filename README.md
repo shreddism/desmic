@@ -191,9 +191,10 @@ Angles are always in radians then, and nothing else can be called i, except in a
 
 ### 3D
 
-"3D mode", next to "Advanced" in the settings, makes z the third coordinate. The expressions stay the
-same, and so does everything that's done with them. "2D mode" in the same place goes back. Each of the
-two has a view of its own, which are both saved with the graph.
+"3D mode", next to "Advanced" in the settings, goes to a graph where z is the third coordinate, and "2D mode"
+in the same place goes back. The two are separate graphs. Each has its own expressions, settings, file and
+steps to undo, and is as you left it when you return. Expressions work the same in both. If a line in 2D
+needs the third coordinate, "Graph in 3D mode" below it adds the line to the 3D graph.
 
 | Example | Result |
 | --- | --- |
@@ -228,10 +229,19 @@ other expressions afterwards.
 ## Files
 
 The File menu, or Ctrl+N, Ctrl+O, Ctrl+S and Ctrl+Shift+S, handles files. You can
-also drop a file on the window or run `desmic graph.desmic`. Files are plain text.
+also drop a file on the window. Files are plain text. Those for 2D end in `.desmic` and those for
+[3D](#3d) in `.desmic3d`. Opening one switches to its mode and replaces the graph there, but not the
+one in the other mode. 3D graphs from before that, in `.desmic` files, still open, and get the new
+ending when you save them.
 
-Started without arguments, desmic continues where you left off, including changes you
-haven't saved to a file. That session is kept in `~/.local/share/desmic` on Linux
+| Command | Starts with |
+| --- | --- |
+| `desmic` | where you left off, including changes you haven't saved to a file |
+| `desmic --3d` | the same, in 3D mode |
+| `desmic graph.desmic` or `desmic graph.desmic3d` | that file, in its mode |
+| `desmic "y = x^2" "a = 1"` | these expressions; with `--3d`, in 3D mode |
+
+The session it continues with is kept in `~/.local/share/desmic` on Linux
 and `%APPDATA%\desmic` on Windows.
 Started with a file or expressions, it leaves the session alone and asks about
 unsaved changes when you quit.
@@ -302,11 +312,14 @@ to scroll, and hold it on a dot for color and style.
 | Drag | rotate |
 | Scroll / pinch | zoom |
 | Shift+drag, or drag with two fingers | move what's in the box |
+| Shift+drag at an edge with numbers | moves it only along that axis |
+| Shift+scroll at an edge with numbers | zooms only that axis, around the mouse |
 | Drag a point | moves it at the same height |
 | Shift+drag a point | moves it up or down |
 | Hover over a surface, curve or point | shows coordinates |
 
-There are no dots where curves meet in 3D, and no logarithmic axes.
+Holding Shift near the numbers of an axis turns its edge blue, as long as it's what dragging and
+scrolling change. There are no dots where curves meet in 3D, and no logarithmic axes.
 
 **Settings.** Grid lines, polar grid, numbers, radians or degrees, complex mode, and for each axis its
 range, label, logarithmic scale and the step between lines, which can be something like

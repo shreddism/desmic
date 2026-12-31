@@ -53,12 +53,13 @@ public:
         std::function<void()> wake);
 
     // How to begin: where the last session left off, with a file, or with expressions.
-    void startSession();
-    void startWithFile(const std::string& path);
-    void startWithExpressions(const std::vector<std::string>& expressions);
+    // `space` is for 3D mode. Without it, the session or the file decides.
+    void startSession(bool space);
+    void startWithFile(const std::string& path, bool space);
+    void startWithExpressions(const std::vector<std::string>& expressions, bool space);
 
     // These first ask what to do about unsaved changes, if there are any.
-    void requestOpen(const std::string& path) { request(Action::OpenPath, path); }
+    void requestOpen(const std::string& path);
     void requestQuit() { request(Action::Quit); }
     bool quitting() const { return quit_; }
 
@@ -79,11 +80,17 @@ public:
 
 private:
     // Files (files.cpp)
-    enum class Action { None, New, OpenDialog, OpenPath, Quit };
+    enum class Action { None, New, OpenPath, Quit };
     void request(Action action, const std::string& path = {});
+    void ask(Action action);
     void perform(Action action);
     Document document(bool complete) const;
     void load(const Document& document);
+    void startBlank(bool space);
+    void switchMode();
+    void bringLine();
+    void loadSession();
+    std::string sessionPath() const { return sessionFolder_ + "session" + extensionFor(settings_.space); }
     bool isModified() const;
     void markSaved() { savedContent_ = writeDocument(document(false)); }
     void openFile(const std::string& path);
@@ -196,7 +203,7 @@ private:
     void handleMouse(bool hovered);
     void handleWheel(bool hovered);
     void pinchWithFingers();
-    enum class Axis { None, X, Y };
+    enum class Axis { None, X, Y, Z };
     Axis axisNear(ImVec2 a, ImVec2 b, float distance) const;
     void drawButtons();
     struct Tick {
@@ -260,11 +267,13 @@ private:
     void movePoint(PointRef ref, const std::array<double, 3>& to);
 
     // The same in 3D (space.cpp)
-    void setSpace(bool on);
     const View& shownView() const; // of the present mode
     void projectSpace();
     void zoomSpace(double factor);
+    void scrollSpace(float wheel);
     void panSpace(double dx, double dy);
+    void zoomSpaceAxis(double factor, Axis axis, ImVec2 about);
+    void panSpaceAxis(Axis axis, ImVec2 from, ImVec2 to);
     void equalizeSpace();
     void handleSpaceMouse(bool hovered);
     void pinchSpace();
@@ -284,6 +293,18 @@ private:
     void addSpaceGrid();
     void addSpacePoints(const std::optional<PointRef>& marked);
     void drawSpaceNumbers(ImDrawList* dl) const;
+    // Where an axis has its numbers: an edge of the cube, or the axis itself if there's no box.
+    struct NumberedEdge {
+        std::array<double, 3> middle; // in the cube
+        ImVec2 low, high;             // its ends on the screen
+        double lowDistance, highDistance; // of those from the viewer, in any unit
+        ImVec2 out;  // the direction in which the numbers are, with a length of 1
+        bool isAxis; // rather than an edge
+        // How far along it a place on the screen is, from 0 to 1 and on beyond its ends
+        double along(ImVec2 p) const;
+    };
+    std::optional<NumberedEdge> numberedEdge(int axis) const;
+    Axis spaceAxisNear(ImVec2 p) const;
     void drawSpaceAxisSettings(int axis);
 
     Plotter& plotter_;
@@ -361,7 +382,7 @@ private:
     std::string rangeText_[6]; // x min, x max, y min, y max, z min, z max
     int editedRange_ = -1;     // the one being typed in
 
-    enum class Drag { None, Pan, Rotate, Stretch, StretchX, StretchY, Point, Fingers };
+    enum class Drag { None, Pan, Rotate, AlongAxis, Stretch, StretchX, StretchY, Point, Fingers };
     Drag drag_ = Drag::None;
     bool clicking_ = false; // unless the mouse moves or another finger comes down
     ImVec2 dragStart_;
@@ -375,16 +396,36 @@ private:
     };
     std::vector<Finger> fingers_; // those that came down on the graph
     Axis fingerAxis_ = Axis::None; // the only one they stretch, if any
+    Axis dragAxis_ = Axis::None; // for AlongAxis
     // Once scrolling stretches one axis, it stays with it, even if zooming moves the
     // other axis under the mouse.
     Axis scrollAxis_ = Axis::None;
     ImVec2 scrollAt_;
+    bool scrollStays_ = false; // the same in 3D, also if it's all axes
     float scrolled_ = 0; // last, which led to this view:
     View scrolledView_;
     Axis highlight_ = Axis::None;
     bool usingMouse_ = false;  // rather than typing
     bool touchScroll_ = false; // a finger is scrolling the expression list
     bool holding_ = false;     // a finger is held on something that waits for it
+
+    // The 2D and the 3D graph are separate, each with its own list, settings, file and steps to
+    // undo. This is the one that isn't shown, and the members of the same names are the other.
+    struct OtherGraph {
+        std::vector<Row> rows{};
+        std::size_t nextColor = 0;
+        GraphSettings settings{};
+        View view{};
+        SpaceView space{};
+        bool reset = true;
+        History history{};
+        bool newHistory = true;
+        std::string path{}, savedContent{};
+        bool modified = false;
+    };
+    OtherGraph other_;
+    bool switching_ = false; // to the other mode in the next frame
+    std::optional<RowData> brought_; // a line to take along then
 
     SDL_Window* window_;
     std::string path_;         // of the open file; empty if it has none yet
@@ -393,14 +434,16 @@ private:
     bool quit_ = false;
     Action pending_ = Action::None; // waiting for the answer about unsaved changes
     std::string pendingPath_;
+    bool askedOther_ = false; // also about the graph of the other mode, when quitting
     std::string message_; // shown in a window until dismissed
     enum class PathPrompt { None, Open, Save };
     PathPrompt pathPrompt_ = PathPrompt::None; // used if there's no system file dialog
     std::string typedPath_;
     bool dialogOpen_ = false;
-    // The session is saved by itself, so closing the app never loses anything.
+    // The session is saved by itself, so closing the app never loses anything. Each mode has a
+    // file for it, and the one of the graph that isn't shown is always up to date.
     bool session_ = false;
-    std::string sessionPath_, seenSession_, writtenSession_;
+    std::string sessionFolder_, seenSession_, writtenSession_;
     double seenAt_ = 0;
 };
 
