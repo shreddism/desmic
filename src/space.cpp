@@ -328,8 +328,7 @@ std::vector<App::Tick> App::spaceTicks(int axis) const {
     const View& v = space_.view;
     const double center = axis == 0 ? v.cx : axis == 1 ? v.cy : v.cz;
     const double units = axis == 0 ? v.unitsX : axis == 1 ? v.unitsY : v.unitsZ;
-    // Lines are closer together than in the plane, as most are seen at an angle.
-    auto all = evenTicks(center - kHalf * units, center + kHalf * units, 0.7 * units / projection_.scale(),
+    auto all = evenTicks(center - kHalf * units, center + kHalf * units, units / projection_.scale(),
                          spaceAxis(axis).step);
     for (Tick& t : all) {
         if (t.major && t.label.empty()) t.label = "0";
