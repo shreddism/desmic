@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "plot.h"
+#include "sender.h"
 #include "style.h"
 
 namespace desmic {
@@ -22,7 +23,7 @@ public:
         float fillOpacity;
     };
 
-    bool init(); // needs a current OpenGL context
+    bool init(); // after Gl::load
     void shutdown();
 
     // Draws into the rectangle (x, y, width, height) of the bound framebuffer, in
@@ -35,10 +36,9 @@ public:
     bool unfinished() const { return unfinished_; } // call draw again for the rest
 
 private:
-    using Clock = std::chrono::steady_clock;
     struct Buffer {
-        unsigned lineVao = 0, lineVbo = 0, fillVao = 0, fillVbo = 0;
-        std::size_t lineBytes = 0, fillBytes = 0; // allocated
+        unsigned lineVao = 0, fillVao = 0;
+        Sender::Buffers buffers; // for lines and fills
         std::shared_ptr<const Geometry> geometry;
         std::size_t sent = 0; // bytes of it
     };
@@ -58,8 +58,7 @@ private:
     int uColors_ = -1, uOrigin_ = -1;
     std::map<int, Buffers> buffers_;
     bool unfinished_ = false;
-    Clock::time_point sendUntil_;
-    std::size_t sendBytes_ = 0; // that can still be sent for this frame
+    Sender sender_;
 };
 
 } // namespace desmic

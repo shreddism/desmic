@@ -252,10 +252,10 @@ private:
     // Operators and anything else that isn't part of a product, with some room around it.
     Box symbol(float size) {
         const std::string text = peek().text;
-        const bool relation = isRelation(peek()) || text == "~" || text == "for" || text == "with";
+        const bool relation = isRelation(peek()) || text == "~" || text == "->" || text == "for" || text == "with";
         const bool sign = (text == "+" || text == "-") && followsOperator();
         const float around = relation ? 0.28f : (text == "+" || text == "-") && !sign ? 0.2f
-                             : text == "*" ? 0.1f : 0;
+                             : text == "*" ? 0.1f : text == "cross" ? 0.15f : 0;
         const float after = text == "," || text == ":" ? 0.22f : around;
         Box b = space(size);
         if (!spaceBefore()) b.append(gap(around * size));
@@ -267,8 +267,8 @@ private:
 
     static std::string_view shown(std::string_view s) {
         static constexpr std::pair<std::string_view, std::string_view> kSymbols[] = {
-            {"*", "·"}, {"-", "−"}, {"<=", "≤"}, {">=", "≥"}, {"...", "…"}, {"'", "′"},
-            {"pi", "π"}, {"tau", "τ"}, {"theta", "θ"}, {"infty", "∞"}};
+            {"*", "·"}, {"cross", "×"}, {"-", "−"}, {"<=", "≤"}, {">=", "≥"}, {"...", "…"}, {"'", "′"},
+            {"pi", "π"}, {"tau", "τ"}, {"theta", "θ"}, {"rho", "ρ"}, {"phi", "φ"}, {"infty", "∞"}};
         for (const auto& [text, symbol] : kSymbols)
             if (s == text) return symbol;
         return {};
@@ -387,7 +387,7 @@ private:
         Piece result = primary(size);
         for (;;) {
             const bool member = is(".") && (peek(1).type == Tok::Function || peek(1).text == "x" ||
-                                            peek(1).text == "y");
+                                            peek(1).text == "y" || peek(1).text == "p");
             if (is("!") || is("'")) {
                 result.box.append(space(size));
                 result.box.append(token(size, shown(peek().text)));
@@ -755,7 +755,7 @@ private:
             if (!startsFactor(false)) return b;
             b.append(space(size));
             b.append(fractions(size));
-            if (!is("*")) return b;
+            if (!is("*") && !is("cross")) return b;
             b.append(symbol(size));
         }
     }

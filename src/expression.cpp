@@ -31,15 +31,17 @@ struct Statement {
     std::vector<Relation> relations; // those outside parentheses of any kind
     std::string defines;             // name of the variable or function it defines
     std::vector<std::string> params;
-    bool polar = false; // r = f(θ)
+    bool polar = false; // r = f(θ), or r = f(θ, z) in 3D
+    bool spherical = false; // ρ = f(θ, φ)
     std::string error;
 };
 
-bool canDefine(const Token& t) {
-    return t.type == Tok::Name && t.text != "x" && t.text != "y" && !isConstantName(t.text);
+bool canDefine(const Token& t, bool space = false) {
+    return t.type == Tok::Name && t.text != "x" && t.text != "y" && !(space && t.text == "z") &&
+           !isConstantName(t.text);
 }
 
-Statement readStatement(const std::string& line) {
+Statement readStatement(const std::string& line, bool space = false) {
     Statement s;
     if (isNote(line)) return s;
     try {
@@ -63,7 +65,7 @@ Statement readStatement(const std::string& line) {
             }
             return s;
         }
-        if (s.relations[0].text != "=" || !canDefine(t[0])) return s;
+        if (s.relations[0].text != "=" || !canDefine(t[0], space)) return s;
         const std::size_t equals = s.relations[0].index;
         if (equals == 1) {
             s.defines = t[0].text;
@@ -117,16 +119,60 @@ struct Context {
     const Definitions& defs;
     const std::set<std::string>& functions;
     bool degrees, simplify;
+    std::uint64_t seed = 0;
+    bool complex = false, space = false;
+
+    Compiler compiler() const { return Compiler(defs, degrees, simplify, seed, 0, complex, space); }
 };
+
+std::string valueText(double v) {
+    if (std::isnan(v)) return "0/0";
+    if (std::isinf(v)) return v < 0 ? "-infty" : "infty";
+    return formatNumber(v);
+}
+
+// ---------------------------------------------------------------- colors
+
+using Rgb = std::array<double, 3>;
+
+Rgb fromOklab(double l, double a, double b) {
+    const double p = l + 0.3963377774 * a + 0.2158037573 * b, q = l - 0.1055613458 * a - 0.0638541728 * b;
+    const double r = l - 0.0894841775 * a - 1.2914855480 * b;
+    const double x = p * p * p, y = q * q * q, z = r * r * r;
+    auto encoded = [](double v) { return v <= 0.0031308 ? 12.92 * v : 1.055 * std::pow(v, 1 / 2.4) - 0.055; };
+    return {encoded(4.0767416621 * x - 3.3077115913 * y + 0.2309699292 * z),
+            encoded(-1.2684380046 * x + 2.6097574011 * y - 0.3413193965 * z),
+            encoded(-0.0041960863 * x - 0.7034186147 * y + 1.7076147010 * z)};
+}
+
+std::array<float, 3> colorFrom(const std::string& function, double a, double b, double c) {
+    Rgb color{a / 255, b / 255, c / 255};
+    const double radians = 3.14159265358979323846 / 180;
+    if (function == "oklab") color = fromOklab(a, b, c);
+    if (function == "oklch") color = fromOklab(a, b * std::cos(c * radians), b * std::sin(c * radians));
+    if (function == "hsv") {
+        b = std::clamp(b, 0.0, 1.0);
+        for (int i = 0; i < 3; ++i) {
+            const double turn = std::fmod((i == 0 ? 5 : i == 1 ? 3 : 1) + std::fmod(a, 360) / 60 + 6, 6);
+            color[std::size_t(i)] = c * (1 - b * std::clamp(std::min(turn, 4 - turn), 0.0, 1.0));
+        }
+    }
+    std::array<float, 3> result{};
+    for (std::size_t i = 0; i < 3; ++i)
+        result[i] = std::isfinite(color[i]) ? float(std::clamp(color[i], 0.0, 1.0)) : 0;
+    return result;
+}
 
 // ---------------------------------------------------------------- one line
 
 class StatementAnalyzer {
 public:
+    // `copy` tells apart lines with the same text, which have different random numbers.
     StatementAnalyzer(const Statement& s, const Input& input, const Context& context,
-                      Analysis& result)
+                      Analysis& result, std::size_t copy = 0)
         : s_(s), input_(input), context_(context), defs_(context.defs), result_(result),
-          c_(defs_, context.degrees, context.simplify) {}
+          c_(defs_, context.degrees, context.simplify, context.seed,
+             mixed(mixed(context.seed, copy), hashOf(input.text)), context.complex, context.space) {}
 
     void run() {
         if (!input_.columns.empty()) return table();
@@ -134,6 +180,7 @@ public:
         Tokens body = Tokens(s_.tokens).first(s_.tokens.size() - 1); // without the End
         takeRestrictions(body);
         if (s_.polar) return polar(body.subspan(2));
+        if (s_.spherical) return spherical(body.subspan(2));
         if (s_.relations.empty()) return plain(body);
 
         std::size_t start = 0;
@@ -158,8 +205,9 @@ public:
         collectNames(*right, {}, names);
         std::vector<std::string> unknown;
         for (const std::string& name : names) {
-            if (name == "x" || name == "y") fail("Regressions work with lists, like y_1 ~ m x_1 + b");
-            if (!defs_.contains(name)) unknown.push_back(name);
+            if (name == "x" || name == "y" || (context_.space && name == "z"))
+                fail("Regressions work with lists, like y_1 ~ m x_1 + b");
+            if (!defs_.contains(name) && !(context_.complex && name == "i")) unknown.push_back(name);
         }
         if (left->type == Node::Name && !defs_.contains(left->name)) {
             throw Failure{"'" + left->name + "' isn't defined; it should be a list of values", ""};
@@ -177,7 +225,7 @@ public:
         std::vector<int> residuals;
         std::vector<double> targets;
         c_.broadcast({a, b}, [&](const std::vector<Val>& v) -> Val {
-            const int l = Compiler::number(v[0]), r = Compiler::number(v[1]);
+            const int l = c_.number(v[0]), r = c_.number(v[1]);
             const int residual = c_.binary(Op::Sub, l, r);
             // Leave out what's undefined, such as empty cells.
             const bool useless = c_.isConstant(residual) && std::isnan(c_.constantValue(residual));
@@ -273,13 +321,13 @@ private:
         // a list.
         for (const Keep keep : {Keep::Lists, Keep::Loops, Keep::Variables, Keep::Constants}) {
             try {
-                Compiler c(defs_, context_.degrees);
+                Compiler c(defs_, context_.degrees, true, 0, 0, context_.complex, context_.space);
                 const Env env = c.keep(keep, locals);
                 return c.write(c.lower(derivative, env));
             } catch (const Failure&) {
             }
         }
-        Compiler c(defs_, context_.degrees);
+        Compiler c(defs_, context_.degrees, true, 0, 0, context_.complex, context_.space);
         const Env env = c.keep(Keep::Locals, locals);
         return c.write(c.lower(derivative, env));
     }
@@ -341,7 +389,7 @@ private:
                      const std::vector<std::string>& unknown) {
         if (left.type != Node::Name) return;
         std::string input;
-        Compiler c(defs_, context_.degrees, context_.simplify);
+        Compiler c = context_.compiler();
         Env env;
         for (std::size_t i = 0; i < unknown.size(); ++i)
             env.insert_or_assign(unknown[i], c.constant(result_.fitted[i].second));
@@ -356,8 +404,9 @@ private:
             env.insert_or_assign(input, c.x());
             const Val v = c.lower(right, env);
             if (v.isList() || v.isPoint()) return;
+            const int f = c.number(v);
             Curve curve;
-            curve.boundaries.push_back({Boundary::YofX, c.emit(v.x), {}, false, c.waves(v.x)});
+            curve.boundaries.push_back({Boundary::YofX, c.emit(f), {}, false, c.waves(f)});
             result_.curve = std::make_shared<const Curve>(std::move(curve));
         } catch (const Failure&) {
             // It just isn't drawn.
@@ -464,17 +513,21 @@ private:
         std::vector<Val> all = sides;
         all.push_back(restriction({}));
         const std::size_t size = familySize(all);
+        for (const Val& side : sides)
+            for (const Val& v : c_.items(side))
+                if (isNeverReal(v)) fail("Both sides need real numbers; try real(...), imag(...) or |...|");
 
         Curve curve;
+        const bool flat = isFlat(all);
         bool usesCoordinates = size == 0;
         for (std::size_t k = 0; k < size; ++k) {
             auto side = [&](std::size_t i, const Env& env) {
-                return Compiler::number(
+                return c_.number(
                     c_.item(env.empty() ? sides[i] : c_.lower(*sides_[i], env), k));
             };
             // Every comparison except `skip`, with strict ones including their edge.
-            auto others = [&](std::size_t skip, const Env& env) {
-                int holds = c_.item(restriction(env), k).x;
+            auto others = [&](std::size_t skip, const Env& env, bool restricted = true) {
+                int holds = restricted ? c_.item(restriction(env), k).x : c_.always();
                 for (std::size_t i = 0; i < relations.size(); ++i)
                     if (i != skip)
                         holds = c_.both(holds, c_.compare(relations[i].text.substr(0, 1) + "=",
@@ -488,12 +541,96 @@ private:
                 region = c_.both(region, c_.compare(relation, a, b));
                 if (c_.isConstant(a) && c_.isConstant(b)) continue;
                 usesCoordinates = true;
-                addBoundary(curve, a, b, !isEquation && relation.size() == 1,
-                            [&](const Env& env) { return others(i, env); });
+                if (!flat) addSurface(curve.space, a, b, others(i, {}));
+                else addBoundary(curve, a, b, !isEquation && relation.size() == 1,
+                                 [&](const Env& env) { return others(i, env); });
             }
-            if (!isEquation) curve.regions.push_back(c_.emitCondition(region));
+            if (!isEquation && flat) curve.regions.push_back(c_.emitCondition(region));
+            else if (!isEquation) {
+                curve.space.solids.push_back(emitCondition(region));
+                // Where the restriction cuts it off
+                const int kept = c_.item(all.back(), k).x;
+                for (const auto& [a, b, rest] : c_.boundsOf(kept))
+                    addSurface(curve.space, a, b, c_.both(others(relations.size(), {}, false), rest));
+            }
         }
-        if (!usesCoordinates) fail("There's no x or y to graph");
+        if (!usesCoordinates) fail(context_.space ? "There's no x, y or z to graph" : "There's no x or y to graph");
+        result_.canExtend = context_.space && (flat || input_.extended);
+        setCurve(std::move(curve));
+    }
+
+    // ------------------------------------------------------------ surfaces
+
+    // Whether it's a graph in the plane, also in 3D.
+    bool isFlat(const std::vector<Val>& values) {
+        if (!context_.space) return true;
+        if (input_.extended) return false;
+        for (const Val& value : values)
+            for (const Val& v : c_.items(value))
+                for (const int part : {v.x, v.y, v.z})
+                    if (part >= 0 && c_.uses(part, c_.z())) return false;
+        return true;
+    }
+
+    Program emitCondition(int condition) {
+        return c_.emitSpace(c_.binary(Op::Sub, condition, c_.constant(0.5)));
+    }
+
+    // Where a and b are equal and the condition holds.
+    void addSurface(Space& space, int a, int b, int condition) {
+        const int coordinates[] = {c_.x(), c_.y(), c_.z()};
+        for (const int axis : {2, 1, 0}) {
+            const int value = solvedFor(coordinates[axis], a, b);
+            if (value < 0) continue;
+            addHeight(space, axis, value, c_.substitute(condition, coordinates[axis], value));
+            return;
+        }
+        const int difference = c_.binary(Op::Sub, a, b);
+        if (c_.isConstant(difference)) return;
+        if (!c_.isConstant(condition))
+            space.surfaces.push_back({Surface::Implicit, c_.emitSpace(difference), {}, {}, 2, emitCondition(condition)});
+        else if (c_.constantValue(condition) != 0)
+            space.surfaces.push_back({Surface::Implicit, c_.emitSpace(difference)});
+    }
+
+    void addHeight(Space& space, int axis, int value, int condition) {
+        const int shown = restricted(condition, value);
+        if (c_.isConstant(shown) && std::isnan(c_.constantValue(shown))) return;
+        space.surfaces.push_back({Surface::Height, c_.emitSpace(shown), {}, {}, axis});
+    }
+
+    // As coordinates along an axis, for each of the other two.
+    void drawHeights(Val values, int axis) {
+        familySize({values});
+        Curve curve;
+        for (const Val& v : c_.items(values)) {
+            addHeight(curve.space, axis, c_.number(v), c_.always());
+        }
+        setCurve(std::move(curve));
+    }
+    bool uses(const Val& values, int coordinate) {
+        for (const Val& v : c_.items(values))
+            if (c_.uses(c_.number(v), coordinate)) return true;
+        return false;
+    }
+
+    // Points that depend on two parameters, which are the x and y inputs.
+    void setSurface(const std::vector<Val>& members, bool endless = false) {
+        result_.isSurface = true;
+        Surface surface{Surface::Parametric, {}};
+        surface.endless = endless;
+        for (int i = 0; i < (endless ? 1 : 2); ++i) {
+            const std::string& name = i ? result_.parameter2 : result_.parameter;
+            surface.from[i] = bound(0, i), surface.to[i] = bound(1, i);
+            if (surface.from[i] >= surface.to[i]) fail("The range of " + name + " must go from low to high");
+        }
+        if (members.size() > kMaxCurves) fail("At most 500 surfaces fit on one line");
+        Curve curve;
+        for (Val v : members) {
+            if (!v.isSpatial()) v.z = c_.constant(0);
+            surface.x = c_.emit(v.x), surface.y = c_.emit(v.y), surface.z = c_.emit(v.z);
+            curve.space.surfaces.push_back(surface);
+        }
         setCurve(std::move(curve));
     }
 
@@ -505,16 +642,17 @@ private:
     // ------------------------------------------------------------ parametric and polar
 
     // The range of the parameter, which may use other definitions.
-    double bound(int which) const {
-        const std::string& typed = input_.bounds[which];
+    double bound(int which, bool second = false) const {
+        const std::string& typed = second ? input_.bounds2[std::size_t(which)] : input_.bounds[which];
+        const std::string& name = second ? result_.parameter2 : result_.parameter;
         const std::string text =
-            isBlank(typed) ? defaultBound(result_.parameter, which, context_.degrees) : typed;
-        Compiler c(defs_, context_.degrees, context_.simplify);
-        c.forbidCoordinates("The range of " + result_.parameter + " can't depend on x or y");
+            isBlank(typed) ? defaultBound(name, which, context_.degrees, result_.isSurface) : typed;
+        Compiler c = context_.compiler();
+        c.forbidCoordinates("The range of " + name + " can't depend on x or y");
         const auto tokens = tokenize(text);
-        const int v = Compiler::number(c.lower(*single(tokens), {}));
+        const int v = c.number(c.lower(*single(tokens), {}));
         if (!c.isConstant(v) || !std::isfinite(c.constantValue(v)))
-            fail("The range of " + result_.parameter + " needs numbers");
+            fail("The range of " + name + " needs numbers");
         return c.constantValue(v);
     }
 
@@ -525,6 +663,10 @@ private:
         Curve curve;
         for (const Val& v : members) {
             Program x = c_.emit(v.x), y = c_.emit(v.y);
+            if (v.isSpatial()) {
+                curve.space.curves.push_back({std::move(x), std::move(y), c_.emit(v.z), from, to});
+                continue;
+            }
             const bool straight = context_.simplify && x.isLinear() && y.isLinear();
             curve.parametric.push_back({std::move(x), std::move(y), from, to,
                                         context_.degrees ? 180 : 3.14159265358979323846, straight});
@@ -537,17 +679,55 @@ private:
         if (body.empty()) fail("Nothing after '='");
         c_.forbidCoordinates("A polar equation can't depend on x or y");
         const int theta = c_.x(), angle = c_.angle(theta);
-        const Val r = c_.lower(*single(body), {{"theta", theta}});
+        Env parameters{{"theta", theta}};
+        // Only a surface needs z as its second parameter.
+        if (context_.space) parameters.emplace("z", c_.y());
+        const Val r = c_.lower(*single(body), parameters);
         std::vector<Val> members;
         for (std::size_t i = 0; i < c_.length(r); ++i) {
-            const int radius = Compiler::number(c_.item(r, i));
+            const int radius = c_.number(c_.item(r, i));
             const int x = c_.binary(Op::Mul, radius, c_.unary(Op::Cos, angle));
             const int y = c_.binary(Op::Mul, radius, c_.unary(Op::Sin, angle));
-            const Env env{{"theta", theta}, {"r", radius}, {"x", x}, {"y", y}};
+            Env env{{"theta", theta}, {"r", radius}, {"x", x}, {"y", y}};
+            if (context_.space) env.emplace("z", c_.y());
             const int condition = c_.item(restriction(env), i).x;
             members.push_back({restricted(condition, x), restricted(condition, y)});
         }
-        setParametric(members);
+        if (!context_.space) return setParametric(members);
+        bool flat = !input_.extended;
+        for (const Val& v : members) flat &= !c_.uses(v.x, c_.y()) && !c_.uses(v.y, c_.y());
+        if (flat) setParametric(members);
+        else {
+            for (Val& v : members) v.z = c_.y();
+            setSurface(members, true);
+        }
+        result_.canExtend = flat || input_.extended;
+    }
+
+    void spherical(Tokens body) {
+        result_.parameter = "θ";
+        result_.parameter2 = "φ";
+        if (body.empty()) fail("Nothing after '='");
+        c_.forbidCoordinates("An equation for ρ can't depend on x, y or z");
+        const int theta = c_.x(), phi = c_.y(), around = c_.angle(theta), down = c_.angle(phi);
+        const Val rho = c_.lower(*single(body), {{"theta", theta}, {"phi", phi}});
+        std::vector<Val> members;
+        for (std::size_t i = 0; i < c_.length(rho); ++i) {
+            const int radius = c_.number(c_.item(rho, i));
+            const int r = c_.binary(Op::Mul, radius, c_.unary(Op::Sin, down));
+            const Val p{c_.binary(Op::Mul, r, c_.unary(Op::Cos, around)),
+                        c_.binary(Op::Mul, r, c_.unary(Op::Sin, around)),
+                        c_.binary(Op::Mul, radius, c_.unary(Op::Cos, down))};
+            const Env env{{"theta", theta}, {"phi", phi}, {"rho", radius}, {"r", r},
+                          {"x", p.x}, {"y", p.y}, {"z", p.z}};
+            members.push_back(restrictedPoint(c_.item(restriction(env), i).x, p));
+        }
+        setSurface(members);
+    }
+
+    Val restrictedPoint(int condition, Val p) {
+        const int x = restricted(condition, p.x), y = restricted(condition, p.y);
+        return {x, y, p.isSpatial() ? restricted(condition, p.z) : -1};
     }
 
     // ------------------------------------------------------------ expressions
@@ -563,32 +743,266 @@ private:
         // A free t is the parameter of a curve, so it doesn't count as undefined here.
         Env parameter;
         if (!defs_.contains("t")) parameter.emplace("t", c_.x());
-        if (list.size() > 1) return points(list, parameter);
+        if (context_.space) parameter = spaceParameters(list);
+        if (list.size() > 1) {
+            if (isAction(*list[0])) return actions(list);
+            if (context_.complex && complexList(list, parameter)) return;
+            return points(list, parameter);
+        }
         try {
             const Val v = c_.lower(*list[0], parameter);
+            if (c_.holdsObjects(v)) {
+                const Val holds = restriction({});
+                if (!c_.isConstant(holds) || holds.isList()) fail("This condition can't depend on x or y");
+                return objects(v, c_.constantValue(holds.x) != 0);
+            }
             if (c_.holdsPoints(v)) return points(list, parameter, v);
+            if (c_.holdsComplex(v) && (c_.isConstant(v) || (c_.isExplicit(v) && !c_.usedCoordinates())))
+                return complexNumbers({list[0].get()}, {v});
         } catch (const Failure& f) {
-            if (f.missing != "t") throw;
+            if (f.missing != "t" && f.missing != "u" && f.missing != "v") throw;
         }
         const Val v = c_.lower(*list[0], {});
-        const Val condition = restriction({{"y", v}});
+        for (const Val& i : c_.items(v))
+            if (isNeverReal(i)) fail("This isn't a real number. To draw a curve of complex numbers, use t instead of x");
+        // In 3D, a value for each x and y is a height. With just x, it's a y that can be for each z.
+        bool isHeight = false, isSurface = input_.extended;
+        if (context_.space) {
+            if (uses(v, c_.z())) fail("Add '=' to make this an equation");
+            isHeight = uses(v, c_.y());
+            isSurface |= isHeight || uses(restriction({}), c_.z());
+        }
+        const Val condition = restriction({{isHeight ? "z" : "y", v}});
         const Val shown = c_.broadcast({v, condition}, [&](const std::vector<Val>& i) -> Val {
-            return restricted(i[1].x, Compiler::number(i[0]));
+            return restricted(i[1].x, c_.number(i[0]));
         });
         if (c_.isConstant(shown)) {
             result_.kind = Kind::Value;
             return setValue(shown);
         }
-        drawFunctions(shown, "Add '=' to make this an equation");
+        if (context_.space && isSurface) drawHeights(shown, isHeight ? 2 : 1);
+        else drawFunctions(shown, "Add '=' to make this an equation");
+        result_.canExtend = context_.space && !isHeight;
+    }
+
+    // Free ones of t, u and v: a curve has one, and a surface has u and v.
+    Env spaceParameters(const std::vector<NodePtr>& list) {
+        std::set<std::string> names;
+        for (const NodePtr& n : list) collectNames(*n, {}, names);
+        auto isFree = [&](const char* name) { return names.contains(name) && !defs_.contains(name); };
+        const bool u = isFree("u"), v = isFree("v");
+        if (u && v) {
+            parameters_ = {"u", "v"};
+            return {{"u", c_.x()}, {"v", c_.y()}};
+        }
+        parameters_ = {u ? "u" : v ? "v" : "t"};
+        if (defs_.contains(parameters_[0])) return {};
+        return {{parameters_[0], c_.x()}};
+    }
+
+    // ------------------------------------------------------------ objects
+
+    bool isAction(const Node& n) {
+        try {
+            return c_.isAction(c_.lower(n, {}));
+        } catch (const Failure&) {
+            return n.type == Node::Assign;
+        }
+    }
+
+    void actions(const std::vector<NodePtr>& list) {
+        std::vector<Val> all;
+        for (const NodePtr& n : list) {
+            all.push_back(c_.lower(*n, {}));
+            if (!c_.isAction(all.back())) fail("Expected actions like a -> 1, b -> 2");
+        }
+        const Val holds = restriction({});
+        if (!c_.isConstant(holds) || holds.isList()) fail("This condition can't depend on x or y");
+        objects(c_.joinActions(all), c_.constantValue(holds.x) != 0);
+    }
+
+    double constant(Val v) {
+        const int node = c_.number(v);
+        if (!c_.isConstant(node)) fail("This can't depend on x, y or a parameter");
+        return c_.constantValue(node);
+    }
+
+    // `shown` is false if a restriction doesn't hold.
+    void objects(Val value, bool shown = true) {
+        using Object = Compiler::Object;
+        const std::vector<Val> items = c_.items(value);
+        const Object& first = c_.object(items[0]);
+        if (first.kind == Object::Color) {
+            result_.kind = Kind::Color;
+            for (const Val& v : items) {
+                const Object& o = c_.object(v);
+                result_.colors.push_back(colorFrom(o.names[0], constant(o.parts[0]), constant(o.parts[1]),
+                                                   constant(o.parts[2])));
+            }
+            return;
+        }
+        if (first.isDistribution() || first.kind == Object::Polygon || first.kind == Object::Histogram ||
+            first.kind == Object::Sphere || first.kind == Object::Arrow ||
+            first.kind == Object::DotPlot || first.kind == Object::BoxPlot) {
+            if (first.kind != Object::Polygon && items.size() > kMaxCurves) fail("At most 500 curves fit on one line");
+            Curve curve;
+            for (const Val& v : items) {
+                if (!shown) break;
+                const Object& o = c_.object(v);
+                if (o.kind == Object::Polygon || o.kind == Object::Sphere || o.kind == Object::Arrow) addShape(o, curve);
+                else if (o.kind == Object::Histogram) addHistogram(o, curve);
+                else if (o.kind == Object::DotPlot) addDots(o);
+                else if (o.kind == Object::BoxPlot) addBox(o, curve);
+                else if (o.isDiscrete()) addProbabilities(o, curve);
+                else addDensity(o, curve);
+            }
+            result_.hasBins = first.kind == Object::Histogram;
+            const bool points = first.isDiscrete() || first.kind == Object::DotPlot;
+            if (!points || !curve.polygons.empty()) setCurve(std::move(curve));
+            if (points) result_.kind = Kind::Points;
+            return;
+        }
+        if (items.size() > 1) fail("Only one of these fits on a line");
+        if (first.kind == Object::Action) {
+            result_.kind = Kind::Action;
+            for (std::size_t i = 0; shown && i < first.names.size(); ++i)
+                result_.updates.emplace_back(first.names[i], updateText(first.parts[i]));
+            return;
+        }
+        result_.kind = Kind::Summary;
+        auto add = [&](const char* title, int node) { result_.summary.emplace_back(title, constant(node)); };
+        if (first.kind == Object::Summary) {
+            const char* const titles[] = {"min", "quartile 1", "median", "quartile 3", "max"};
+            for (std::size_t i = 0; i < 5; ++i) add(titles[i], c_.number(first.parts[i]));
+            return;
+        }
+        if (first.isTest()) {
+            const bool chi = first.kind == Object::ChiSquaredTest;
+            for (const char* name : {"p", "pleft", "pright", "score", "dof", "estimate", "stderr"}) {
+                const std::string_view s = name;
+                if (chi ? s != "p" && s != "score" && s != "dof" : s == "dof" && first.kind != Object::TTest)
+                    continue;
+                add(name, c_.statisticOf(first, name));
+            }
+            return;
+        }
+        add("lower", c_.statisticOf(first, "lower"));
+        add("upper", c_.statisticOf(first, "upper"));
+    }
+
+    std::string updateText(Val v) {
+        if (v.isList()) {
+            std::string text = "[";
+            for (const Val& i : c_.items(v)) text += (text.size() > 1 ? "," : "") + updateText(i);
+            return text + "]";
+        }
+        if (v.isComplex()) {
+            const double im = c_.constantValue(v.y);
+            return valueText(c_.constantValue(v.x)) + (im < 0 ? "-" : "+") + valueText(std::fabs(im)) + "i";
+        }
+        if (v.isPoint())
+            return "(" + valueText(constant(v.x)) + "," + valueText(constant(v.y)) +
+                   (v.isSpatial() ? "," + valueText(constant(v.z)) : "") + ")";
+        return valueText(constant(v));
+    }
+
+    static void addPolygon(std::vector<std::pair<double, double>> points, Curve& curve) {
+        std::erase_if(points, [](const auto& p) { return !std::isfinite(p.first) || !std::isfinite(p.second); });
+        if (points.size() > 1) curve.polygons.push_back({std::move(points)});
+    }
+    void addShape(const Compiler::Object& o, Curve& curve) {
+        using Object = Compiler::Object;
+        if (o.kind == Object::Polygon && (o.parts.empty() || !o.parts[0].isSpatial())) return addPolygon(o, curve);
+        Shape shape{o.kind == Object::Sphere  ? Shape::Sphere
+                    : o.kind == Object::Arrow ? Shape::Arrow
+                                              : Shape::Polygon,
+                    {}};
+        for (const Val& p : o.parts) {
+            if (!p.isPoint()) {
+                shape.radius = std::fabs(constant(p));
+                continue;
+            }
+            shape.points.push_back({constant(p.x), constant(p.y), p.isSpatial() ? constant(p.z) : 0});
+            for (const double v : shape.points.back())
+                if (!std::isfinite(v)) return;
+        }
+        if (std::isfinite(shape.radius)) curve.space.shapes.push_back(std::move(shape));
+    }
+    void addPolygon(const Compiler::Object& o, Curve& curve) {
+        std::vector<std::pair<double, double>> points;
+        for (const Val& p : o.parts) points.emplace_back(constant(p.x), constant(p.y));
+        addPolygon(std::move(points), curve);
+    }
+
+    void addDensity(const Compiler::Object& o, Curve& curve) {
+        const int f = c_.density(o, c_.x());
+        curve.boundaries.push_back({Boundary::YofX, c_.emit(f), {}, false, {}});
+    }
+
+    // A point for each number that isn't too unlikely, on a line from the axis
+    void addProbabilities(const Compiler::Object& o, Curve& curve) {
+        auto at = [&](double p) { return constant(c_.inverseCdf(o, c_.constant(p))); };
+        const double middle = at(0.5);
+        double from = std::max(at(1e-6), middle - 500), to = std::min(at(1 - 1e-6), middle + 500);
+        for (double k = from; k <= to; ++k) {
+            const double p = constant(c_.density(o, c_.constant(k)));
+            result_.points.push_back({{k}, {p}});
+            addPolygon({{k, 0}, {k, p}}, curve);
+        }
+    }
+
+    std::map<double, std::vector<double>> binned(const Compiler::Object& o, bool left, double& width) {
+        width = constant(o.parts[1]);
+        if (!(width > 0) || !std::isfinite(width)) fail("The width of the bins must be positive");
+        std::map<double, std::vector<double>> bins;
+        for (const double v : c_.sortedConstants(o.parts[0], "This"))
+            if (std::isfinite(v)) bins[std::floor(v / width + (left ? 0 : 0.5) + 1e-9)].push_back(v);
+        return bins;
+    }
+
+    void addHistogram(const Compiler::Object& o, Curve& curve) {
+        double width;
+        const auto bins = binned(o, input_.binsLeft, width);
+        double count = 0;
+        for (const auto& [bin, values] : bins) count += double(values.size());
+        for (const auto& [bin, values] : bins) {
+            const double from = (input_.binsLeft ? bin : bin - 0.5) * width, to = from + width;
+            const double height = double(values.size()) / (input_.barHeight == BarHeight::Count      ? 1
+                                                           : input_.barHeight == BarHeight::Relative ? count
+                                                                                                     : count * width);
+            addPolygon({{from, 0}, {to, 0}, {to, height}, {from, height}}, curve);
+        }
+    }
+
+    void addDots(const Compiler::Object& o) {
+        double width;
+        for (const auto& [bin, values] : binned(o, false, width))
+            for (std::size_t i = 0; i < values.size(); ++i)
+                result_.points.push_back({{bin * width}, {double(i + 1)}});
+    }
+
+    void addBox(const Compiler::Object& o, Curve& curve) {
+        const auto values = c_.sortedConstants(o.parts[0], "'boxplot'");
+        if (values.empty()) return;
+        const double middle = constant(o.parts[1]), half = std::fabs(constant(o.parts[2])) / 2;
+        double q[5];
+        for (int i = 0; i < 5; ++i) q[i] = Compiler::quartile(values, i);
+        const double low = middle - half, high = middle + half;
+        addPolygon({{q[1], low}, {q[3], low}, {q[3], high}, {q[1], high}}, curve);
+        addPolygon({{q[2], low}, {q[2], high}}, curve);
+        addPolygon({{q[0], middle}, {q[1], middle}}, curve);
+        addPolygon({{q[3], middle}, {q[4], middle}}, curve);
+        for (const double end : {q[0], q[4]}) addPolygon({{end, middle - half / 2}, {end, middle + half / 2}}, curve);
     }
 
     void drawFunctions(Val functions, const char* errorIfY) {
         familySize({functions});
         Curve curve;
         for (const Val& v : c_.items(functions)) {
-            Program p = c_.emit(v.x);
+            const int f = c_.number(v);
+            Program p = c_.emit(f);
             if (p.usesY) fail(errorIfY);
-            curve.boundaries.push_back({Boundary::YofX, std::move(p), {}, false, c_.waves(v.x)});
+            curve.boundaries.push_back({Boundary::YofX, std::move(p), {}, false, c_.waves(f)});
         }
         setCurve(std::move(curve));
     }
@@ -605,7 +1019,10 @@ private:
                 c.variable = written.name;
             return c;
         };
-        return {coordinate(0, value.x), coordinate(1, value.y)};
+        Point p{coordinate(0, value.x), coordinate(1, value.y)};
+        p.isSpatial = value.isSpatial();
+        if (p.isSpatial) p.z = coordinate(2, value.z);
+        return p;
     }
 
     void addPoints(const Node& n, Val value, std::vector<Point>& points) const {
@@ -632,15 +1049,18 @@ private:
                 Env env = parameter;
                 env.insert_or_assign("x", p.x);
                 env.insert_or_assign("y", p.y);
+                if (context_.space) env.insert_or_assign("z", p.isSpatial() ? p.z : c_.constant(0));
                 const int condition =
                     restrictions_.empty() ? c_.always() : c_.item(restriction(env), i).x;
                 visible.push_back(!c_.isConstant(condition) || c_.constantValue(condition) != 0);
-                shown.push_back({restricted(condition, p.x), restricted(condition, p.y)});
+                shown.push_back(restrictedPoint(condition, p));
                 moves |= !c_.isConstant(p) || !c_.isConstant(condition);
             }
             if (moves) {
-                result_.parameter = "t";
+                result_.parameter = parameters_[0];
+                if (parameters_.size() > 1) result_.parameter2 = parameters_[1];
                 if (list.size() > 1) fail("Put each parametric curve on its own line");
+                if (parameters_.size() > 1) return setSurface(shown);
                 return setParametric(shown);
             }
             std::vector<Point> all;
@@ -652,43 +1072,175 @@ private:
         result_.points = std::move(points);
     }
 
+    // ------------------------------------------------------------ complex numbers
+
+    // Tries some places, as there's no telling from the formula: e^(ix) + e^(-ix) is real.
+    bool isNeverReal(Val v) {
+        if (v.field != Val::Complex || c_.isConstant(v)) return false;
+        int real;
+        try {
+            real = c_.number(v);
+        } catch (const Failure&) {
+            return true; // like x + i
+        }
+        const Program p = context_.space ? c_.emitSpace(real) : c_.emit(real);
+        for (int i = 0; i < 40; ++i) {
+            const double x = 10 * std::sin(1.7 * i + 0.3), y = 10 * std::sin(2.9 * i + 0.8);
+            const double places[] = {x / (1 + i % 3), y / (1 + i % 4), x + y};
+            const double* const inputs[] = {&places[0], &places[1], &places[2]};
+            double value;
+            p.evalInputs(inputs, &value, 1);
+            if (!std::isnan(value)) return false;
+        }
+        return true;
+    }
+
+    // Something like 1 + 2i, -i. Returns false if there's no complex number.
+    bool complexList(const std::vector<NodePtr>& list, const Env& parameter) {
+        std::vector<Val> values;
+        std::vector<const Node*> nodes;
+        bool any = false;
+        for (const NodePtr& n : list) {
+            values.push_back(c_.lower(*n, parameter));
+            nodes.push_back(n.get());
+            if (c_.holdsPoints(values.back()) || c_.holdsObjects(values.back())) return false;
+            any |= c_.holdsComplex(values.back());
+        }
+        if (any) complexNumbers(nodes, values);
+        return any;
+    }
+
+    // As points, or as a curve if they depend on t.
+    void complexNumbers(const std::vector<const Node*>& nodes, const std::vector<Val>& values) {
+        std::vector<Val> shown;
+        bool moves = false;
+        for (std::size_t k = 0; k < values.size(); ++k) {
+            const std::size_t size = c_.length(values[k]);
+            const bool written = nodes[k]->type == Node::List && nodes[k]->kids.size() == size;
+            for (std::size_t i = 0; i < size; ++i) {
+                const Val p = c_.asPoint(c_.item(values[k], i));
+                const int condition =
+                    restrictions_.empty() ? c_.always() : c_.item(restriction({{"x", p.x}, {"y", p.y}}), i).x;
+                shown.push_back({restricted(condition, p.x), restricted(condition, p.y)});
+                if (!c_.isConstant(shown.back())) moves = true;
+                if (moves) continue;
+                const Node* node = values[k].isList() ? written ? nodes[k]->kids[i].get() : nullptr : nodes[k];
+                result_.points.push_back(complexPoint(node, shown.back()));
+                result_.values.push_back(c_.constantValue(shown.back().x));
+                result_.imaginary.push_back(c_.constantValue(shown.back().y));
+            }
+        }
+        if (moves) {
+            if (values.size() > 1) fail("Put each parametric curve on its own line");
+            result_.points.clear(), result_.values.clear(), result_.imaginary.clear();
+            result_.parameter = parameters_[0];
+            if (parameters_.size() > 1) fail("A surface needs points with three coordinates");
+            return setParametric(shown);
+        }
+        result_.kind = Kind::Points;
+        result_.isComplex = true;
+        result_.isList = values.size() > 1 || values[0].isList();
+        if (!result_.isList) result_.value = result_.values[0];
+    }
+
+    // If it's written like 1 + 2i, or a + b i with variables, the numbers can be changed there.
+    Point complexPoint(const Node* n, Val value) const {
+        Point p{{c_.constantValue(value.x)}, {c_.constantValue(value.y)}};
+        if (!n || n->type != Node::Operation) return p;
+        const Node* imaginary = n;
+        if (n->op == Op::Add || n->op == Op::Sub) imaginary = n->kids[1].get();
+        else if (n->op == Op::Neg) imaginary = n->kids[0].get();
+        if (imaginary->type != Node::Operation || imaginary->op != Op::Mul) return p;
+        const Node &factor = *imaginary->kids[0], &unit = *imaginary->kids[1];
+        if (unit.type != Node::Name || unit.name != "i") return p;
+        if (n->op == Op::Add || n->op == Op::Sub) setSource(p.x, *n->kids[0]);
+        const bool isNegative = n->op == Op::Sub || n->op == Op::Neg;
+        if (!isNegative || factor.type == Node::Number) setSource(p.y, factor);
+        if (imaginary == n || !p.y.isLiteral()) return p;
+        // The sign in front of it changes too.
+        const auto number = std::find_if(s_.tokens.begin(), s_.tokens.end(),
+                                         [&](const Token& t) { return t.begin >= factor.begin; });
+        const Token& sign = number[-1];
+        if (sign.end - sign.begin == 1 && (sign.text == "+" || sign.text == "-")) p.y.sign = int(sign.begin);
+        else p.y.end = p.y.begin; // something else, like a long minus
+        return p;
+    }
+
+    static void setSource(Coordinate& c, const Node& n) {
+        if (n.type == Node::Name && !isConstantName(n.name) && n.name != "i") c.variable = n.name;
+        if (!isDerivative(n)) c.begin = n.begin, c.end = n.end;
+    }
+
     // ------------------------------------------------------------ definitions
 
     void definition() {
         const Definition& def = defs_.at(s_.defines);
         if (!def.error.empty()) fail(def.error);
-        if (def.body.size() != 1) fail("Expected a single expression");
+        if (def.body.size() != 1 && !(s_.params.empty() && !def.body.empty() && isAction(*def.body[0])))
+            fail("Expected a single expression");
         if (s_.params.empty()) return variable(def);
 
         result_.kind = Kind::Definition;
         checkArguments(def);
-        if (s_.params.size() > 1) return;
+        if (s_.params.size() > (context_.space ? 2 : 1)) return;
         // Functions of one number are drawn, unless they also depend on x or y.
         c_.forbidCoordinates("not drawn");
         std::optional<Val> v;
         try {
-            v = c_.expand(s_.defines, def, {c_.x()});
+            v = c_.expand(s_.defines, def,
+                          s_.params.size() == 2 ? std::vector<Val>{c_.x(), c_.y()} : std::vector<Val>{c_.x()});
         } catch (const Failure&) {
             return;
         }
-        if (!c_.holdsPoints(*v)) return drawFunctions(*v, "");
-        result_.parameter = s_.params[0] == "theta" ? "θ" : s_.params[0];
+        if (c_.holdsObjects(*v)) return;
+        auto shown = [&](std::size_t i) {
+            return s_.params[i] == "theta" ? "θ" : s_.params[i] == "phi" ? "φ" : s_.params[i];
+        };
+        if (s_.params.size() == 2) {
+            const std::vector<Val> items = c_.items(*v);
+            if (items.empty() || c_.holdsComplex(*v)) return;
+            if (!c_.holdsPoints(*v)) return drawHeights(*v, 2);
+            if (!items[0].isSpatial()) return;
+            result_.parameter = shown(0), result_.parameter2 = shown(1);
+            return setSurface(items);
+        }
+        if (c_.isExplicit(*v)) {
+            const auto items = c_.items(*v);
+            if (std::any_of(items.begin(), items.end(), [&](Val i) { return isNeverReal(i) || c_.isConstant(i); })) {
+                // Others are meant for complex numbers, so there's nothing to draw.
+                if (s_.params[0] != "t") return;
+                v = c_.broadcast({*v}, [&](const std::vector<Val>& i) { return c_.asPoint(i[0]); });
+            }
+        }
+        if (!c_.holdsPoints(*v)) {
+            result_.canExtend = context_.space;
+            return input_.extended && context_.space ? drawHeights(*v, 1) : drawFunctions(*v, "");
+        }
+        result_.parameter = shown(0);
         setParametric(c_.items(*v));
     }
 
     void variable(const Definition& def) {
         const std::string& name = s_.defines;
-        const Val v = c_.expand(name, def, {});
-        if (!c_.isConstant(v))
+        const Val v = c_.lower(*makeNode(Node::Name, name), {});
+        if (c_.holdsObjects(v)) {
+            result_.name = name;
+            return objects(v);
+        }
+        if (!c_.isConstant(v)) {
+            if (name == "z" && !c_.holdsPoints(v))
+                failWithoutSpace("z = ... is a surface, which needs 3D mode. It's in the settings");
             fail("'" + name + "' can't depend on x or y; try " + name +
-                 (c_.holdsPoints(v) ? "(t) = ..." : "(x) = ..."));
+                 (c_.holdsPoints(v) || c_.isExplicit(v) ? "(t) = ..." : "(x) = ..."));
+        }
         result_.name = name;
         const Node* body = def.body[0].get();
-        if (c_.holdsPoints(v)) {
+        if (c_.holdsPoints(v) || c_.holdsComplex(v)) {
             // Look past restrictions, as in A = (1, 2) {a > 0}.
             while (body->type == Node::Operation && body->op == Op::Mul &&
                    body->kids[1]->type == Node::Piecewise)
                 body = body->kids[0].get();
+            if (c_.holdsComplex(v)) return complexNumbers({body}, {v});
             result_.kind = Kind::Points;
             addPoints(*body, v, result_.points);
             return;
@@ -704,16 +1256,18 @@ private:
     void checkArguments(const Definition& def) const {
         const std::size_t count = def.params.size();
         const bool every = count <= 3; // otherwise, only the same kind for all of them
-        std::size_t combinations = 4;
-        for (std::size_t i = 1; every && i < count; ++i) combinations *= 4;
+        const std::size_t kKinds = context_.space ? 6 : 5;
+        std::size_t combinations = kKinds;
+        for (std::size_t i = 1; every && i < count; ++i) combinations *= kKinds;
         for (std::size_t k = 0; k < combinations; ++k) {
-            Compiler c(defs_, context_.degrees, context_.simplify);
+            Compiler c = context_.compiler();
             const Val one = c.constant(1), point{one.x, one.x};
             const Val numbers = c.makeList({one, c.constant(2), c.constant(3)});
-            const Val examples[] = {one, point, numbers, c.makeList({point, point, point})};
+            const Val examples[] = {one, point, numbers, c.makeList({point, point, point}),
+                                    distribution(c), {one.x, one.x, one.x}};
             std::vector<Val> args;
-            for (std::size_t i = 0, rest = k; i < count; ++i, rest /= every ? 4 : 1)
-                args.push_back(examples[rest % 4]);
+            for (std::size_t i = 0, rest = k; i < count; ++i, rest /= every ? kKinds : 1)
+                args.push_back(examples[rest % kKinds]);
             try {
                 c.expand(s_.defines, def, args);
                 return;
@@ -721,6 +1275,12 @@ private:
                 if (!f.wrongType || k + 1 == combinations) throw;
             }
         }
+    }
+
+    static Val distribution(Compiler& c) {
+        Node n{Node::ListFunction};
+        n.name = "normaldist";
+        return c.lower(n, {});
     }
 
     // ------------------------------------------------------------ tables
@@ -747,7 +1307,7 @@ private:
                 if (!c_.isConstant(v)) fail("Values in a table can't depend on x or y");
                 const std::size_t rows = v.isList() ? c_.length(v) : usedRows(columns[0]);
                 for (std::size_t i = 0; i < rows; ++i)
-                    values.push_back(c_.constantValue(Compiler::number(c_.item(v, i))));
+                    values.push_back(c_.constantValue(c_.number(c_.item(v, i))));
             } catch (const Failure& f) {
                 if (error.empty()) error = f.message, result_.missing = f.missing;
             }
@@ -785,17 +1345,20 @@ private:
     Compiler c_;
     std::vector<NodePtr> sides_;
     std::vector<std::vector<NodePtr>> restrictions_;
+    std::vector<std::string> parameters_{"t"}; // of points on this line that move
 };
 
 Definition constantDefinition(double value) {
     Definition def;
     def.body.push_back(makeNumber(value));
+    def.isColumn = true;
     return def;
 }
 
 // The values in a column. Empty cells are undefined.
 Definition columnDefinition(const Column& column, const std::set<std::string>& functions) {
     Definition def;
+    def.isColumn = true;
     NodePtr list = makeNode(Node::List);
     for (std::size_t i = 0; i < usedRows(column); ++i) {
         if (isBlank(column.cells[i])) {
@@ -850,13 +1413,17 @@ struct List {
     std::set<std::string> functions;
 };
 
-List readList(std::span<const Input> lines) {
+List readList(std::span<const Input> lines, bool complex, bool space) {
     List list;
     auto& [statements, defs, functions] = list;
     bool definesTheta = false;
     for (const Input& line : lines) {
-        const Statement& s = statements.emplace_back(
-            line.columns.empty() ? readStatement(line.text) : Statement{});
+        Statement& s = statements.emplace_back(
+            line.columns.empty() && !line.isFolder ? readStatement(line.text, space) : Statement{});
+        if (complex && s.defines == "i") {
+            s.defines.clear();
+            s.error = "'i' is the imaginary unit in complex mode, so this needs another name";
+        }
         definesTheta |= s.defines == "theta";
     }
 
@@ -869,8 +1436,13 @@ List readList(std::span<const Input> lines) {
         for (const Column& column : lines[i].columns)
             if (const std::string name = columnName(column.header); !name.empty()) define(name);
         if (s.defines == "r" && s.params.empty() && !definesTheta) {
-            for (const Token& t : s.tokens) s.polar |= t.type == Tok::Name && t.text == "theta";
+            for (const Token& t : s.tokens)
+                s.polar |= t.type == Tok::Name && (t.text == "theta" || (space && t.text == "z"));
             if (s.polar) s.defines.clear();
+        }
+        if (space && s.defines == "rho" && s.params.empty()) {
+            s.spherical = true;
+            s.defines.clear();
         }
         if (s.defines.empty()) continue;
         define(s.defines);
@@ -897,13 +1469,20 @@ List readList(std::span<const Input> lines) {
     return list;
 }
 
-} // namespace
+bool mentionsRandom(const Statement& s) {
+    return std::any_of(s.tokens.begin(), s.tokens.end(), [](const Token& t) {
+        return t.type == Tok::Function && (t.text == "random" || t.text == "shuffle");
+    });
+}
 
-std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees, bool simplify) {
-    List list = readList(lines);
+// Those before `first` are only read, unless others need them.
+std::vector<Analysis> analyzeFrom(std::size_t first, std::span<const Input> lines, bool degrees,
+                                  bool simplify, std::uint64_t seed, bool complex, bool space) {
+    if (complex) degrees = false;
+    List list = readList(lines, complex, space);
     auto& [statements, defs, functions] = list;
     std::vector<Analysis> results(lines.size());
-    const Context context{defs, functions, degrees, simplify};
+    const Context context{defs, functions, degrees, simplify, seed, complex, space};
     auto attempt = [&](std::size_t i, auto action) {
         Analysis& a = results[i];
         try {
@@ -913,7 +1492,11 @@ std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees, bool s
             failed.kind = Kind::Error;
             failed.error = f.message;
             failed.missing = f.missing;
+            failed.needsComplex = f.needsComplex || (!complex && f.missing == "i");
+            failed.needsSpace = f.needsSpace || (!space && f.missing == "z");
             failed.parameter = std::move(a.parameter);
+            failed.parameter2 = std::move(a.parameter2);
+            failed.isSurface = a.isSurface;
             failed.columns = std::move(a.columns);
             a = std::move(failed);
         }
@@ -926,22 +1509,52 @@ std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees, bool s
         for (const auto& [name, value] : results[i].fitted)
             defs.insert_or_assign(name, constantDefinition(value));
     }
-    for (std::size_t i = 0; i < lines.size(); ++i) {
+    for (std::size_t i = first; i < lines.size(); ++i) {
         const Statement& s = statements[i];
+        std::size_t copies = 0; // above this one
+        if (s.defines.empty() && mentionsRandom(s))
+            for (std::size_t k = 0; k < i; ++k) copies += lines[k].text == lines[i].text;
         attempt(i, [&](Analysis& a) {
             if (!s.error.empty()) fail(s.error);
             if (a.kind != Kind::Empty) return; // a regression
-            if (lines[i].columns.empty() && isNote(lines[i].text)) a.kind = Kind::Note;
+            if (lines[i].isFolder) a.kind = Kind::Folder;
+            else if (lines[i].columns.empty() && isNote(lines[i].text)) a.kind = Kind::Note;
             else if (!lines[i].columns.empty() || s.tokens.size() > 1)
-                StatementAnalyzer(s, lines[i], context, a).run();
+                StatementAnalyzer(s, lines[i], context, a, copies).run();
         });
         results[i].hasDerivative = results[i].kind != Kind::Error && mentionsDerivative(s);
+        results[i].isRandom = results[i].kind != Kind::Error && mentionsRandom(s);
     }
     return results;
 }
 
-Written writeDerivatives(std::span<const Input> lines, std::size_t index, bool degrees) {
-    const auto [statements, defs, functions] = readList(lines);
+} // namespace
+
+std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees, bool simplify,
+                              std::uint64_t seed, bool complex, bool space) {
+    return analyzeFrom(0, lines, degrees, simplify, seed, complex, space);
+}
+
+Analysis analyzeAlso(std::span<const Input> lines, const std::string& text, bool degrees,
+                     std::uint64_t seed, bool complex, bool space) {
+    std::vector<Input> all(lines.begin(), lines.end());
+    all.emplace_back().text = text;
+    return std::move(analyzeFrom(lines.size(), all, degrees, true, seed, complex, space).back());
+}
+
+std::string definedName(const std::string& line) { return readStatement(line).defines; }
+
+std::string renamed(const std::string& line, const std::string& name) {
+    const Statement s = readStatement(line);
+    if (s.defines.empty()) return "";
+    const std::size_t end = line.find_first_of(s.params.empty() ? "=" : "(");
+    return name + (s.params.empty() ? " " : "") + line.substr(end);
+}
+
+Written writeDerivatives(std::span<const Input> lines, std::size_t index, bool degrees,
+                         bool complex, bool space) {
+    if (complex) degrees = false;
+    const auto [statements, defs, functions] = readList(lines, complex, space);
     const Statement& s = statements[index];
     std::set<std::string> names;
     for (const Statement& other : statements)
@@ -954,7 +1567,7 @@ Written writeDerivatives(std::span<const Input> lines, std::size_t index, bool d
     while (names.contains(newName));
     try {
         Analysis unused;
-        const Context context{defs, functions, degrees, true};
+        const Context context{defs, functions, degrees, true, 0, complex, space};
         return {StatementAnalyzer(s, lines[index], context, unused).written(lines[index].text, newName), {}};
     } catch (const Failure& f) {
         return {{}, f.message};
@@ -967,8 +1580,10 @@ std::vector<Analysis> analyze(const std::vector<std::string>& lines) {
     return analyze(inputs);
 }
 
-const char* defaultBound(const std::string& parameter, int which, bool degrees) {
+const char* defaultBound(const std::string& parameter, int which, bool degrees, bool surface) {
     if (which == 0) return "0";
+    if (parameter == "φ") return degrees ? "180" : "pi";
+    if (surface && parameter == "θ") return degrees ? "360" : "2pi";
     return parameter != "θ" ? "1" : degrees ? "2160" : "12pi"; // as in Desmos
 }
 

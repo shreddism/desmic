@@ -1,85 +1,16 @@
 #include "curve_renderer.h"
 
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_opengl.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <tuple>
 #include <utility>
 
+#include "gl.h"
+
 namespace desmic {
 namespace {
-
-// Loaded at run time, so nothing here depends on how the platform links OpenGL.
-#define DESMIC_GL_FUNCTIONS(F)                                                                 \
-    F(void, ActiveTexture, GLenum)                                                             \
-    F(void, AttachShader, GLuint, GLuint)                                                      \
-    F(void, BindBuffer, GLenum, GLuint)                                                        \
-    F(void, BindFramebuffer, GLenum, GLuint)                                                   \
-    F(void, BindTexture, GLenum, GLuint)                                                       \
-    F(void, BindVertexArray, GLuint)                                                           \
-    F(void, BlendEquation, GLenum)                                                             \
-    F(void, BlendFunc, GLenum, GLenum)                                                         \
-    F(void, BufferData, GLenum, GLsizeiptr, const void*, GLenum)                               \
-    F(void, BufferSubData, GLenum, GLintptr, GLsizeiptr, const void*)                          \
-    F(GLenum, CheckFramebufferStatus, GLenum)                                                  \
-    F(void, Clear, GLbitfield)                                                                 \
-    F(void, ClearColor, GLfloat, GLfloat, GLfloat, GLfloat)                                    \
-    F(void, CompileShader, GLuint)                                                             \
-    F(GLuint, CreateProgram)                                                                   \
-    F(GLuint, CreateShader, GLenum)                                                            \
-    F(void, DeleteBuffers, GLsizei, const GLuint*)                                             \
-    F(void, DeleteFramebuffers, GLsizei, const GLuint*)                                        \
-    F(void, DeleteProgram, GLuint)                                                             \
-    F(void, DeleteShader, GLuint)                                                              \
-    F(void, DeleteTextures, GLsizei, const GLuint*)                                            \
-    F(void, DeleteVertexArrays, GLsizei, const GLuint*)                                        \
-    F(void, Disable, GLenum)                                                                   \
-    F(void, DrawArrays, GLenum, GLint, GLsizei)                                                \
-    F(void, DrawArraysInstanced, GLenum, GLint, GLsizei, GLsizei)                              \
-    F(void, Enable, GLenum)                                                                    \
-    F(void, EnableVertexAttribArray, GLuint)                                                   \
-    F(void, FramebufferTexture2D, GLenum, GLenum, GLenum, GLuint, GLint)                       \
-    F(void, GenBuffers, GLsizei, GLuint*)                                                      \
-    F(void, GenFramebuffers, GLsizei, GLuint*)                                                 \
-    F(void, GenTextures, GLsizei, GLuint*)                                                     \
-    F(void, GenVertexArrays, GLsizei, GLuint*)                                                 \
-    F(void, GetIntegerv, GLenum, GLint*)                                                       \
-    F(void, GetProgramInfoLog, GLuint, GLsizei, GLsizei*, char*)                               \
-    F(void, GetProgramiv, GLuint, GLenum, GLint*)                                              \
-    F(void, GetShaderInfoLog, GLuint, GLsizei, GLsizei*, char*)                                \
-    F(void, GetShaderiv, GLuint, GLenum, GLint*)                                               \
-    F(GLint, GetUniformLocation, GLuint, const char*)                                          \
-    F(void, LinkProgram, GLuint)                                                               \
-    F(void, ShaderSource, GLuint, GLsizei, const char* const*, const GLint*)                   \
-    F(void, TexImage2D, GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum,         \
-      const void*)                                                                             \
-    F(void, TexParameteri, GLenum, GLenum, GLint)                                              \
-    F(void, Uniform1f, GLint, GLfloat)                                                         \
-    F(void, Uniform2f, GLint, GLfloat, GLfloat)                                                \
-    F(void, Uniform2fv, GLint, GLsizei, const GLfloat*)                                        \
-    F(void, Uniform2i, GLint, GLint, GLint)                                                    \
-    F(void, Uniform4fv, GLint, GLsizei, const GLfloat*)                                        \
-    F(void, UseProgram, GLuint)                                                                \
-    F(void, VertexAttribDivisor, GLuint, GLuint)                                               \
-    F(void, VertexAttribPointer, GLuint, GLint, GLenum, GLboolean, GLsizei, const void*)       \
-    F(void, Viewport, GLint, GLint, GLsizei, GLsizei)
-
-struct Gl {
-#define F(ret, name, ...) ret(APIENTRY* name)(__VA_ARGS__) = nullptr;
-    DESMIC_GL_FUNCTIONS(F)
-#undef F
-    bool load() {
-        bool ok = true;
-#define F(ret, name, ...)                                                                      \
-    name = reinterpret_cast<ret(APIENTRY*)(__VA_ARGS__)>(SDL_GL_GetProcAddress("gl" #name));   \
-    ok = ok && name;
-        DESMIC_GL_FUNCTIONS(F)
-#undef F
-        return ok;
-    }
-} gl;
 
 // Each segment is an instanced quad; the fragment shader measures the distance
 // to it, which gives antialiasing, round joins and round caps.
@@ -172,37 +103,9 @@ void main() {
 }
 )";
 
-GLuint buildProgram(const char* vertex, const char* fragment) {
-    const GLuint program = gl.CreateProgram();
-    char log[1024] = "";
-    for (const auto& [type, source] :
-         {std::pair(GL_VERTEX_SHADER, vertex), std::pair(GL_FRAGMENT_SHADER, fragment)}) {
-        const GLuint shader = gl.CreateShader(type);
-        gl.ShaderSource(shader, 1, &source, nullptr);
-        gl.CompileShader(shader);
-        GLint ok = 0;
-        gl.GetShaderiv(shader, GL_COMPILE_STATUS, &ok);
-        if (!ok) {
-            gl.GetShaderInfoLog(shader, sizeof log, nullptr, log);
-            SDL_Log("Shader error: %s", log);
-        }
-        gl.AttachShader(program, shader);
-        gl.DeleteShader(shader);
-    }
-    gl.LinkProgram(program);
-    GLint ok = 0;
-    gl.GetProgramiv(program, GL_LINK_STATUS, &ok);
-    if (ok) return program;
-    gl.GetProgramInfoLog(program, sizeof log, nullptr, log);
-    SDL_Log("Shader link error: %s", log);
-    gl.DeleteProgram(program);
-    return 0;
-}
-
 } // namespace
 
 bool CurveRenderer::init() {
-    if (!gl.load()) return false;
     lineProgram_ = buildProgram(kLineVertex, kLineFragment);
     blendProgram_ = buildProgram(kBlendVertex, kBlendFragment);
     fillProgram_ = buildProgram(kFillVertex, kFillFragment);
@@ -234,43 +137,18 @@ void CurveRenderer::shutdown() {
 }
 
 void CurveRenderer::release(Buffer& b) {
-    for (unsigned* buffer : {&b.lineVbo, &b.fillVbo}) gl.DeleteBuffers(1, buffer);
+    gl.DeleteBuffers(2, b.buffers.ids.data());
     for (unsigned* array : {&b.lineVao, &b.fillVao}) gl.DeleteVertexArrays(1, array);
     b = {};
 }
 
 bool CurveRenderer::send(Buffer& b) {
-    // Drivers can take many times longer for the same data in one piece.
-    constexpr std::size_t kPiece = 64 << 10, kLarge = 1 << 20;
     const auto& [segments, triangles] = std::tie(b.geometry->segments, b.geometry->triangles);
-    const std::size_t lineBytes = segments.size() * sizeof segments[0];
-    const std::size_t bytes = lineBytes + triangles.size() * sizeof triangles[0];
-    if (b.sent == 0) {
-        auto allocate = [](unsigned vbo, std::size_t& allocated, std::size_t needed) {
-            // Keeping what's there is faster, unless it's far too large.
-            if (needed <= allocated && allocated <= 8 * needed + kPiece) return;
-            allocated = needed + needed / 4;
-            gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
-            // Small ones can stay in normal memory, which is much faster to write to.
-            gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(allocated), nullptr,
-                          allocated < kLarge ? GL_STREAM_DRAW : GL_DYNAMIC_DRAW);
-        };
-        allocate(b.lineVbo, b.lineBytes, lineBytes);
-        allocate(b.fillVbo, b.fillBytes, bytes - lineBytes);
-    }
-    while (b.sent < bytes) {
-        const bool fill = b.sent >= lineBytes;
-        const std::size_t at = fill ? b.sent - lineBytes : b.sent;
-        const std::size_t size = std::min(kPiece, (fill ? bytes : lineBytes) - b.sent);
-        const void* data = fill ? static_cast<const void*>(triangles.data()) : segments.data();
-        gl.BindBuffer(GL_ARRAY_BUFFER, fill ? b.fillVbo : b.lineVbo);
-        gl.BufferSubData(GL_ARRAY_BUFFER, GLintptr(at), GLsizeiptr(size),
-                         static_cast<const char*>(data) + at);
-        b.sent += size;
-        sendBytes_ -= std::min(sendBytes_, size);
-        if (b.sent < bytes && (sendBytes_ == 0 || Clock::now() >= sendUntil_)) return false;
-    }
-    return true;
+    return sender_.send(b.buffers,
+                        {{{segments.data(), segments.size() * sizeof segments[0]},
+                          {triangles.data(), triangles.size() * sizeof triangles[0]},
+                          {}}},
+                        b.sent);
 }
 
 void CurveRenderer::upload(const Item& item) {
@@ -278,11 +156,10 @@ void CurveRenderer::upload(const Item& item) {
     if (!shown.lineVao) {
         for (Buffer* b : {&shown, &next}) {
             gl.GenVertexArrays(1, &b->lineVao);
-            gl.GenBuffers(1, &b->lineVbo);
             gl.GenVertexArrays(1, &b->fillVao);
-            gl.GenBuffers(1, &b->fillVbo);
+            gl.GenBuffers(2, b->buffers.ids.data());
             gl.BindVertexArray(b->lineVao);
-            gl.BindBuffer(GL_ARRAY_BUFFER, b->lineVbo);
+            gl.BindBuffer(GL_ARRAY_BUFFER, b->buffers.ids[0]);
             gl.EnableVertexAttribArray(0);
             gl.VertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(Segment), nullptr);
             gl.VertexAttribDivisor(0, 1);
@@ -291,7 +168,7 @@ void CurveRenderer::upload(const Item& item) {
                                    reinterpret_cast<const void*>(offsetof(Segment, start)));
             gl.VertexAttribDivisor(1, 1);
             gl.BindVertexArray(b->fillVao);
-            gl.BindBuffer(GL_ARRAY_BUFFER, b->fillVbo);
+            gl.BindBuffer(GL_ARRAY_BUFFER, b->buffers.ids[1]);
             gl.EnableVertexAttribArray(0);
             gl.VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), nullptr);
         }
@@ -346,11 +223,7 @@ void CurveRenderer::draw(const std::vector<Item>& items, const View& view, int x
     gl.ActiveTexture(GL_TEXTURE0);
     gl.Disable(GL_SCISSOR_TEST);
     resize(width, height);
-    // Afterwards, the graphics card still has to copy it: about 5 MB per millisecond with one that
-    // isn't slow. This leaves most of the frame for drawing.
-    constexpr double kBytesPerSecond = 1e9;
-    sendBytes_ = std::size_t(kBytesPerSecond * frameTime.count());
-    sendUntil_ = Clock::now() + std::chrono::duration_cast<Clock::duration>(frameTime / 4);
+    sender_.begin(frameTime);
     for (const Item& item : items) upload(item);
 
     // A region and its edges have different opacities, so they're separate layers.
@@ -362,7 +235,7 @@ void CurveRenderer::draw(const std::vector<Item>& items, const View& view, int x
     for (const Item& item : items) {
         const auto& shown = buffers_[item.id].shown.geometry;
         // One from before an axis became logarithmic would end up somewhere else.
-        if (!shown || shown->logX != view.logX || shown->logY != view.logY) continue;
+        if (!shown || shown->space || shown->logX != view.logX || shown->logY != view.logY) continue;
         if (!shown->triangles.empty() && item.fillOpacity > 0)
             layers.push_back({&item, true});
         layers.push_back({&item, false});

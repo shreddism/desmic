@@ -510,6 +510,7 @@ private:
         writeSum(term(v.x));
         put(", ");
         writeSum(term(v.y));
+        if (v.isSpatial()) put(", "), writeSum(term(v.z));
         put(")");
     }
 
@@ -520,7 +521,7 @@ private:
 
     // Polynomials start with the highest power.
     void sortPowers(std::vector<int>& parts) const {
-        for (const char* variable : {"x", "y", "theta", "t"}) {
+        for (const char* variable : {"x", "y", "z", "theta", "t"}) {
             std::map<int, double> powers;
             bool isUsed = false;
             for (int t : parts)
@@ -804,6 +805,9 @@ private:
     std::string out_;
 };
 
-std::string Compiler::write(Val v) const { return Writer(*this).write(v); }
+std::string Compiler::write(Val v) const {
+    if (holdsComplex(v)) fail("This can't be written out in complex mode");
+    return Writer(*this).write(v);
+}
 
 } // namespace desmic

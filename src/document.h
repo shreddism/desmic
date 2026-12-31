@@ -1,11 +1,13 @@
 // Everything that's saved: the expressions with their settings, and the view.
 #pragma once
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "camera.h"
 #include "expression.h"
 #include "style.h"
 
@@ -13,6 +15,7 @@ namespace desmic {
 
 // What a slider does at its maximum while it plays. Endless ones go on beyond it.
 enum class Playback { BackAndForth, Repeat, Once, Endless };
+constexpr double kLongestInterval = 3.6e6;
 constexpr float kMinPlaySpeed = 0.01f, kMaxPlaySpeed = 100;
 
 struct Slider {
@@ -43,7 +46,11 @@ struct RowData {
     Style style;
     std::vector<Style> moreStyles{}; // for a table's columns after the second
     Slider slider{};
-    bool visible = true;
+    bool visible = true;   // with everything in it, if it's a folder
+    bool inFolder = false; // the one above (folders.h)
+    bool collapsed = false; // a folder that doesn't list what's in it
+    std::string onClick{}; // action for when its points or curve are clicked
+    double interval = 0;   // milliseconds between repetitions of an action, or 0 for every frame
 
     const Style& columnStyle(int column) const {
         const std::size_t i = std::size_t(column) - 2;
@@ -64,7 +71,12 @@ struct GraphSettings {
     };
     bool showGrid = true, showMinorGrid = true, polarGrid = false, showNumbers = true;
     bool degrees = false; // rather than radians
-    Axis x{}, y{};
+    bool complex = false; // i is the imaginary unit, and angles are in radians
+    std::uint32_t seed = 0; // of the random numbers
+    bool space = false;   // in 3D
+    bool showBox = true, perspective = true; // there, where the grid is the plane with z = 0
+    Axis x{}, y{}, z{};
+    bool usesDegrees() const { return degrees && !complex; }
     bool operator==(const GraphSettings&) const = default;
 };
 
@@ -75,6 +87,7 @@ struct Document {
     std::vector<RowData> rows;
     std::optional<View> view; // empty means the default view; in units of the axes
     GraphSettings settings{};
+    std::optional<SpaceView> spaceView{}; // the same in 3D
     std::string file; // only in the automatically saved session: the file it came from
 };
 

@@ -29,7 +29,7 @@ README.md has the expression syntax, the controls and what each source file is f
     cmake --build build
     ./build/desmic_tests            # with AVX2, then again without; about seven seconds
     ./build/desmic_tests --bench    # plot times; --no-avx2 works with both
-    tests/ui/run.py                 # clicks, typing and touch; about 45 seconds
+    tests/ui/run.py                 # clicks, typing and touch; about a minute
 
 - If a build fails, the old test program is still there and still passes. Check that the
   build succeeded before trusting the tests.
@@ -70,6 +70,30 @@ data directories. Run it after changes to the interface.
 (register bytecode, run on blocks of 256 values) → `plot` → `CurveRenderer`.
 
 - `desmic_core` is everything except the interface, and must not depend on ImGui or SDL.
+- Distributions, tests, colors, polygons and actions are a `Compiler::Object` (`objects.cpp`), which
+  `Val::object` refers to. `Compiler::number` rejects them, so use it instead of `Val::x`.
+- A complex number is a `Val` with two nodes, its real and imaginary part, so that a `Program` doesn't
+  know about them (`complex.cpp`). In complex mode, functions like `sqrt(x)` give one as well, marked
+  `Maybe` as it's meant to be real. `Compiler::knownReal` remembers the usual formula for these, which
+  is what's plotted. `testComplex` checks that ordinary graphs are calculated like without the mode.
+- 3D is a mode (`GraphSettings::space`) with the same list. In it, z is the third input of a `Program`
+  (`Compiler::z`, `emitSpace`), points can have three coordinates (`Val::z`), and what `Curve` has apart
+  from `space` is in the plane where z is 0. Elsewhere, "space" means 3D.
+- In 3D, `View` is a cube with sides of `kSpacePixels`, whatever size the window has, and `Geometry` only
+  has a `Mesh` in it. `SpaceView` adds where it's seen from, which plots don't depend on: rotating must
+  never need a new one.
+- `GridMesher` (`surface.cpp`) is for surfaces with two parameters, and cuts triangles where the surface ends
+  or jumps. `ImplicitMesher` looks for an equation's surface in cubes, but only in blocks where `rangesOf`
+  allows one. `testSpace` compares areas with known ones, which finds almost any mistake there.
+- `SceneRenderer` draws surfaces with an opacity below 1 separately, without sorting them. Its images for
+  those take a lot of memory, so they're only there when needed.
+- Only source files may include `gl.h`: on Windows it brings in `windows.h`, where `near`, `far` and
+  `small` are macros.
+- `Compiler::number` makes a complex number undefined where it isn't real.
+- `Op::Statistic` is any of the functions in `statistics.h`. They must not use `std::lgamma`, which
+  isn't safe with several threads.
+- Random numbers must not change by themselves, or plots would never be done. They depend only on the
+  seed in `GraphSettings` and on where they are (`Compiler::place_`): in a variable, on its name.
 - Lists, points, function calls and derivatives exist only in `Compiler`. A `Program` works
   on plain numbers, so a list of curves becomes several programs in one `Curve`.
 - `Compiler::emit` first replaces integrals that have a formula (`integrals.cpp`). Not
@@ -151,8 +175,16 @@ data directories. Run it after changes to the interface.
 - **A math function:** `Op` in `program.h` (its order matters: `isLoop`, `isInput` and the
   parser's range of two-argument ops rely on it), `evaluate` in `program.cpp`, `derivative` in
   `compiler.cpp`, `functionName` in `writer.cpp`, and the table of names in `parser.cpp`.
+- **Any function:** an entry in `catalog.cpp` for the menu. `testCatalog` finds those without one,
+  and tries the examples.
+- **A function of lists, or that makes something else:** `kListFunctions` in `parser.cpp`, and
+  `Compiler::listFunction` or `specialFunction`.
+- **A math function that works with complex numbers:** `ComplexMath` in `complex.cpp`, and
+  `leavesReals` if the result can be complex for real numbers.
 - **Syntax:** `parser.cpp`, and also `formula.cpp`. The latter has its own tolerant version of
   the grammar, and must group things the same way or the display will be misleading.
+- **Something for 3D:** the parts of `Space` in `expression.h`, `plotSpace`, and `hashOf` and `bytesOf` in
+  `plot_cache.cpp`.
 - **A saved setting:** `document.h` and both directions in `document.cpp`. Unknown lines are
   skipped when reading, and only values that differ from the defaults are written.
 - **Something undoable:** it must be in `RowData`, and compared in `sameRows()` in `history.cpp`.
@@ -165,7 +197,7 @@ These are deliberate:
 
 - Implicit multiplication binds tighter than `/`: `1/2x` is `1/(2x)`.
 - Variables are one letter plus an optional subscript; other adjacent letters multiply.
-- `r = ...` is polar only if it contains `theta`. Otherwise `r` is a variable.
+- `r = ...` is polar only if it contains `theta`, or z in 3D. Otherwise `r` is a variable.
 - In a point, `t` is the parameter of a curve unless it's defined.
 - A trailing `{condition}` applies to the whole line, not to the last factor.
 - Touchpad pinch does nothing, as in Desmos. Touchscreen pinch zooms.
@@ -188,6 +220,10 @@ In the interface:
   don't know about it. `Ghosts` has the positions of those that are still faint; it belongs to
   the text field and is forgotten when the text changes from elsewhere, as by undo. Typing a
   bracket over a selection wraps it, so UI tests have to erase first to replace something.
+- What's in a folder are the rows below it with `inFolder` (`folders.h`). In the graph, go by
+  `Row::shown` rather than `visible`, as the folder can be hidden, and in the list by `Row::listed`.
+  Collapsing isn't a step to undo.
+- Actions change the text of rows. If they repeat, that uses `History::amend`, like playing sliders.
 - `rows_` always ends with a blank line, which isn't part of the document or the undo steps.
   Use `writtenRows()` to leave it out, and `keepBlankLine()` after replacing rows.
 - Rows are drawn in the "Expression size" setting. Menus and tooltips opened from them need

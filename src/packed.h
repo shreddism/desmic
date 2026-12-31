@@ -17,7 +17,7 @@ public:
 
 private:
     Geometry frame_; // everything but the segments, parameters and triangles
-    std::size_t segments_ = 0, parameters_ = 0, vertices_ = 0;
+    std::size_t segments_ = 0, parameters_ = 0, vertices_ = 0, meshIds_ = 0;
     std::vector<std::pair<std::size_t, float>> kinds_; // where each run ends, and its value
     std::vector<std::uint8_t> data_;
 };

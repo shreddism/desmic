@@ -107,12 +107,16 @@ std::optional<Trace> trace(const Curve& curve, const Geometry* geometry, const V
         }
     }
     // The plot may still be of what the curve was before.
-    if (best || !geometry || geometry->ends.size() != curve.boundaries.size() + curve.parametric.size())
+    if (best || !geometry || geometry->ends.size() != curve.boundaries.size() + curve.parametric.size() + !curve.polygons.empty())
         return best;
 
     // Elsewhere, and where they're steep, begin with the closest spot on the drawn line.
     const auto near = nearestOnLine(*geometry, x, y, reach);
     if (!near) return best;
+    if (near->line >= curve.boundaries.size() + curve.parametric.size()) { // of a polygon
+        consider(near->x, near->y, Both);
+        return best;
+    }
     if (near->line >= curve.boundaries.size()) {
         const Parametric& c = curve.parametric[near->line - curve.boundaries.size()];
         const double t = std::clamp(rounded(near->t, near->tUnits), c.from, c.to);
@@ -147,6 +151,24 @@ std::optional<Trace> trace(const Curve& curve, const Geometry* geometry, const V
     if (!solved || !(solveX ? consider(value, fixed, Y) : consider(fixed, value, X)))
         consider(near->x, near->y, Both);
     return best;
+}
+
+bool fills(const Curve& curve, double x, double y) {
+    for (const Program& region : curve.regions)
+        if (region(x, y) >= 0) return true;
+    for (const Polygon& polygon : curve.polygons) {
+        const auto& points = polygon.points;
+        if (points.size() < 3) continue;
+        int turns = 0; // how often it goes around that place
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            const auto [ax, ay] = points[i];
+            const auto [bx, by] = points[(i + 1) % points.size()];
+            if ((ay <= y) == (by <= y)) continue;
+            if (ax + (bx - ax) * ((y - ay) / (by - ay)) > x) turns += ay <= y ? 1 : -1;
+        }
+        if (turns != 0) return true;
+    }
+    return false;
 }
 
 } // namespace desmic

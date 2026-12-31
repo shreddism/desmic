@@ -12,11 +12,13 @@
 #include <vector>
 
 #include "curve_renderer.h"
+#include "catalog.h"
 #include "document.h"
 #include "expression.h"
 #include "formula_edit.h"
 #include "history.h"
 #include "plotter.h"
+#include "scene_renderer.h"
 #include "trace.h"
 
 struct SDL_Window;
@@ -33,14 +35,22 @@ struct Row : RowData {
     std::shared_ptr<const Curve> plotted{};
     View plottedView{};
     int plottedDetail = 1;
+    // What the folder makes of it: whether it's in the graph and in the list
+    bool shown = true, listed = true;
+    // An action that repeats, and when it's next
+    bool repeating = false;
+    double nextRun = 0;
 
-    bool isBlank() const { return input.text.empty() && input.columns.empty(); }
+    bool isBlank() const {
+        return input.text.empty() && input.columns.empty() && !input.isFolder;
+    }
 };
 
 class App {
 public:
     // `wake` makes the main loop run a frame, and may be called from any thread.
-    App(Plotter& plotter, CurveRenderer& renderer, SDL_Window* window, std::function<void()> wake);
+    App(Plotter& plotter, CurveRenderer& renderer, SceneRenderer& scene, SDL_Window* window,
+        std::function<void()> wake);
 
     // How to begin: where the last session left off, with a file, or with expressions.
     void startSession();
@@ -60,6 +70,8 @@ public:
     void frame();
     // True while something moves by itself, so frames are needed without any input.
     bool animating() const;
+    // Seconds until an action repeats, or less than 0 if none does.
+    double nextActionIn() const;
     // True while keyboard focus is moving to another row, which takes a few frames.
     bool movingFocus() const { return focus_ >= 0 || caretToEnd_ >= 0 || cellFocus_.row >= 0; }
     // True if there's something to save once things settle down, within a second or so.
@@ -88,21 +100,24 @@ private:
     // Expression list (panel.cpp)
     void addRow(std::size_t at, std::string text = {});
     // The list always ends with a blank line to write in. It isn't saved or part of undo.
-    std::size_t writtenRows() const { return rows_.size() - (!rows_.empty() && rows_.back().isBlank()); }
+    bool endsBlank() const { return !rows_.empty() && rows_.back().isBlank() && !rows_.back().inFolder; }
+    std::size_t writtenRows() const { return rows_.size() - endsBlank(); }
     void keepBlankLine();
     void dropBlankLine();
     std::vector<Input> inputs() const; // of all rows
     void analyzeRows();
+    Analysis alsoAnalyzed(const std::string& text) const; // one more line
     void removeRow(std::size_t index);
     void handleUndoKeys();
     void drawUndoButton(bool redo);
+    void undo(bool redo);
     void restore(const History::State& state);
     void restoreView(const View& view);
     View inCurrentAxes(const View& view);
     History::State currentState() const;
     void recordHistory();
     void drawPanel();
-    enum class Item { None, Expression, Note, Table };
+    enum class Item { None, Expression, Note, Table, Folder };
     Item drawAddMenu();
     void addItem(Item item);
     void scrollByTouch();
@@ -110,19 +125,37 @@ private:
         int insertAt = -1, removeAt = -1, moveFrom = -1, moveTo = -1;
         int cleared = -1; // everything in it was just deleted
         std::string insertText;
+        int duplicate = -1, ungroup = -1;
     };
+    void applyChanges(const RowChanges& changes);
+    void refreshFolders(); // after anything about them changed
+    void duplicateRow(std::size_t index);
+    void drawFolder(int index, bool takeFocus, RowChanges& changes);
+    void openMenuOnItem(const char* id, const char* tip);
+    void dragRow(int index, const char* text, RowChanges& changes);
+    void moveFocus(int index); // with the arrow keys
     void drawRow(int index, bool takeFocus, RowChanges& changes);
     void drawRowField(int index, bool takeFocus, RowChanges& changes);
     void drawRowHandle(int index, RowChanges& changes);
     void acceptDroppedRow(int index, RowChanges& changes);
     void drawRowDetails(int index, RowChanges& changes);
-    void drawParameterRange(Row& row);
+    void drawParameterRange(Row& row, bool second = false);
     void drawSlider(Row& row);
     void drawSliderSettings(Row& row, int focusField);
-    void drawStyleMenu(const Row& row, Style& style);
+    void drawStyleMenu(Row& row, Style& style, RowChanges* changes = nullptr);
     void drawValues(const Analysis& analysis);
+    void drawAction(Row& row);
+    void drawBinSettings(Row& row);
     void drawDerivativeButton(int index, RowChanges& changes);
     void playSliders(double seconds);
+    // Actions change the text of other rows. If they repeat, that isn't a step to undo.
+    void run(const Analysis& action, bool repeats);
+    void repeatActions();
+
+    // The list of everything that can be typed (function_menu.cpp)
+    void drawFunctionMenu();
+    void typeFromMenu(const CatalogEntry& entry);
+
     // `freeStep` is the rounding used if the slider has no step of its own.
     void setSlider(Row& row, double value, double freeStep);
     std::string sliderText(const Row& row, double value, double freeStep) const;
@@ -146,10 +179,15 @@ private:
     void loadPreferences();
     void applyTheme();
     ImU32 color(const Style& style) const; // with its opacity
-    Color baseColor(const Style& style) const;
+    // `item` is for lists of colors
+    Color baseColor(const Style& style, std::size_t item = 0) const;
+    const std::vector<Color>* namedColor(const std::string& name) const;
+    Color blendColor(float amount) const;
     ImU32 blend(float amount, float alpha = 1) const; // from the background to the text's color
     void drawSettings();
     void drawAxisSettings(bool isX);
+    void drawRangeFields(int firstField, const double (&shown)[2],
+                         const std::function<void(double, double)>& apply);
     void drawTheme();
     void drawAdvanced();
 
@@ -167,6 +205,8 @@ private:
         std::string label{};
     };
     std::vector<Tick> ticks(bool isX) const;
+    // Those with even steps, where `typed` is the setting for them.
+    static std::vector<Tick> evenTicks(double low, double high, double unitsPerPixel, const std::string& typed);
     void drawPolarGrid(ImDrawList* dl) const;
     void drawGrid(ImDrawList* dl) const;
     bool requestCurves(); // whether there's anything new to plot
@@ -206,6 +246,9 @@ private:
     };
     std::optional<CurvePlace> curveNear(ImVec2 p) const;
     std::optional<Intersection> intersectionNear(ImVec2 p) const;
+    // Index of the row with an action for clicking there, or -1
+    int clickableAt(ImVec2 p);
+    const std::string& labelText(const std::string& label) const; // with the values of ${...}
     bool isClick() const; // or will be, if the mouse is released now
     void clickGraph(ImVec2 p);
     void updateIntersections();
@@ -213,15 +256,55 @@ private:
     bool isMovable(const Coordinate& c) const {
         return c.isLiteral() || const_cast<App*>(this)->sliderNamed(c.variable);
     }
-    void movePoint(PointRef ref, double x, double y);
+    // Coordinates that aren't finite stay as they are.
+    void movePoint(PointRef ref, const std::array<double, 3>& to);
+
+    // The same in 3D (space.cpp)
+    void setSpace(bool on);
+    const View& shownView() const; // of the present mode
+    void projectSpace();
+    void zoomSpace(double factor);
+    void panSpace(double dx, double dy);
+    void equalizeSpace();
+    void handleSpaceMouse(bool hovered);
+    void pinchSpace();
+    void dragSpacePoint(ImVec2 to, bool upward);
+    std::array<double, 3> inCube(const Point& point) const;
+    ImVec2 onScreen(const Point& point) const; // in either mode
+    struct SpacePlace {
+        int row; // index
+        SpaceTrace trace;
+    };
+    std::optional<SpacePlace> spaceCurveNear(ImVec2 p) const;
+    bool isHidden(const Point& point) const; // behind a surface
+    std::string coordinates(const Point& point) const;
+    void drawSpace(ImDrawList* dl, bool hovered);
+    std::vector<Tick> spaceTicks(int axis) const; // in pixels of the cube
+    const GraphSettings::Axis& spaceAxis(int axis) const;
+    void addSpaceGrid();
+    void addSpacePoints(const std::optional<PointRef>& marked);
+    void drawSpaceNumbers(ImDrawList* dl) const;
+    void drawSpaceAxisSettings(int axis);
 
     Plotter& plotter_;
     CurveRenderer& renderer_;
+    SceneRenderer& scene_;
     std::vector<Row> rows_;
     int nextId_ = 0;
     std::size_t nextColor_ = 0;
     int focus_ = -1;      // row that takes keyboard focus in the next frame
     int caretToEnd_ = -1; // id of the row whose caret should move once it's active
+    int caretAt_ = -1;    // where to instead of the end, unless it's -1
+    struct {
+        int row = -1; // id
+        ImGuiID field = 0;
+    } typed_; // where the last typing was, for the menu of functions
+    std::string search_; // in that menu
+    std::vector<std::pair<std::string, std::vector<Color>>> namedColors_;
+    mutable std::unordered_map<std::string, std::string> labels_; // see labelText
+    struct {
+        std::string text, error;
+    } clickAction_; // the one that was last checked in the style menu
     // id of the row that was typed in last, or whose curve was clicked. New items go below
     // it, and the graph shows where its curve meets others.
     int selected_ = -1;
@@ -265,17 +348,20 @@ private:
     bool formulaUsedKey_ = false; // Up or Down moved the caret, rather than to another row
 
     ImVec2 graphPos_;
-    View view_;
+    View view_; // its size is also that of the graph in 3D
+    SpaceView space_;
+    Projection projection_; // of that
+    std::vector<SceneRenderer::Mark> marks_;
     std::vector<CurveRenderer::Item> items_;
     std::shared_ptr<const std::vector<Intersection>> intersections_; // of selected_
     std::vector<Intersection> labeled_; // those that were clicked, which keep their coordinates
     GraphSettings settings_;
     Preferences preferences_;
     std::string preferencesPath_, writtenPreferences_;
-    std::string rangeText_[4]; // x min, x max, y min, y max
+    std::string rangeText_[6]; // x min, x max, y min, y max, z min, z max
     int editedRange_ = -1;     // the one being typed in
 
-    enum class Drag { None, Pan, Stretch, StretchX, StretchY, Point, Fingers };
+    enum class Drag { None, Pan, Rotate, Stretch, StretchX, StretchY, Point, Fingers };
     Drag drag_ = Drag::None;
     bool clicking_ = false; // unless the mouse moves or another finger comes down
     ImVec2 dragStart_;
@@ -331,7 +417,11 @@ void tooltip(const char* text);
 bool beginMenu(const char* id);
 // With at most that many digits, like "%.*g".
 std::string shortNumber(double value, int digits);
+// One of the values, or "undefined". Complex numbers look like 1 + 2i.
+std::string valueText(const Analysis& analysis, std::size_t i, int digits);
 ImU32 toColor(const Color& color, float opacity);
+// Readable on top of lines.
+void outlinedText(ImDrawList* dl, ImVec2 p, ImU32 color, ImU32 outline, const std::string& text);
 // The step of a slider that has none of its own.
 double automaticStep(const Slider& slider);
 // Rounds to a multiple of `step`, without leftovers like 0.30000000000000004.

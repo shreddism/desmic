@@ -27,6 +27,7 @@ inline constexpr Theme kDarkTheme{
 struct Style {
     int swatch = 0; // which of the theme's colors, or -1 for `color`
     Color color{};
+    std::string colorName{}; // a variable to use instead, if it's a color
     float opacity = 1;
     float lineWidth = 2.5f; // pixels
     LineStyle line = LineStyle::Solid;

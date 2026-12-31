@@ -17,6 +17,12 @@ bool sameIds(const Rows& a, const Rows& b) {
                       [](const auto& x, const auto& y) { return x.id == y.id; });
 }
 
+bool sameViews(const History::State& a, const History::State& b) {
+    return sameView(a.view, b.view) && sameView(a.space, b.space);
+}
+
+} // namespace
+
 // Moving away and back leaves rounding errors, much smaller than a pixel.
 bool sameView(const View& a, const View& b) {
     auto same = [](double center, double units, double otherCenter, double otherUnits) {
@@ -24,10 +30,14 @@ bool sameView(const View& a, const View& b) {
                std::fabs(center - otherCenter) <= 0.01 * otherUnits;
     };
     return a.logX == b.logX && a.logY == b.logY && same(a.cx, a.unitsX, b.cx, b.unitsX) &&
-           same(a.cy, a.unitsY, b.cy, b.unitsY);
+           same(a.cy, a.unitsY, b.cy, b.unitsY) && same(a.cz, a.unitsZ, b.cz, b.unitsZ);
 }
 
-} // namespace
+bool sameView(const SpaceView& a, const SpaceView& b) {
+    constexpr double kSmall = 0.01; // degrees
+    return sameView(a.view, b.view) && std::fabs(std::remainder(a.turn - b.turn, 360)) <= kSmall &&
+           std::fabs(a.tilt - b.tilt) <= kSmall;
+}
 
 bool sameRows(const Rows& a, const Rows& b) {
     return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const auto& x, const auto& y) {
@@ -37,7 +47,9 @@ bool sameRows(const Rows& a, const Rows& b) {
                              s.speed == t.speed &&
                              (!s.custom || (s.min == t.min && s.max == t.max && s.step == t.step));
         return x.id == y.id && x.data.input == y.data.input && x.data.style == y.data.style &&
-               x.data.moreStyles == y.data.moreStyles && x.data.visible == y.data.visible && sliders;
+               x.data.moreStyles == y.data.moreStyles && x.data.visible == y.data.visible &&
+               x.data.inFolder == y.data.inFolder && x.data.onClick == y.data.onClick &&
+               x.data.interval == y.data.interval && sliders;
     });
 }
 
@@ -51,7 +63,7 @@ void History::reset(State now) {
 
 bool History::record(State now, std::uint64_t gesture) {
     const bool moved = sameRows(now.rows, present().rows);
-    if (moved && sameView(now.view, present().view)) return false;
+    if (moved && sameViews(now, present())) return false;
     ++revision_;
     const bool together = at_ > 0 && gesture == gesture_ && moved == moved_;
     const auto next = states_.begin() + std::ptrdiff_t(at_) + 1;
@@ -61,9 +73,9 @@ bool History::record(State now, std::uint64_t gesture) {
         const auto change = std::find_if(next, states_.end(), [&](const State& s) {
             return !sameRows(s.rows, now.rows);
         });
-        const View before = std::prev(change)->view;
-        for (auto s = change; s != states_.end() && sameView(s->view, before); ++s)
-            s->view = now.view;
+        const State before{{}, std::prev(change)->view, std::prev(change)->space};
+        for (auto s = change; s != states_.end() && sameViews(*s, before); ++s)
+            s->view = now.view, s->space = now.space;
         states_.erase(next, change);
     } else {
         states_.erase(next, states_.end());
@@ -77,7 +89,7 @@ bool History::record(State now, std::uint64_t gesture) {
     if (together) {
         // Back where it started: not a step after all.
         const State& start = states_[at_ - 1];
-        if (sameRows(now.rows, start.rows) && sameView(now.view, start.view)) {
+        if (sameRows(now.rows, start.rows) && sameViews(now, start)) {
             states_.erase(states_.begin() + std::ptrdiff_t(at_));
             --at_;
             gesture_ = 0;
@@ -111,6 +123,13 @@ void History::amendView(const View& after) {
     const View before = present().view;
     for (State& state : states_)
         if (sameView(state.view, before)) state.view = after;
+}
+
+void History::amendView(const SpaceView& after) {
+    ++revision_;
+    const SpaceView before = present().space;
+    for (State& state : states_)
+        if (sameView(state.space, before)) state.space = after;
 }
 
 const History::State* History::nearby(int steps) const {

@@ -30,7 +30,7 @@ std::string App::unusedName(char letter) const {
         const std::string name = std::string(1, letter) + "_" + std::to_string(i);
         const bool used = std::any_of(rows_.begin(), rows_.end(), [&](const Row& r) {
             const auto& columns = r.input.columns;
-            return r.analysis.name == name ||
+            return r.analysis.name == name || definedName(r.input.text) == name ||
                    std::any_of(columns.begin(), columns.end(),
                                [&](const Column& c) { return columnName(c.header) == name; });
         });

@@ -397,7 +397,8 @@ void addParts(const PlottedCurve& c, const Geometry& frame, std::vector<Part>& o
     // How well positions are known decides how small a step can be.
     const double size = std::max(std::fabs(frame.originX / frame.unitsX), std::fabs(frame.originY / frame.unitsY));
     std::size_t first = 0;
-    for (std::size_t i = 0; i < g.ends.size(); ++i) {
+    // Polygons, which come last, have none.
+    for (std::size_t i = 0; i < std::min(g.ends.size(), curve.boundaries.size() + curve.parametric.size()); ++i) {
         Part p;
         if (i < curve.boundaries.size()) p.boundary = &curve.boundaries[i];
         else p.parametric = &curve.parametric[i - curve.boundaries.size()];

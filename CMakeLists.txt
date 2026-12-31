@@ -45,7 +45,7 @@ FetchContent_Declare(imgui
 FetchContent_MakeAvailable(imgui)
 
 # Math core: no GUI dependencies.
-add_library(desmic_core STATIC src/program.cpp src/parser.cpp src/compiler.cpp src/integrals.cpp src/writer.cpp src/regression.cpp src/formula.cpp src/formula_edit.cpp src/expression.cpp src/document.cpp src/history.cpp src/parallel.cpp src/ranges.cpp src/plot.cpp src/trace.cpp src/packed.cpp src/plot_cache.cpp src/intersections.cpp src/plotter.cpp)
+add_library(desmic_core STATIC src/program.cpp src/statistics.cpp src/parser.cpp src/catalog.cpp src/compiler.cpp src/objects.cpp src/complex.cpp src/integrals.cpp src/writer.cpp src/regression.cpp src/formula.cpp src/formula_edit.cpp src/expression.cpp src/document.cpp src/history.cpp src/parallel.cpp src/ranges.cpp src/plot.cpp src/surface.cpp src/camera.cpp src/trace.cpp src/packed.cpp src/plot_cache.cpp src/intersections.cpp src/plotter.cpp)
 target_include_directories(desmic_core PUBLIC src)
 target_link_libraries(desmic_core PUBLIC Threads::Threads)
 
@@ -69,7 +69,7 @@ add_custom_command(OUTPUT ${FONT_HEADER}
   COMMAND embed_font ${imgui_SOURCE_DIR}/misc/fonts/Roboto-Medium.ttf roboto > ${FONT_HEADER}
   DEPENDS embed_font VERBATIM)
 
-add_executable(desmic WIN32 src/main.cpp src/panel.cpp src/table.cpp src/formula_input.cpp src/settings.cpp src/graph.cpp src/files.cpp src/curve_renderer.cpp ${FONT_HEADER})
+add_executable(desmic WIN32 src/main.cpp src/panel.cpp src/table.cpp src/formula_input.cpp src/function_menu.cpp src/settings.cpp src/graph.cpp src/files.cpp src/space.cpp src/gl.cpp src/curve_renderer.cpp src/scene_renderer.cpp ${FONT_HEADER})
 target_include_directories(desmic PRIVATE ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(desmic PRIVATE desmic_core imgui)
 

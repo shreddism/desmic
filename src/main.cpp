@@ -8,12 +8,15 @@
 #include <imgui_internal.h> // for InputEventsQueue
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "app.h"
+#include "gl.h"
+#include "scene_renderer.h"
 #include "roboto_font.h"
 
 using namespace desmic;
@@ -174,7 +177,8 @@ int run(int argc, char** argv) {
     ImGui_ImplSDL3_InitForOpenGL(window, context);
     ImGui_ImplOpenGL3_Init("#version 330 core");
     CurveRenderer renderer;
-    if (!renderer.init()) return fatal("Couldn't set up the curve renderer.");
+    SceneRenderer scene;
+    if (!gl.load() || !renderer.init() || !scene.init()) return fatal("Couldn't set up the curve renderer.");
 
     {
         const Uint32 wakeEvent = SDL_RegisterEvents(1);
@@ -184,7 +188,7 @@ int run(int argc, char** argv) {
             SDL_PushEvent(&e);
         };
         Plotter plotter(wake);
-        App app(plotter, renderer, window, wake);
+        App app(plotter, renderer, scene, window, wake);
         if (expressions.size() == 1 && expressions[0].ends_with(".desmic"))
             app.startWithFile(expressions[0]);
         else if (!expressions.empty() || !screenshot.empty()) app.startWithExpressions(expressions);
@@ -211,9 +215,16 @@ int run(int argc, char** argv) {
             if (framesLeft > 0 && screenshot.empty()) pacer.wait();
             if (holdInput > 0) have = false;
             else if (framesLeft > 0) have = SDL_PollEvent(&e);
-            else if (ImGui::GetIO().WantTextInput) have = SDL_WaitEventTimeout(&e, 400); // caret
-            else if (app.wantsLaterFrame()) have = SDL_WaitEventTimeout(&e, 500);
-            else have = SDL_WaitEvent(&e);
+            else {
+                int wait = ImGui::GetIO().WantTextInput ? 400 // caret
+                           : app.wantsLaterFrame()      ? 500
+                                                        : -1;
+                if (const double action = app.nextActionIn(); action >= 0) {
+                    const int until = int(std::ceil(action * 1000));
+                    wait = wait < 0 ? until : std::min(wait, until);
+                }
+                have = wait < 0 ? SDL_WaitEvent(&e) : SDL_WaitEventTimeout(&e, wait);
+            }
             for (; have; have = SDL_PollEvent(&e)) {
                 updateMousePosition(e);
                 ImGui_ImplSDL3_ProcessEvent(&e);
@@ -250,7 +261,7 @@ int run(int argc, char** argv) {
             if (app.animating() || inputLeft) framesLeft = std::max(framesLeft, 1);
             ImGui::Render();
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-            if (renderer.unfinished()) framesLeft = std::max(framesLeft, 1);
+            if (renderer.unfinished() || scene.unfinished()) framesLeft = std::max(framesLeft, 1);
             if (!screenshot.empty() && framesLeft == 0 && plotter.idle()) {
                 // Results may have arrived after this frame was built; draw once more.
                 static bool settled = false;
@@ -269,6 +280,7 @@ int run(int argc, char** argv) {
     }
 
     renderer.shutdown();
+    scene.shutdown();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();

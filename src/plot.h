@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <numbers>
 #include <optional>
 #include <utility>
@@ -22,6 +23,10 @@ struct View {
     double unitsX = 0.02, unitsY = 0.02; // per pixel along each axis
     double width = 1, height = 1; // pixels
     bool logX = false, logY = false;
+    // In 3D, it's a cube of kSpacePixels in each direction, and this is its third one. It can be looked
+    // at from anywhere, so that isn't part of it (camera.h).
+    bool space = false;
+    double cz = 0, unitsZ = 1;
     bool operator==(const View&) const = default;
 
     // World units per pixel, at that position on an axis.
@@ -46,11 +51,38 @@ struct Vertex {
     float x, y;
 };
 
+// How finely surfaces are plotted: on most screens, a pixel is about as large as this.
+inline constexpr double kSpacePixels = 800;
+
+// What 3D graphs consist of, in the same kind of pixels, from the center of the cube.
+struct Mesh {
+    struct Vertex {
+        float x, y, z;
+        std::int16_t nx, ny, nz; // direction the surface faces, or the opposite, times 32767
+        std::int16_t isFill = 0; // of a region or solid, which has an opacity of its own
+    };
+    struct Line {
+        float ax, ay, az, bx, by, bz;
+        float start = 0, kind = 0; // as in Segment
+    };
+    struct Extent {
+        float low[3], high[3];
+    };
+    std::vector<Vertex> vertices;
+    std::vector<std::uint32_t> triangles; // three vertices each
+    std::vector<Line> lines;
+    std::vector<Extent> extents; // of each kTogether triangles
+    static constexpr std::size_t kTogether = 128;
+};
+
 // Vertices are pixels (y up) relative to a double-precision origin, so they
 // stay exact at deep zoom and can be redrawn under a different view.
 struct Geometry {
     double originX = 0, originY = 0, unitsX = 1, unitsY = 1;
     bool logX = false, logY = false;
+    bool space = false; // then all that's in here is `mesh`
+    double originZ = 0, unitsZ = 1;
+    Mesh mesh;
     std::vector<Segment> segments;
     std::vector<std::pair<double, double>> parameters; // parametric: t at a and b per segment
     // Where the segments of each line end: first those of the boundaries, then parametric ones.
@@ -82,6 +114,9 @@ inline constexpr int kMaxDetail = 4;
 Geometry plot(const Curve& curve, const View& view, double detail = 1);
 // Whether what was plotted for one view is enough to show another.
 bool covers(const View& plotted, const View& view);
+
+// Triangles for what a closed line of points goes around.
+void fillPolygon(const std::vector<std::pair<double, double>>& points, std::vector<Vertex>& out);
 
 // Fills in how far each segment is along its run of connected ones, within a line.
 void measureRuns(Geometry& geometry);

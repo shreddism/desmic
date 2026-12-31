@@ -1,4 +1,5 @@
 #include "program.h"
+#include "statistics.h"
 #include "vector_math.h"
 
 #include <algorithm>
@@ -185,6 +186,7 @@ DESMIC_INLINE double evaluate(Op op, double a, double b, double c, double imm) {
     case Op::MeanPow: return meanPower(a, b, imm, Op::Pow);
     case Op::MeanPowOdd: return meanPower(a, b, imm, Op::PowOdd);
     case Op::MeanPowEven: return meanPower(a, b, imm, Op::PowEven);
+    case Op::Statistic: return statistic(Statistic(int(imm)), a, b, c);
     case Op::Sum:
     case Op::Product:
     case Op::Integral: break;

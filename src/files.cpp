@@ -4,6 +4,7 @@
 #include <imgui_stdlib.h>
 
 #include <algorithm>
+#include <random>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -81,8 +82,9 @@ std::string withExtension(const std::string& path) {
 
 } // namespace
 
-App::App(Plotter& plotter, CurveRenderer& renderer, SDL_Window* window, std::function<void()> wake)
-    : plotter_(plotter), renderer_(renderer), window_(window) {
+App::App(Plotter& plotter, CurveRenderer& renderer, SceneRenderer& scene, SDL_Window* window,
+         std::function<void()> wake)
+    : plotter_(plotter), renderer_(renderer), scene_(scene), window_(window) {
     std::lock_guard lock(dialogMutex);
     dialogWake = std::move(wake);
     loadPreferences();
@@ -95,9 +97,13 @@ Document App::document(bool complete) const {
     Document d;
     d.rows.assign(rows_.begin(), rows_.begin() + std::ptrdiff_t(writtenRows()));
     d.settings = settings_;
+    // Without anything random, it doesn't matter.
+    if (std::none_of(rows_.begin(), rows_.end(), [](const Row& r) { return r.analysis.isRandom; }))
+        d.settings.seed = 0;
     if (complete) {
         d.file = path_;
         if (!reset_) d.view = Document::View{view_.cx, view_.cy, view_.unitsX, view_.unitsY};
+        if (settings_.space || !(space_ == SpaceView{})) d.spaceView = space_;
     }
     return d;
 }
@@ -115,10 +121,18 @@ void App::load(const Document& d) {
     keepBlankLine();
     selected_ = -1;
     settings_ = d.settings;
+    if (settings_.seed == 0 && std::none_of(d.rows.begin(), d.rows.end(), [](const RowData& r) {
+            return r.input.text.find("random") != std::string::npos ||
+                   r.input.text.find("shuffle") != std::string::npos;
+        }))
+        settings_.seed = std::random_device{}(); // not the same numbers in every new graph
     view_.logX = settings_.x.isLog;
     view_.logY = settings_.y.isLog;
     reset_ = !d.view;
     if (d.view) setView(*d.view);
+    space_ = d.spaceView.value_or(SpaceView{});
+    View& v = space_.view;
+    v.unitsX = clampUnits(v.unitsX, v.cx), v.unitsY = clampUnits(v.unitsY, v.cy), v.unitsZ = clampUnits(v.unitsZ, v.cz);
     drag_ = Drag::None;
     focus_ = int(rows_.size()) - 1;
     changed_ = true;
@@ -208,11 +222,14 @@ void App::request(Action action, const std::string& path) {
 void App::perform(Action action) {
     switch (action) {
     case Action::None: break;
-    case Action::New:
-        load({});
+    case Action::New: {
+        Document blank;
+        blank.settings.space = settings_.space;
+        load(blank);
         path_.clear();
         markSaved();
         break;
+    }
     case Action::OpenDialog: showFileDialog(false); break;
     case Action::OpenPath: openFile(pendingPath_); break;
     case Action::Quit:
@@ -350,6 +367,8 @@ void App::drawFileMenu() {
     drawUndoButton(false);
     ImGui::SameLine();
     drawUndoButton(true);
+    ImGui::SameLine();
+    drawFunctionMenu();
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("%s", title_.substr(0, title_.rfind(" - ")).c_str());

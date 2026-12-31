@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "ranges.h"
+#include "statistics.h"
 
 namespace desmic {
 namespace {
@@ -23,7 +24,8 @@ constexpr std::size_t kMaxNodes = 400000, kMaxItems = 10000;
 int Compiler::number(Val v) {
     if (v.isList()) failType("This needs a number, not a list");
     if (v.isPoint()) failType("This needs a number, not a point");
-    return v.x;
+    if (v.isObject()) failType("This needs a number");
+    return v.isComplex() ? realOf(v) : v.x;
 }
 
 void Compiler::forbidCoordinates(std::string message) {
@@ -36,7 +38,11 @@ bool Compiler::isConstant(Val v) const {
         const auto& list = lists_[v.list];
         return std::all_of(list.begin(), list.end(), [&](Val i) { return isConstant(i); });
     }
-    return isConstant(v.x) && (!v.isPoint() || isConstant(v.y));
+    if (v.isObject()) {
+        const auto& parts = objects_[v.object].parts;
+        return std::all_of(parts.begin(), parts.end(), [&](Val i) { return isConstant(i); });
+    }
+    return isConstant(v.x) && (v.y < 0 || isConstant(v.y)) && (v.z < 0 || isConstant(v.z));
 }
 
 Compiler::Val Compiler::makeList(const std::vector<Val>& items) {
@@ -44,8 +50,13 @@ Compiler::Val Compiler::makeList(const std::vector<Val>& items) {
     for (const Val& v : items) {
         if (v.isList()) failType("Lists can't contain lists");
         if (v.isPoint() != items[0].isPoint()) failType("Can't mix points and numbers in a list");
+        if (v.isSpatial() != items[0].isSpatial())
+            failType("Can't mix points with two and three coordinates in a list");
+        if (v.isObject() != items[0].isObject() ||
+            (v.isObject() && object(v).kind != object(items[0]).kind))
+            failType("Can't mix different kinds of things in a list");
         if (maybeLists_.empty()) continue;
-        for (int part : {v.x, v.y})
+        for (int part : {v.x, v.y, v.z})
             if (part >= 0)
                 for (int i : nodesFor(part, true))
                     if (maybeLists_.contains(i)) fail("This depends on what's in a list");
@@ -75,6 +86,15 @@ int Compiler::both(int a, int b) {
     if (isConstant(b)) return constantValue(b) != 0 ? a : b;
     return add(Op::Min, a, b);
 }
+std::vector<Compiler::Bound> Compiler::boundsOf(int condition) {
+    const Value v = nodes_[condition];
+    if (v.op == Op::Less || v.op == Op::LessEqual) return {{v.a, v.b, always()}};
+    if (v.op != Op::Min) return {};
+    std::vector<Bound> all;
+    for (const auto& [part, other] : {std::pair(v.a, v.b), {v.b, v.a}})
+        for (const Bound& b : boundsOf(part)) all.push_back({b.a, b.b, both(b.rest, other)});
+    return all;
+}
 int Compiler::either(int a, int b) {
     if (isConstant(a)) return constantValue(a) != 0 ? a : b;
     if (isConstant(b)) return constantValue(b) != 0 ? b : a;
@@ -85,9 +105,25 @@ int Compiler::select(int condition, int a, int b) {
     return a == b ? a : add(Op::Select, condition, a, 0, b);
 }
 Compiler::Val Compiler::select(int condition, Val a, Val b) {
+    if (a.isObject() || b.isObject()) {
+        if (!isConstant(condition)) fail("This condition can't depend on x or y");
+        return constantValue(condition) != 0 ? a : b;
+    }
     if (a.isPoint() != b.isPoint()) failType("Can't mix points and numbers in one {...}");
+    if (a.isSpatial() != b.isSpatial())
+        failType("Can't mix points with two and three coordinates in one {...}");
+    if (a.isComplex() || b.isComplex()) {
+        const int zero = constant(0);
+        const Val v = complexVal(select(condition, a.x, b.x),
+                                 select(condition, a.y < 0 ? zero : a.y, b.y < 0 ? zero : b.y),
+                                 std::max(a.field, b.field));
+        const auto realA = knownReal(a), realB = knownReal(b);
+        if (realA && realB) remember(v, select(condition, *realA, *realB));
+        return v;
+    }
     if (!a.isPoint()) return select(condition, a.x, b.x);
-    return {select(condition, a.x, b.x), select(condition, a.y, b.y)};
+    const int x = select(condition, a.x, b.x), y = select(condition, a.y, b.y);
+    return {x, y, a.isSpatial() ? select(condition, a.z, b.z) : -1};
 }
 
 // ---------------------------------------------------------------- names
@@ -136,8 +172,10 @@ int& Compiler::placeOf(const Value& v) {
 }
 
 int Compiler::add(Op op, int a, int b, double imm, int c) {
-    if (!isInput(op) && !isLoop(op) && isConstant(a) && (b < 0 || isConstant(b)) && c < 0) {
-        const double v = applyOp(op, constantValue(a), b < 0 ? 0 : constantValue(b), 0, imm);
+    if (!isInput(op) && !isLoop(op) && isConstant(a) && (b < 0 || isConstant(b)) &&
+        (c < 0 || (op == Op::Statistic && isConstant(c)))) {
+        const double v = applyOp(op, constantValue(a), b < 0 ? 0 : constantValue(b),
+                                 c < 0 ? 0 : constantValue(c), imm);
         // To write it out again, 1/3 and sqrt(2) are better than their decimals.
         const bool plain = v == std::floor(v) && !(std::fabs(v) > 1e15 && std::isfinite(v));
         if (keep_ == Keep::Nothing || plain || std::isnan(v)) return constant(v);
@@ -367,6 +405,7 @@ int Compiler::derivative(int of, int parameter) {
                             add(Op::Exp, add(Op::Neg, square(a)))), da);
             break;
         case Op::Digamma: fail("Can't differentiate a factorial twice");
+        case Op::Statistic: d = statisticDerivative(i, da, db, derived(v.c)); break;
         case Op::Gcd:
         case Op::Lcm:
         case Op::Choose:
@@ -388,11 +427,29 @@ bool givesAngle(Op op) {
 
 } // namespace
 
+int Compiler::dot(Val a, Val b) {
+    if (a.isSpatial() != b.isSpatial()) failType("Can't combine points with two and three coordinates");
+    const int x = add(Op::Mul, a.x, b.x), y = add(Op::Mul, a.y, b.y);
+    const int flat = add(Op::Add, x, y);
+    return a.isSpatial() ? add(Op::Add, flat, add(Op::Mul, a.z, b.z)) : flat;
+}
+
+Compiler::Val Compiler::cross(Val a, Val b) {
+    if (!a.isPoint() && !b.isPoint()) return operation(Op::Mul, a, b); // × is also for numbers
+    if (!a.isPoint() || !b.isPoint()) failType("× needs two points, or two numbers");
+    if (!a.isSpatial() || !b.isSpatial()) failType("The cross product needs points with three coordinates");
+    auto part = [&](int p, int q, int r, int s) {
+        const int first = add(Op::Mul, p, s);
+        return add(Op::Sub, first, add(Op::Mul, q, r));
+    };
+    const int x = part(a.y, a.z, b.y, b.z), y = part(a.z, a.x, b.z, b.x);
+    return {x, y, part(a.x, a.y, b.x, b.y)};
+}
+
 // Points add up, and scale by numbers; |P| is the distance from the origin.
 Compiler::Val Compiler::pointOperation(Op op, Val a) {
-    if (op == Op::Neg) return {add(op, a.x), add(op, a.y)};
-    if (op == Op::Abs)
-        return add(Op::Sqrt, add(Op::Add, add(Op::Mul, a.x, a.x), add(Op::Mul, a.y, a.y)));
+    if (op == Op::Neg) return eachCoordinate(a, [&](int v) { return add(op, v); });
+    if (op == Op::Abs) return add(Op::Sqrt, dot(a, a));
     return number(a); // reports the error
 }
 
@@ -401,30 +458,44 @@ Compiler::Val Compiler::pointOperation(Op op, Val a, Val b) {
         if (!a.isPoint() || !b.isPoint())
             failType(op == Op::Add ? "Can't add a point and a number"
                                    : "Can't subtract a point and a number");
-        return {add(op, a.x, b.x), add(op, a.y, b.y)};
+        if (a.isSpatial() != b.isSpatial())
+            failType("Can't combine points with two and three coordinates");
+        const int x = add(op, a.x, b.x), y = add(op, a.y, b.y);
+        return {x, y, a.isSpatial() ? add(op, a.z, b.z) : -1};
     }
     if (op == Op::Mul) {
-        if (a.isPoint() && b.isPoint()) failType("Can't multiply two points");
+        if (a.isPoint() && b.isPoint()) {
+            if (!space_) failType("Can't multiply two points");
+            return dot(a, b);
+        }
         if (!a.isPoint()) std::swap(a, b);
-        return {add(op, a.x, b.x), add(op, a.y, b.x)};
+        const int by = number(b);
+        return eachCoordinate(a, [&](int v) { return add(op, v, by); });
     }
     if (op == Op::Div) {
         if (b.isPoint()) failType("Can't divide by a point");
-        return {add(op, a.x, b.x), add(op, a.y, b.x)};
+        const int by = number(b);
+        return eachCoordinate(a, [&](int v) { return add(op, v, by); });
     }
     return number(a.isPoint() ? a : b); // reports the error
 }
 
 Compiler::Val Compiler::operation(Op op, Val a, std::optional<Val> b) {
+    if (holdsObjects(a) || (b && holdsObjects(*b))) failType("Can't calculate with this");
     if (!b) {
         return broadcast({a}, [&](const std::vector<Val>& v) -> Val {
             if (v[0].isPoint()) return pointOperation(op, v[0]);
+            if (v[0].isComplex() || (complex_ && leavesReals(op, v[0], std::nullopt)))
+                return complexOperation(op, v[0], std::nullopt);
+            if (op == Op::Abs && standsForComplex(v[0])) fail("|...| of a complex number can't be written out");
             const int result = add(op, takesAngle(op) ? angle(v[0].x) : v[0].x);
             return degrees_ && givesAngle(op) ? add(Op::Div, result, degree()) : result;
         });
     }
     return broadcast({a, *b}, [&](const std::vector<Val>& v) -> Val {
         if (v[0].isPoint() || v[1].isPoint()) return pointOperation(op, v[0], v[1]);
+        if (v[0].isComplex() || v[1].isComplex() || (complex_ && leavesReals(op, v[0], v[1])))
+            return complexOperation(op, v[0], v[1]);
         const int result = binary(op, v[0].x, v[1].x);
         return degrees_ && givesAngle(op) ? add(Op::Div, result, degree()) : result;
     });
@@ -451,16 +522,23 @@ Compiler::Val Compiler::lower(const Node& n, const Env& env) {
     case Node::Name: return lowerName(n.name, env);
     case Node::Call: return lowerCall(n, env);
     case Node::Tuple:
+        if (n.kids.size() == 3 && !space_)
+            failWithoutSpace("Points with three coordinates need 3D mode, which is in the settings");
         return broadcast(lowerAll(n.kids, env), [&](const std::vector<Val>& v) -> Val {
-            if (v[0].isPoint() || v[1].isPoint()) failType("A point's coordinates must be numbers");
-            return {v[0].x, v[1].x};
+            for (const Val& part : v)
+                if (part.isPoint()) failType("A point's coordinates must be numbers");
+            const int x = number(v[0]), y = number(v[1]);
+            return {x, y, v.size() == 3 ? number(v[2]) : -1};
         });
     case Node::Member:
         return broadcast({lower(*n.kids[0], env)}, [&](const std::vector<Val>& v) -> Val {
+            if (v[0].isObject() || v[0].isComplex()) failType("Only points have ." + n.name);
             for (const std::string& name : locals_) // which can be points
                 if (isSymbol(v[0].x, name)) return symbol(name + "." + n.name, true);
             if (!v[0].isPoint()) failType("Only points have ." + n.name);
-            return n.name == "x" ? v[0].x : v[0].y;
+            if (n.name != "z") return n.name == "x" ? v[0].x : v[0].y;
+            if (!v[0].isSpatial()) failType("Only points with three coordinates have .z");
+            return v[0].z;
         });
     case Node::Comparison: return lowerComparison(n, env);
     case Node::Piecewise: return lowerPiecewise(n, env);
@@ -481,6 +559,7 @@ Compiler::Val Compiler::lower(const Node& n, const Env& env) {
             inner.insert_or_assign(n.names[i], lower(*n.kids[i + 1], env));
         return lower(*n.kids[0], inner);
     }
+    case Node::Assign: return lowerAssign(n, env);
     case Node::Ellipsis: break;
     }
     fail("Can't evaluate this expression");
@@ -496,7 +575,11 @@ Compiler::Val Compiler::lowerComparison(const Node& n, const Env& env) {
     return broadcast(lowerAll(n.kids, env), [&](const std::vector<Val>& v) -> Val {
         int result = always();
         for (std::size_t i = 0; i < n.relations.size(); ++i)
-            result = both(result, compare(n.relations[i], number(v[i]), number(v[i + 1])));
+            if (n.relations[i] == "=" && (v[i].isComplex() || v[i + 1].isComplex()) &&
+                !holdsPoints(v[i]) && !holdsPoints(v[i + 1]) && !v[i].isObject() && !v[i + 1].isObject())
+                result = both(result, complexEqual(v[i], v[i + 1]));
+            else
+                result = both(result, compare(n.relations[i], number(v[i]), number(v[i + 1])));
         return result;
     });
 }
@@ -508,7 +591,7 @@ Compiler::Val Compiler::lowerPiecewise(const Node& n, const Env& env) {
         if (otherwise) result = v.back();
         for (std::size_t i = v.size() - otherwise; i > 0; i -= 2) {
             const Val& value = v[i - 1];
-            if (!result) result = value.isPoint() ? Val(undefined(), undefined()) : undefined();
+            if (!result) result = nothingLike(value);
             result = select(number(v[i - 2]), value, *result);
         }
         return *result;
@@ -528,26 +611,63 @@ Compiler::Val Compiler::lowerName(const std::string& name, const Env& env) {
         usedCoordinates_ = true;
         return name == "x" ? x() : y();
     }
+    if (space_ && name == "z") {
+        if (!forbidden_.empty()) fail(forbidden_);
+        usedCoordinates_ = true;
+        return keep_ == Keep::Nothing ? z() : symbol(name);
+    }
     if (keep_ >= Keep::Constants && isConstantName(name)) return symbol(name);
     if (name == "e") return constant(std::numbers::e);
     if (name == "pi") return constant(std::numbers::pi);
     if (name == "tau") return constant(2 * std::numbers::pi);
     if (name == "infty") return constant(std::numeric_limits<double>::infinity());
+    if (complex_ && name == "i") {
+        checkName();
+        if (keep_ < Keep::Constants) return complexVal(constant(0), constant(1), Val::Complex);
+        const int symbolic = symbol(name);
+        complexSymbols_.insert(symbolic);
+        return symbolic;
+    }
     const auto def = defs_.find(name);
     if (def == defs_.end()) {
         // Such as the t of a curve, or what a regression finds
         if (keep_ != Keep::Nothing) return checkName(), symbol(name);
-        throw Failure{"'" + (name == "theta" ? "θ" : name) + "' isn't defined", name};
+        if (const auto v = spaceCoordinate(name)) return *v;
+        const std::string shown = name == "theta" ? "θ" : name == "rho" ? "ρ" : name == "phi" ? "φ" : name;
+        throw Failure{"'" + shown + "' isn't defined", name};
     }
-    const Val v = expand(name, def->second, {});
+    Val v = expand(name, def->second, {});
+    if (v.field == Val::Maybe && isConstant(v)) v.field = Val::Complex; // has a value of its own
     if (keep_ < (v.isList() ? Keep::Lists : Keep::Variables)) return v;
     checkName();
     // Two lists are combined up to the end of the shorter, even if just one of them is left in
     // what's written.
     if (v.isList() && !symbols_.contains(name) && !symbols_.contains(name + ".x") && ++keptLists_ > 1)
         fail("This depends on what's in a list");
-    if (holdsPoints(v)) return {symbol(name + ".x", v.isList()), symbol(name + ".y", v.isList())};
+    if (holdsPoints(v)) {
+        const int x = symbol(name + ".x", v.isList()), y = symbol(name + ".y", v.isList());
+        const bool spatial = length(v) > 0 && item(v, 0).isSpatial();
+        return {x, y, spatial ? symbol(name + ".z", v.isList()) : -1};
+    }
+    if (standsForComplex(v)) complexSymbols_.insert(symbol(name, v.isList()));
     return symbol(name, v.isList());
+}
+
+// Cylindrical and spherical coordinates. φ is the angle from the z axis.
+std::optional<int> Compiler::spaceCoordinate(const std::string& name) {
+    if (!space_ || !forbidden_.empty()) return std::nullopt;
+    if (name != "r" && name != "theta" && name != "rho" && name != "phi") return std::nullopt;
+    usedCoordinates_ = true;
+    auto inUnit = [&](int radians) { return degrees_ ? add(Op::Div, radians, degree()) : radians; };
+    if (name == "theta") { // from 0 to 2 pi
+        const int angle = add(Op::Atan2, y(), x());
+        const int turn = add(Op::Add, angle, constant(2 * std::numbers::pi));
+        return inUnit(select(add(Op::Less, angle, constant(0)), turn, angle));
+    }
+    const Val flat{x(), y()};
+    if (name == "rho") return add(Op::Sqrt, dot({x(), y(), z()}, {x(), y(), z()}));
+    const int r = add(Op::Sqrt, dot(flat, flat));
+    return name == "r" ? r : inUnit(add(Op::Atan2, r, z()));
 }
 
 Compiler::Val Compiler::lowerCall(const Node& n, const Env& env) {
@@ -558,6 +678,16 @@ Compiler::Val Compiler::lowerCall(const Node& n, const Env& env) {
     if (n.count == 0) return expand(n.name, def, args);
     if (args.size() != 1) fail("' only works for functions of one variable");
     const auto key = std::pair(&def, n.count);
+    if (holdsComplex(args[0])) {
+        auto known = complexDerived_.find(key);
+        if (known == complexDerived_.end()) {
+            const int p = parameter(), q = parameter();
+            const Val of = expand(n.name, def, {complexVal(p, q, Val::Complex)});
+            const ComplexDerived derived{p, q, complexDerivatives(of, p, q, n.count)};
+            known = complexDerived_.emplace(key, derived).first;
+        }
+        return substitute(known->second.value, known->second.p, known->second.q, args[0]);
+    }
     auto known = derived_.find(key);
     if (known == derived_.end()) {
         const int p = parameter();
@@ -573,22 +703,35 @@ Compiler::Val Compiler::expand(const std::string& name, const Definition& def,
     const auto key = std::pair(&def, args);
     if (const auto it = expanded_.find(key); it != expanded_.end()) return it->second;
     if (!def.error.empty()) fail("'" + name + "' has an error");
-    if (def.body.size() != 1) fail("'" + name + "' isn't a single value");
     if (!active_.insert(&def).second) fail("'" + name + "' is defined in terms of itself");
     Env env;
     for (std::size_t i = 0; i < args.size(); ++i) env.insert_or_assign(def.params[i], args[i]);
-    const Val result = lower(*def.body[0], env);
+    // Something random in a variable is the same wherever it's used, but not in a function.
+    const bool isVariable = args.empty();
+    const std::uint64_t drawn = isVariable ? std::exchange(drawn_, 0) : drawn_;
+    const PlaceScope place(*this, isVariable ? seed_ : mixed(place_, drawn), name);
+    std::vector<Val> values = lowerAll(def.body, env);
+    if (values.size() != 1 && !std::all_of(values.begin(), values.end(), [&](Val v) { return isAction(v); }))
+        fail("'" + name + "' isn't a single value");
+    const Val result = values.size() == 1 ? values[0] : joinActions(values);
     active_.erase(&def);
-    expanded_.emplace(key, result);
+    if (isVariable || drawn_ == drawn) expanded_.emplace(key, result);
+    if (isVariable) drawn_ = drawn;
     return result;
 }
 
 Compiler::Val Compiler::lowerDerivative(const Node& n, const Env& env) {
+    const Val at = lowerName(n.name, env);
     const int p = parameter();
     Env inner = env;
+    if (holdsComplex(at)) {
+        const int q = parameter();
+        inner.insert_or_assign(n.name, complexVal(p, q, Val::Complex));
+        return substitute(complexDerivatives(lower(*n.kids[0], inner), p, q, n.count), p, q, at);
+    }
     inner.insert_or_assign(n.name, p);
     const Val value = lower(*n.kids[0], inner);
-    return substitute(derivatives(value, p, n.count), p, lowerName(n.name, env));
+    return substitute(derivatives(value, p, n.count), p, at);
 }
 
 Compiler::Val Compiler::derivatives(Val of, int p, int count) {
@@ -597,7 +740,13 @@ Compiler::Val Compiler::derivatives(Val of, int p, int count) {
             for (int i = 0; i < count; ++i) node = derivative(node, p);
             return node;
         };
-        if (v[0].isPoint()) return {derived(v[0].x), derived(v[0].y)};
+        if (v[0].isObject()) failType("This has no derivative");
+        if (v[0].isPoint()) return eachCoordinate(v[0], derived);
+        if (v[0].isComplex()) {
+            const Val d = complexVal(derived(v[0].x), derived(v[0].y), v[0].field);
+            if (const auto real = knownReal(v[0])) remember(d, derived(*real));
+            return d;
+        }
         return derived(v[0].x);
     });
 }
@@ -605,7 +754,13 @@ Compiler::Val Compiler::derivatives(Val of, int p, int count) {
 Compiler::Val Compiler::substitute(Val in, int p, Val value) {
     return broadcast({in, value}, [&](const std::vector<Val>& v) -> Val {
         const int by = number(v[1]);
-        if (v[0].isPoint()) return {substitute(v[0].x, p, by), substitute(v[0].y, p, by)};
+        if (v[0].isObject()) failType("This has no derivative");
+        if (v[0].isPoint()) return eachCoordinate(v[0], [&](int node) { return substitute(node, p, by); });
+        if (v[0].isComplex()) {
+            const Val s = complexVal(substitute(v[0].x, p, by), substitute(v[0].y, p, by), v[0].field);
+            if (const auto real = knownReal(v[0])) remember(s, substitute(*real, p, by));
+            return s;
+        }
         return substitute(v[0].x, p, by);
     });
 }
@@ -613,26 +768,34 @@ Compiler::Val Compiler::substitute(Val in, int p, Val value) {
 Compiler::Val Compiler::lowerLoop(const Node& n, const Env& env) {
     const int from = number(lower(*n.kids[0], env)), to = number(lower(*n.kids[1], env));
     Env inner = env;
-    if (keep_ < Keep::Loops && n.op != Op::Integral && isConstant(from) && isConstant(to)) {
-        // Writing out short ones is faster, and works for points too.
-        const double first = constantValue(from), count = constantValue(to) - first + 1;
-        if (count >= 1 && count < 41) {
-            std::optional<Val> result;
-            for (double i = 0; i < std::floor(count + 1e-9); ++i) {
-                inner.insert_or_assign(n.name, constant(first + i));
-                const Val term = lower(*n.kids[2], inner);
-                result = result ? operation(n.op == Op::Sum ? Op::Add : Op::Mul, *result, term)
-                                : term;
-            }
-            return *result;
+    const bool hasTerms = n.op != Op::Integral && isConstant(from) && isConstant(to);
+    const double first = hasTerms ? constantValue(from) : 0;
+    const double count = hasTerms ? constantValue(to) - first + 1 : 0;
+    auto writtenOut = [&] {
+        std::optional<Val> result;
+        for (double i = 0; i < std::floor(count + 1e-9); ++i) {
+            const PlaceScope place(*this, place_, std::uint64_t(i) + 1);
+            inner.insert_or_assign(n.name, constant(first + i));
+            const Val term = lower(*n.kids[2], inner);
+            result = result ? operation(n.op == Op::Sum ? Op::Add : Op::Mul, *result, term) : term;
         }
-    }
+        return *result;
+    };
+    // For short ones, that's faster, and works for points too.
+    if (keep_ < Keep::Loops && count >= 1 && count < 41) return writtenOut();
     const int p = parameter();
     if (keep_ != Keep::Nothing) loopNames_.emplace(p, n.name);
     inner.insert_or_assign(n.name, p);
-    return broadcast({lower(*n.kids[2], inner)}, [&](const std::vector<Val>& v) -> Val {
+    const std::uint64_t drawn = drawn_;
+    const Val body = lower(*n.kids[2], inner);
+    if (drawn_ != drawn && count >= 1) { // each term needs its own random numbers
+        if (count > 1000) fail("With random numbers, this can have at most 1000 terms");
+        return writtenOut();
+    }
+    return broadcast({body}, [&](const std::vector<Val>& v) -> Val {
         if (v[0].isPoint() && n.op != Op::Product)
-            return {loop(n.op, from, to, v[0].x, p), loop(n.op, from, to, v[0].y, p)};
+            return eachCoordinate(v[0], [&](int body) { return loop(n.op, from, to, body, p); });
+        if (v[0].isComplex()) return complexLoop(n.op, from, to, v[0], p);
         return loop(n.op, from, to, number(v[0]), p);
     });
 }
@@ -689,6 +852,7 @@ Compiler::Val Compiler::lowerComprehension(const Node& n, const Env& env) {
     std::vector<Val> items;
     Env inner = env;
     for (std::size_t k = 0; k < total; ++k) {
+        const PlaceScope place(*this, place_, k + 1);
         // The first variable changes fastest.
         std::size_t rest = k;
         for (std::size_t i = 0; i < sources.size(); ++i) {
@@ -702,10 +866,12 @@ Compiler::Val Compiler::lowerComprehension(const Node& n, const Env& env) {
 
 Compiler::Val Compiler::lowerIndex(const Node& n, const Env& env) {
     const Val list = lower(*n.kids[0], env);
+    // i[1, 2] can only mean a product.
+    if (list.isComplex() && n.kids[0]->type == Node::Name && n.kids[0]->name == "i")
+        return operation(Op::Mul, list, lower(*n.kids[1], env));
     if (!list.isList()) failType("Only lists can be indexed with [ ]");
     const std::size_t size = length(list);
-    const Val nothing =
-        holdsPoints(list) ? Val(undefined(), undefined()) : Val(undefined());
+    const Val nothing = size > 0 ? nothingLike(item(list, 0)) : Val(undefined());
     const Node& by = *n.kids[1];
     std::vector<Val> items;
 
@@ -735,6 +901,7 @@ Compiler::Val Compiler::lowerIndex(const Node& n, const Env& env) {
             const double k = std::floor(constantValue(at) + 1e-9);
             return k >= 1 && k <= double(size) ? item(list, std::size_t(k) - 1) : nothing;
         }
+        if (holdsObjects(list)) fail("This index can't depend on x or y");
         if (keep_ > Keep::Constants) fail("This depends on what's in a list");
         const int whole = add(Op::Floor, at);
         Val result = nothing;
@@ -744,7 +911,7 @@ Compiler::Val Compiler::lowerIndex(const Node& n, const Env& env) {
     });
 }
 
-std::vector<double> Compiler::constants(Val list, const std::string& what) const {
+std::vector<double> Compiler::constants(Val list, const std::string& what) {
     std::vector<double> values;
     for (const Val& i : items(list)) {
         const int v = number(i);
@@ -755,8 +922,12 @@ std::vector<double> Compiler::constants(Val list, const std::string& what) const
 }
 
 Compiler::Val Compiler::lowerListFunction(const Node& n, const Env& env) {
-    const std::string& name = n.name;
     std::vector<Val> args = lowerAll(n.kids, env);
+    if (const auto result = specialFunction(n, args)) return *result;
+    return listFunction(n.name, std::move(args));
+}
+
+Compiler::Val Compiler::listFunction(const std::string& name, std::vector<Val> args) {
     auto wants = [&](std::size_t count) { checkCount(name, args.size(), count); };
 
     if (name == "join") {
@@ -779,6 +950,8 @@ Compiler::Val Compiler::lowerListFunction(const Node& n, const Env& env) {
         return makeList(repeated);
     }
 
+    if (std::any_of(args.begin(), args.end(), [&](Val v) { return holdsObjects(v); }))
+        failType("'" + name + "' needs a list of numbers");
     const bool pairs = name == "cov" || name == "covp" || name == "corr";
     // mean(1, 2, 3) works like mean([1, 2, 3]).
     if (!args[0].isList() && !pairs && name != "sort" && name != "quantile") args = {makeList(args)};
@@ -799,12 +972,18 @@ Compiler::Val Compiler::lowerListFunction(const Node& n, const Env& env) {
 
     if (name == "sort") {
         if (args.size() > 2) wants(2);
-        const auto keys = constants(args.back(), name);
+        // Complex numbers go by their real part first.
+        std::vector<std::pair<double, double>> keys;
+        for (const Val& v : items(args.back())) {
+            const Val key = v.isComplex() ? v : Val(number(v));
+            if (!isConstant(key)) fail("'sort' can't depend on x or y");
+            keys.emplace_back(constantValue(key.x), key.isComplex() ? constantValue(key.y) : 0);
+        }
         std::vector<std::size_t> order(std::min(size, keys.size()));
         std::iota(order.begin(), order.end(), 0);
         // Undefined values go last, so that the order is consistent.
         std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-            return std::isnan(keys[b]) ? !std::isnan(keys[a]) : keys[a] < keys[b];
+            return std::isnan(keys[b].first) ? !std::isnan(keys[a].first) : keys[a] < keys[b];
         });
         std::vector<Val> sorted;
         for (std::size_t i : order) sorted.push_back(item(list, i));

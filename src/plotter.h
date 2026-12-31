@@ -29,6 +29,8 @@ struct PlottedLines {
     std::vector<bool> visible;
     bool degrees = false, simplify = true;
     int detail = 1;
+    std::uint64_t seed = 0; // for random numbers
+    bool complex = false, space = false;
     bool operator==(const PlottedLines&) const = default;
 };
 

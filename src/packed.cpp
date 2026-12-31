@@ -3,6 +3,8 @@
 #include <bit>
 #include <cmath>
 
+#include "surface.h"
+
 namespace desmic {
 namespace {
 
@@ -263,15 +265,42 @@ void readParameters(Reader& in, std::vector<std::pair<double, double>>& paramete
     }
 }
 
+// Triangles mostly use vertices close to those of the one before.
+void writeIds(Writer& out, const std::vector<std::uint32_t>& ids) {
+    std::uint32_t last = 0;
+    for (std::size_t i = 0; i < ids.size(); i += 2) {
+        const std::uint32_t a = folded(ids[i] - last);
+        last = ids[i];
+        const std::uint32_t b = i + 1 < ids.size() ? folded(ids[i + 1] - last) : 0;
+        last += unfolded(b);
+        out.byte(length(a) << 4 | length(b));
+        out.number(a, length(a));
+        out.number(b, length(b));
+    }
+}
+
+void readIds(Reader& in, std::vector<std::uint32_t>& ids) {
+    std::uint32_t last = 0;
+    for (std::size_t i = 0; i < ids.size(); i += 2) {
+        const unsigned head = in.byte();
+        ids[i] = last += unfolded(in.number<std::uint32_t>(head >> 4));
+        last += unfolded(in.number<std::uint32_t>(head & 15));
+        if (i + 1 < ids.size()) ids[i + 1] = last;
+    }
+}
+
 } // namespace
 
 PackedGeometry::PackedGeometry(const Geometry& g)
     : segments_(g.segments.size()), parameters_(g.parameters.size()),
-      vertices_(g.triangles.size()) {
+      vertices_(g.triangles.size()), meshIds_(g.mesh.triangles.size()) {
     frame_.originX = g.originX, frame_.originY = g.originY;
     frame_.unitsX = g.unitsX, frame_.unitsY = g.unitsY;
     frame_.logX = g.logX, frame_.logY = g.logY;
     frame_.ends = g.ends;
+    frame_.space = g.space, frame_.originZ = g.originZ, frame_.unitsZ = g.unitsZ;
+    frame_.mesh.vertices = g.mesh.vertices;
+    frame_.mesh.lines = g.mesh.lines;
     for (std::size_t i = 0; i < segments_; ++i) {
         if (kinds_.empty() || kinds_.back().second != g.segments[i].kind)
             kinds_.emplace_back(0, g.segments[i].kind);
@@ -279,10 +308,11 @@ PackedGeometry::PackedGeometry(const Geometry& g)
     }
     Writer out;
     // The most that they can take.
-    out.reserve(segments_ * 18 + parameters_ * 17 + vertices_ * 9);
+    out.reserve(segments_ * 18 + parameters_ * 17 + vertices_ * 9 + (meshIds_ + 1) / 2 * 9);
     writeSegments(out, g.segments);
     writeParameters(out, g.parameters);
     writeTriangles(out, g.triangles);
+    writeIds(out, g.mesh.triangles);
     data_ = out.take();
 }
 
@@ -295,6 +325,9 @@ Geometry PackedGeometry::unpack() const {
     readSegments(in, g.segments);
     readParameters(in, g.parameters);
     readTriangles(in, g.triangles);
+    g.mesh.triangles.resize(meshIds_);
+    readIds(in, g.mesh.triangles);
+    measureExtents(g.mesh);
     std::size_t i = 0;
     for (const auto& [end, kind] : kinds_)
         for (; i < end; ++i) g.segments[i].kind = kind;
@@ -305,7 +338,9 @@ Geometry PackedGeometry::unpack() const {
 
 std::size_t PackedGeometry::bytes() const {
     return sizeof *this + data_.capacity() + frame_.ends.capacity() * sizeof(std::size_t) +
-           kinds_.capacity() * sizeof kinds_[0];
+           kinds_.capacity() * sizeof kinds_[0] +
+           frame_.mesh.vertices.capacity() * sizeof(Mesh::Vertex) +
+           frame_.mesh.lines.capacity() * sizeof(Mesh::Line);
 }
 
 } // namespace desmic

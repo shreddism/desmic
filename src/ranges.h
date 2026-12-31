@@ -18,5 +18,8 @@ bool hasRange(Op op);
 // The results of a program are somewhere in out[i] for all places in x[i] and y[i]. The actual
 // range can be smaller, more so for large rectangles.
 void rangesOf(const Program& program, const Range* x, const Range* y, Range* out, std::size_t n);
+// The same for a program with a third input.
+void rangesOf(const Program& program, const Range* x, const Range* y, const Range* z, Range* out,
+              std::size_t n);
 
 } // namespace desmic

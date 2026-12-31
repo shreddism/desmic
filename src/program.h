@@ -28,6 +28,7 @@ enum class Op : std::uint8_t {
     // cos for even imm and sin for odd. The means are averages of u^imm for u from a to b,
     // where the power is that of Pow, PowOdd or PowEven.
     ExpMoment, TrigMoment, MeanPow, MeanPowOdd, MeanPowEven,
+    Statistic, // one of those in statistics.h, which `imm` tells. It has up to three arguments.
     // loops from a to b over another program
     Sum, Product, Integral,
 };
@@ -56,7 +57,9 @@ public:
     struct Constant {
         std::uint16_t reg;
         double value;
-        bool operator==(const Constant&) const = default;
+        bool operator==(const Constant& o) const { // undefined ones are equal too
+            return reg == o.reg && (value == o.value || (value != value && o.value != o.value));
+        }
     };
     struct Loop;
 

@@ -50,6 +50,9 @@ With GCC and Clang, the program uses AVX2 by itself where the CPU has it. Add
 | `y_1 ~ m x_1 + b` | regression |
 | `" text` | note |
 
+The f(x) button at the top lists every function, with a search. Choosing one types it where the
+cursor was.
+
 Restrictions work on anything drawn. Several in a row must all hold, as in
 `{x > 0}{y > 0}`; separated by commas, as in `{x < 0, x > 1}`, any one is enough.
 `<=`, `>=`, `≤` and `≥` all work. `r = 2` without θ defines a variable, so it can
@@ -72,6 +75,7 @@ Letters next to each other multiply, so names are one letter plus an optional
 subscript: `a`, `a_1`, `v_{max}`. Implicit multiplication binds tighter than
 division: `1/2x` is `1/(2x)`. A sum or product takes everything up to the next `+` or
 `-`. Angles are in radians, unless you pick degrees in the settings.
+There, you can also turn on [complex numbers](#complex-numbers) and switch to [3D](#3d).
 
 Expressions are shown the way you'd write them by hand while you type them as text.
 Parentheses around the parts of a fraction, as in `(x+1)/(x-1)`, and braces around a
@@ -117,9 +121,97 @@ square root back.
 | `[n^2 for n = [1...5]]`, `[(a, b) for a = L, b = L]` | built from other lists |
 | `length`, `total`, `mean`, `median`, `min`, `max` | `mean(L)` and `L.mean` both work |
 | `stdev`, `stdevp`, `var`, `varp`, `mad`, `quantile(L, 0.9)`, `corr`, `cov`, `covp` | statistics |
-| `sort(L)`, `sort(L, by)`, `unique`, `join(L, M)`, `repeat(L, 3)` | rearranged |
+| `quartile(L, 1)`, `stats(L)`, `spearman(L, M)` | quartile, minimum to maximum at once, correlation of ranks |
+| `sort(L)`, `sort(L, by)`, `shuffle(L)`, `unique`, `join(L, M)`, `repeat(L, 3)` | rearranged |
 
 A list can have up to 10000 items, and a line up to 500 curves.
+
+### Statistics
+
+| Example | Result |
+| --- | --- |
+| `histogram(L)`, `histogram(L, 0.5)`, `dotplot(L)` | bars or dots; the second number is the width of the bins |
+| `boxplot(L)`, `boxplot(L, 3, 1)` | box plot; its height in the graph and how thick it is |
+| `normaldist(0, 1)`, `tdist(5)`, `chisqdist(4)`, `uniformdist(0, 1)` | distribution, drawn as its density |
+| `binomialdist(10, 0.5)`, `poissondist(4)`, `geodist(0.3)` | the same for whole numbers, drawn as points |
+| `D.pdf(x)`, `D.cdf(1)`, `D.cdf(-1, 1)`, `D.inversecdf(0.9)`, `D.mean` | values of a distribution D |
+| `random()`, `random(5)`, `random(L, 5)`, `random(D, 5)` | random numbers from 0 to 1, from a list or from a distribution |
+| `ttest(L)`, `ttest(L, M)`, `ttest(20, 5.1, 2)` | t-test; the last one is given the size, mean and standard deviation |
+| `ztest(L, 2)`, `ztest(L, M, 2, 3)` | z-test with known standard deviations |
+| `zproptest(14, 20)`, `zproptest(14, 20, 9, 22)` | test of proportions: successes and trials |
+| `chisqtest([10, 20], [15, 12])`, `chisqgof(observed, expected)` | chi-squared tests: of independence, with a list for each row, and of fit |
+| `T.null(5)`, `T.p`, `T.pleft`, `T.pright`, `T.score`, `T.dof`, `T.stderr`, `T.estimate` | another null hypothesis for a test T, and its results |
+| `T.conf(0.95)`, `T.conf(0.95).lower` | confidence interval, and one end of it |
+
+A test on its own line shows all its results. The null hypothesis is 0 unless you change it, or 0.5
+for a single proportion. Comparing two samples with `ttest` doesn't assume that they have the same
+variance. Each of these also works the other way around, as in `cdf(D, 1)`.
+
+A variable like `a = random()` has the same value everywhere. "New random numbers", below lines with
+something random, changes all of them. With a seed, as in `random(5, 1)` or `random(L, 5, 1)`, the
+numbers always stay the same.
+
+### Shapes and colors
+
+`polygon((0, 0), (3, 0), (1, 2))` is a filled shape, and also takes a list of points. `triangle(A, B, C)`
+is one too, and `segment(A, B)` a line between two points. `rgb(200, 80, 0)`,
+`hsv(30, 1, 0.8)`, `oklab(0.7, 0.1, 0.1)` and `oklch(0.7, 0.15, 60)` are colors. Give one a name, as in
+`C = rgb(200, 80, 0)`, to choose it in the menu of a row's dot. For points, it can be a list with a
+color for each.
+
+### Actions
+
+`a -> a + 1` changes the definition of a when you press "Run" below it. "Repeat" goes on by itself,
+with as many milliseconds in between as you like. Several with commas between them, as in
+`a -> b, b -> a`, happen at once. `{a < 5: a -> a + 1, a -> 0}` depends on a condition, and `A = a -> 0`
+gives an action a name to use in others. Write one next to "On click" in the menu of a row's dot, and
+clicking its points, curve or filled part in the graph runs it. The bounds of a slider hold if you
+chose them.
+
+### Complex numbers
+
+"Complex mode" in the settings makes `i` the imaginary unit. If you type `i` without it, there's a button
+that turns it on. Complex numbers are drawn as points: `z = 1 + 2i` is at (1, 2). You can drag it, also
+if it's written with sliders, as in `a + b i`. Lists like `e^(2pi i [0...4]/5)` are several points,
+and with t, as in `e^(i t)`, they are a curve.
+
+- `real(z)`, `imag(z)`, `conj(z)`, `arg(z)` and `|z|` are the parts, the conjugate, the angle and the size.
+- Powers, roots, logarithms, and trigonometric and hyperbolic functions work with complex numbers, and so
+  do sums, products, integrals, lists, conditions with `=`, `polygon` and actions. Things that need an order,
+  like `<`, `max` and `floor`, need real numbers.
+- `sqrt(-1)` is `i`, and `ln(-1)` is `i pi`. Roots are the principal ones, so `(-8)^(1/3)` is `1 + 1.73i`
+  rather than -2, and `y = x^(1/3)` ends at 0.
+- To define functions, write `f(z) = z^2 + 1`, and then `f(1 + i)` or `f'(1 + i)`. For functions
+  that don't have a derivative, like `conj(z)`, it's the Wirtinger derivative.
+- Equations and inequalities need real numbers on both sides. Use `x + i y` for the point in the plane:
+  `real(f(x + i y)) = 1`, `|f(x + i y)| < 2`.
+
+Angles are always in radians then, and nothing else can be called i, except in a sum like
+`sum_{i=1}^{5} i^2`, a list or the parameter of a function.
+
+### 3D
+
+"3D mode", next to "Advanced" in the settings, makes z the third coordinate. The expressions stay the
+same, and so does everything that's done with them. "2D mode" in the same place goes back. Each of the
+two has a view of its own, which are both saved with the graph.
+
+| Example | Result |
+| --- | --- |
+| `z = x^2 - y^2`, `sin(x) cos(y)` or `f(x, y) = x y` | surface |
+| `x^2 + y^2 + z^2 = 9`, `y = z^2` | surface |
+| `x^2 + y^2 < z`, `0 < z < 1` | solid |
+| `z = x {x^2 + y^2 < 4}` | only the part where the condition holds |
+| `(1, 2, 3)` | point, which can be dragged; `A.z` is its height |
+| `(cos(t), sin(t), t/5)` | curve |
+| `(cos(u), sin(u), v)` | surface with two parameters, whose ranges are below it |
+| `r = 2 + sin(z)`, `z = r cos(theta)` | cylindrical coordinates: the distance from the z axis, the angle around it, and z |
+| `rho = 1 + cos(phi)` | spherical coordinates: the distance from the origin, `theta` around the z axis, and `phi` down from it |
+| `sphere((0, 0, 1), 2)`, `vector(A, B)`, `segment(A, B)`, `triangle(A, B, C)` | shapes |
+| `A * B`, `A cross B` or `A × B` | dot and cross product |
+
+What has no z in it is in the plane where z is 0, such as `y = x^2` or `(1, 2)`. To have it for every z,
+turn on "Extend to 3D" in the menu of the row's dot, or add `+ 0z`. `r = 2` still defines a variable, so
+write `r = 2 + 0z` for a cylinder.
 
 ### Tables and regressions
 
@@ -148,9 +240,19 @@ unsaved changes when you quit.
 
 **Rows.** There's always a blank line at the end to write in. Enter goes to a new line
 below, Backspace in an empty one deletes it, and Up/Down move between them. The + menu at
-the top left adds an expression, note or table below the line you were in or whose curve you
+the top left adds an expression, note, table or folder below the line you were in or whose curve you
 clicked, or at the end if you've clicked an empty part of the graph since. Click the dot at the left to hide or show a graph, right-click it for
 color, opacity, fill, line and point styles, and drag it to reorder.
+
+**Folders.** The + menu also makes folders. Enter in the title or in a row inside adds a row to the
+folder, and dragging takes rows in and out: onto the folder's title to put one inside. The triangle
+collapses it, and the folder symbol hides or shows everything in it. Dragging that symbol moves the
+folder. Right-click it to ungroup, which keeps the rows; the x deletes them too.
+
+**Copies.** "Duplicate" is in the menu that opens by right-clicking the left end of a row. If the row
+defines something, the copy gets a name that isn't used yet.
+
+**Labels.** In the label of a point, `${a}` stands for the value of a, or of an expression.
 
 **Undo.** Ctrl+Z, and Ctrl+Y or Ctrl+Shift+Z to redo, or the arrows at the top. This
 covers everything in the expression list: adding, deleting, moving and editing rows,
@@ -193,11 +295,27 @@ to scroll, and hold it on a dot for color and style.
 
 "1:1" appears when the axes have different scales and makes them equal again.
 
-**Settings.** Grid lines, polar grid, numbers, radians or degrees, and for each axis its
+**In 3D.**
+
+| Action | Effect |
+| --- | --- |
+| Drag | rotate |
+| Scroll / pinch | zoom |
+| Shift+drag, or drag with two fingers | move what's in the box |
+| Drag a point | moves it at the same height |
+| Shift+drag a point | moves it up or down |
+| Hover over a surface, curve or point | shows coordinates |
+
+There are no dots where curves meet in 3D, and no logarithmic axes.
+
+**Settings.** Grid lines, polar grid, numbers, radians or degrees, complex mode, and for each axis its
 range, label, logarithmic scale and the step between lines, which can be something like
 `pi/2`. These are saved with the graph. "Theme" sets the colors of the background, grid,
 text and the six graph colors for the whole app, starting from the light or dark ones.
 "Expression size" is the size of the text in the expression list, also for the whole app.
+
+"3D mode" switches to [3D](#3d). There, the grid is the plane where z is 0, "Box" the edges around
+the graph, and "Perspective" shows what's closer larger.
 
 "Advanced" has "Expression simplification", which is on unless you turn it off. It calculates
 integrals, sums and powers in faster ways where there are any, for example with
@@ -222,6 +340,10 @@ calculated ahead of time. All of this can use up to 256 MB of memory. Turning it
 
 - `parser` turns text into a syntax tree, and `compiler` turns that into a `Program`; lists,
   derivatives and simplification happen there
+- `objects` is the part of `compiler` for what isn't a number, point or list: distributions, tests,
+  colors, shapes and actions; `statistics` has the functions behind them
+- `complex` is the part of `compiler` for complex numbers
+- `catalog` lists everything that can be typed, for the menu
 - `integrals` finds formulas for integrals, such as `(e^(x y)-1)/(x y)` for
   `int_0^1 e^(t x y) dt`, which are much faster to plot than adding up the integrand
 - `writer` turns what `compiler` has calculated back into text, such as the formula of a derivative
@@ -233,12 +355,15 @@ calculated ahead of time. All of this can use up to 256 MB of memory. Turning it
 - `plot` turns a curve into line segments and triangles; `plotter` runs that on worker
   threads, and `parallel` divides a slow plot between several
 - `ranges` finds out where an equation can't have a solution, so that `plot` can skip that
+- `surface` plots 3D graphs as triangles, and `camera` is how they're seen on the screen
 - `trace` finds the exact coordinates to show when hovering over a curve
 - `plot_cache` remembers plots, and `packed` makes them small for that
 - `intersections` finds where curves meet, starting from their plots; `plotter` runs that too
-- `document` reads and writes files; `history` keeps the steps for undo
-- `curve_renderer` draws the results with OpenGL
+- `document` reads and writes files; `history` keeps the steps for undo;
+  `folders` finds and moves what's in a folder
+- `curve_renderer` draws the results with OpenGL, and `scene_renderer` those in 3D;
+  `gl` loads its functions, and `sender` sends large plots in pieces
 - `app.h` is the interface: `panel` has the expression list, `table` tables,
-  `formula_input` the text fields, `graph` the graph, `settings` the settings and theme,
+  `function_menu` the menu of functions, `formula_input` the text fields, `graph` the graph, `space` the graph in 3D, `settings` the settings and theme,
   and `files` saving, loading and the session
 - `main` sets up the window and runs the event loop

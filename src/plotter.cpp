@@ -234,7 +234,8 @@ void Plotter::prepareNext(std::unique_lock<std::mutex>& lock, std::size_t index)
     const Stoppable stoppable(*stop);
     std::vector<Input> inputs = next.lines->inputs;
     if (next.changed >= 0) inputs[std::size_t(next.changed)].text = next.text;
-    const auto analyses = analyze(inputs, next.lines->degrees, next.lines->simplify);
+    const auto analyses = analyze(inputs, next.lines->degrees, next.lines->simplify, next.lines->seed,
+                                  next.lines->complex, next.lines->space);
     lock.lock();
 
     bool shown = false;

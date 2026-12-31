@@ -2,6 +2,7 @@
 
 #include "parallel.h"
 #include "ranges.h"
+#include "surface.h"
 
 #include <algorithm>
 #include <array>
@@ -952,6 +953,105 @@ void plotRegion(const Program& f, Geometry& g, const Rect& bounds, double detail
     }
 }
 
+// ---------------------------------------------------------------- polygons
+
+// What's left of a closed line of points inside of a rectangle, cut along one side at a time. Where
+// it leaves, it follows the edge, which is out of view.
+std::vector<Vec> clipped(std::vector<Vec> points, const Rect& r) {
+    for (int side = 0; side < 4; ++side) {
+        auto inside = [&](Vec p) { // how far
+            return side == 0 ? p.x - r.x0 : side == 1 ? r.x1 - p.x : side == 2 ? p.y - r.y0 : r.y1 - p.y;
+        };
+        std::vector<Vec> left;
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            const Vec a = points[i], b = points[(i + 1) % points.size()];
+            const double da = inside(a), db = inside(b);
+            if (da >= 0) left.push_back(a);
+            if ((da >= 0) != (db >= 0)) left.push_back(between(a, b, da / (da - db)));
+        }
+        points = std::move(left);
+    }
+    return points;
+}
+
+// Divides it into strips between the heights of all corners and crossings, where no two sides
+// cross. Each strip is made of trapezoids. What it goes around in either direction is filled.
+void fillPolygon(const std::vector<Vec>& points, std::vector<Vertex>& out) {
+    struct Side {
+        Vec low, high;
+        int direction;
+        double at(double y) const {
+            return low.x + (high.x - low.x) * std::clamp((y - low.y) / (high.y - low.y), 0.0, 1.0);
+        }
+    };
+    constexpr double kThin = 1e-6;
+    std::vector<Side> sides;
+    std::vector<double> heights;
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        const Vec a = points[i], b = points[(i + 1) % points.size()];
+        heights.push_back(a.y);
+        if (std::fabs(a.y - b.y) > kThin) sides.push_back(a.y < b.y ? Side{a, b, 1} : Side{b, a, -1});
+    }
+    std::sort(sides.begin(), sides.end(), [](const Side& a, const Side& b) { return a.low.y < b.low.y; });
+    // With very many sides, those are so short that it doesn't show if they cross within a strip.
+    if (sides.size() <= 1500)
+        for (std::size_t i = 0; i < sides.size(); ++i)
+            for (std::size_t j = i + 1; j < sides.size() && sides[j].low.y < sides[i].high.y; ++j) {
+                const double from = sides[j].low.y, to = std::min(sides[i].high.y, sides[j].high.y);
+                const double before = sides[i].at(from) - sides[j].at(from);
+                const double after = sides[i].at(to) - sides[j].at(to);
+                if ((before < 0) != (after < 0) && before != after)
+                    heights.push_back(from + (to - from) * before / (before - after));
+            }
+    std::sort(heights.begin(), heights.end());
+    // A star can have hundreds of thousands of crossings. Strips lower than this don't show.
+    constexpr double kLowest = 0.05;
+    const double top = heights.back();
+    double last = -std::numeric_limits<double>::infinity();
+    std::erase_if(heights, [&](double y) {
+        if (y != top && y - last < kLowest) return true;
+        last = y;
+        return false;
+    });
+
+    std::vector<const Side*> active;
+    std::size_t next = 0;
+    for (std::size_t i = 0; i + 1 < heights.size(); ++i) {
+        const double y0 = heights[i], y1 = heights[i + 1], middle = (y0 + y1) / 2;
+        if (y1 - y0 <= kThin) continue;
+        if (stopped()) return;
+        while (next < sides.size() && sides[next].low.y <= middle) active.push_back(&sides[next++]);
+        std::erase_if(active, [&](const Side* s) { return s->high.y <= middle; });
+        std::sort(active.begin(), active.end(),
+                  [&](const Side* a, const Side* b) { return a->at(middle) < b->at(middle); });
+        int turns = 0;
+        const Side* left = nullptr;
+        for (const Side* s : active) {
+            if (turns == 0) left = s;
+            if ((turns += s->direction) != 0) continue;
+            const Vertex a{float(left->at(y0)), float(y0)}, b{float(s->at(y0)), float(y0)};
+            const Vertex c{float(s->at(y1)), float(y1)}, d{float(left->at(y1)), float(y1)};
+            for (const Vertex& v : {a, b, c, a, c, d}) out.push_back(v);
+        }
+    }
+}
+
+void plotPolygons(const std::vector<Polygon>& polygons, Geometry& g, const Rect& bounds) {
+    std::vector<Vec> points;
+    for (const Polygon& polygon : polygons) {
+        if (stopped()) return;
+        points.clear();
+        // A logarithmic axis has no place for some.
+        for (const auto& [x, y] : polygon.points)
+            if (const Vec p{g.pixelX(x), g.pixelY(y)}; p.finite()) points.push_back(p);
+        if (points.size() < 2) continue;
+        const bool closed = points.size() > 2;
+        for (std::size_t i = 0; i + !closed < points.size(); ++i)
+            addClipped(g.segments, bounds, points[i], points[(i + 1) % points.size()]);
+        if (closed) fillPolygon(clipped(points, bounds), g.triangles);
+    }
+}
+
 } // namespace
 
 void measureRuns(Geometry& g) {
@@ -981,7 +1081,14 @@ void measureExtents(Geometry& g) {
     }
 }
 
+void fillPolygon(const std::vector<std::pair<double, double>>& points, std::vector<Vertex>& out) {
+    std::vector<Vec> corners;
+    for (const auto& [x, y] : points) corners.push_back({x, y});
+    fillPolygon(corners, out);
+}
+
 Geometry plot(const Curve& curve, const View& view, double detail) {
+    if (view.space) return plotSpace(curve, view, detail);
     Geometry g;
     g.unitsX = view.unitsX;
     g.unitsY = view.unitsY;
@@ -1000,7 +1107,8 @@ Geometry plot(const Curve& curve, const View& view, double detail) {
 
     // One for each region and line, as they can be plotted at the same time
     const std::size_t regions = curve.regions.size(), boundaries = curve.boundaries.size();
-    std::vector<Geometry> parts(regions + boundaries + curve.parametric.size(), g);
+    const std::size_t lines = regions + boundaries + curve.parametric.size();
+    std::vector<Geometry> parts(lines + !curve.polygons.empty(), g); // all of those are one
     parallelFor(parts.size(), [&](std::size_t i) {
         Geometry& part = parts[i];
         if (i < regions) return plotRegion(curve.regions[i], part, bounds, detail);
@@ -1010,6 +1118,8 @@ Geometry plot(const Curve& curve, const View& view, double detail) {
             else plotFunction(b, part, bounds, detail);
             for (Segment& s : part.segments)
                 if (b.strict && s.kind != kFilled) s.kind = kDashed;
+        } else if (i == lines) {
+            plotPolygons(curve.polygons, part, bounds);
         } else {
             plotParametric(curve.parametric[i - regions - boundaries], part, bounds, detail);
         }
@@ -1038,6 +1148,13 @@ bool covers(const View& plotted, const View& view) {
     const double margin = kOverscan * 0.6;
     // Zooming in and out again can leave rounding errors.
     auto same = [](double a, double b) { return std::fabs(a - b) <= 1e-9 * b; };
+    if (plotted.space != view.space) return false;
+    if (view.space) { // all of the cube is in view already
+        auto near = [](double a, double b, double units) { return std::fabs(a - b) <= 1e-6 * units; };
+        return same(plotted.unitsX, view.unitsX) && same(plotted.unitsY, view.unitsY) &&
+               same(plotted.unitsZ, view.unitsZ) && near(plotted.cx, view.cx, view.unitsX) &&
+               near(plotted.cy, view.cy, view.unitsY) && near(plotted.cz, view.cz, view.unitsZ);
+    }
     return same(plotted.unitsX, view.unitsX) && same(plotted.unitsY, view.unitsY) &&
            plotted.width == view.width && plotted.height == view.height &&
            plotted.logX == view.logX && plotted.logY == view.logY &&

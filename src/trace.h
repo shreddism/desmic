@@ -24,4 +24,7 @@ struct Trace {
 std::optional<Trace> trace(const Curve& curve, const Geometry* geometry, const View& view, double x,
                            double y, double reach, bool showParameter);
 
+// Whether a place is in what the curve fills, with a region or polygon.
+bool fills(const Curve& curve, double x, double y);
+
 } // namespace desmic

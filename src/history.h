@@ -18,6 +18,7 @@ public:
     struct State {
         std::vector<Entry> rows{};
         View view{}; // its size in pixels doesn't matter
+        SpaceView space{}; // in 3D, which has a view of its own
     };
 
     void reset(State now);
@@ -32,6 +33,7 @@ public:
     void amend(int id, const std::string& before, const std::string& after);
     // The same for the view, which is now at `after`.
     void amendView(const View& after);
+    void amendView(const SpaceView& after);
 
     const State& present() const { return states_[at_]; }
     // A state that many steps ahead or, if negative, back. Null if there's none.
@@ -54,5 +56,7 @@ private:
 
 // Whether they're the same to the user.
 bool sameRows(const std::vector<History::Entry>& a, const std::vector<History::Entry>& b);
+bool sameView(const View& a, const View& b);
+bool sameView(const SpaceView& a, const SpaceView& b);
 
 } // namespace desmic

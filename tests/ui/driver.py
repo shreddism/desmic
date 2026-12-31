@@ -4,6 +4,7 @@ Nothing here touches the user's screen, session or preferences.
 """
 import contextlib
 import ctypes
+import math
 import os
 import re
 import signal
@@ -22,9 +23,14 @@ UNDO, REDO = (111, 23), (147, 23)
 ADD = (22, 23)
 ADD_EXPRESSION, ADD_NOTE, ADD_TABLE = (50, 62), (50, 85), (50, 108)  # in its menu
 RESET, SETTINGS = (1230, 107), (1230, 150)
-ADVANCED, SIMPLIFICATION = (1003, 685), (1029, 701)  # from the settings
+ADVANCED, SIMPLIFICATION = (1003, 720), (1029, 701)  # from the settings
 DETAIL_MIN, DETAIL_MAX = (1095, 736), (1235, 736)  # the ends of the slider below that
 REMEMBER = (1029, 771)
+MODE = (1152, 720)  # in the settings, to 3D
+
+
+ADD_FOLDER = (50, 131)
+FUNCTIONS = (186, 23)
 
 
 def handle(i):
@@ -371,6 +377,22 @@ class App:
     def at(self, x, y, view=(0, 0, 20 / 940, 20 / 940)):
         """Where a point of the graph is on the screen. The default is after Reset."""
         return ((PANEL + WIDTH) / 2 + (x - view[0]) / view[2], HEIGHT / 2 - (y - view[1]) / view[3])
+
+    def space_view(self):
+        """In 3D: center, size of a pixel for x, y and z, and the two angles."""
+        line = self.lines("view-3d")
+        return [round(float(v), 4) for v in line[0].split()[1:]] if line else []
+
+    def in_space(self, x, y, z, turn=30, tilt=22):
+        """Where a point is on the screen in 3D, if x, y and z go from -5 to 5."""
+        turn, tilt = math.radians(turn), math.radians(tilt)
+        x, y, z = x * 80, y * 80, z * 80
+        across = y * math.cos(turn) - x * math.sin(turn)
+        away = x * math.cos(turn) + y * math.sin(turn)
+        up = z * math.cos(tilt) - away * math.sin(tilt)
+        near = z * math.sin(tilt) + away * math.cos(tilt)
+        scale = HEIGHT / 1428 / (1 - near / 3200)
+        return (PANEL + WIDTH) / 2 + across * scale, HEIGHT / 2 - up * scale
 
     def wait(self, condition, what, seconds=12):
         end = time.time() + seconds

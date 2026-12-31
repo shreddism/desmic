@@ -5,6 +5,7 @@
 #include <cmath>
 #include <utility>
 
+#include "folders.h"
 #include "plot.h"
 
 namespace desmic {
@@ -18,7 +19,8 @@ constexpr const char* kLineStyles[] = {"solid", "dashed", "dotted"};
 constexpr const char* kPointStyles[] = {"filled", "open", "cross"};
 constexpr const char* kSliderKeys[] = {"slider-min", "slider-max", "slider-step"};
 constexpr const char* kPlaybackNames[] = {"back-and-forth", "repeat", "once", "endless"};
-constexpr const char* kBoundKeys[] = {"from", "to"};
+constexpr const char* kBarHeights[] = {"count", "relative", "density"};
+constexpr const char *kBoundKeys[] = {"from", "to"}, *kBound2Keys[] = {"from-2", "to-2"};
 
 std::string escape(const std::string& s) {
     std::string out;
@@ -55,7 +57,7 @@ template <class T> bool readNumbers(std::string_view s, T* out, int count) {
     for (T& v : values) {
         while (at < end && *at == ' ') ++at;
         const auto [next, ec] = std::from_chars(at, end, v);
-        if (ec != std::errc{} || !std::isfinite(v)) return false;
+        if (ec != std::errc{} || !std::isfinite(double(v))) return false;
         at = next;
     }
     std::copy(values.begin(), values.end(), out);
@@ -88,6 +90,8 @@ void readStyle(Style& s, std::string_view key, std::string_view value) {
         // Before there were themes, these stood for themselves.
         for (std::size_t i = 0; i < kLightTheme.colors.size(); ++i)
             if (s.color == kLightTheme.colors[i]) s.swatch = int(i), s.color = {};
+    } else if (key == "color-name") {
+        s.colorName = unescape(value);
     } else if (key == "opacity") {
         readClamped(value, s.opacity, 0.1f, 1);
     } else if (key == "width") {
@@ -121,6 +125,14 @@ void readRowSetting(RowData& row, std::string_view key, std::string_view value) 
     }
     readStyle(columns.size() > 2 ? row.moreStyles.back() : row.style, key, value);
     if (key == "hidden") row.visible = false;
+    if (key == "folder") row.input.isFolder = true;
+    if (key == "in-folder") row.inFolder = true;
+    if (key == "collapsed") row.collapsed = true;
+    if (key == "on-click") row.onClick = unescape(value);
+    if (key == "interval" && readNumbers(value, &row.interval, 1))
+        row.interval = std::clamp(row.interval, 0.0, kLongestInterval);
+    if (key == "bins-left") row.input.binsLeft = true;
+    if (key == "bars") readName(value, row.input.barHeight, kBarHeights);
     for (int i = 0; i < 3; ++i) {
         if (key != kSliderKeys[i]) continue;
         row.slider.text[i] = unescape(value);
@@ -130,6 +142,9 @@ void readRowSetting(RowData& row, std::string_view key, std::string_view value) 
     if (key == "slider-speed") readClamped(value, row.slider.speed, kMinPlaySpeed, kMaxPlaySpeed);
     for (int i = 0; i < 2; ++i)
         if (key == kBoundKeys[i]) row.input.bounds[i] = unescape(value);
+    for (int i = 0; i < 2; ++i)
+        if (key == kBound2Keys[i]) row.input.bounds2[std::size_t(i)] = unescape(value);
+    if (key == "extended") row.input.extended = true;
 }
 
 void readAxis(GraphSettings::Axis& axis, std::string_view key, std::string_view value) {
@@ -150,6 +165,7 @@ public:
         const Style normal;
         if (s.swatch >= 0) put(indent, "swatch", number(s.swatch));
         else put(indent, "color", color(s.color));
+        if (!s.colorName.empty()) put(indent, "color-name", escape(s.colorName));
         if (s.opacity != normal.opacity) put(indent, "opacity", number(s.opacity));
         if (s.lineWidth != normal.lineWidth) put(indent, "width", number(s.lineWidth));
         if (s.line != normal.line) put(indent, "line", kLineStyles[int(s.line)]);
@@ -222,18 +238,40 @@ std::string writeDocument(const Document& d) {
     if (d.view)
         w.put("", "view", number(d.view->cx) + " " + number(d.view->cy) + " " +
                               number(d.view->unitsX) + " " + number(d.view->unitsY));
+    if (d.spaceView) {
+        const View& v = d.spaceView->view;
+        std::string all;
+        for (const double value : {v.cx, v.cy, v.cz, v.unitsX, v.unitsY, v.unitsZ, d.spaceView->turn,
+                                   d.spaceView->tilt})
+            all += (all.empty() ? "" : " ") + number(value);
+        w.put("", "view-3d", all);
+    }
+    if (d.settings.space) w.put("", "3d");
+    if (!d.settings.showBox) w.put("", "hide-box");
+    if (!d.settings.perspective) w.put("", "no-perspective");
     if (!d.settings.showGrid) w.put("", "hide-grid");
     if (!d.settings.showMinorGrid) w.put("", "hide-minor-grid");
     if (d.settings.polarGrid) w.put("", "polar-grid");
     if (!d.settings.showNumbers) w.put("", "hide-numbers");
     if (d.settings.degrees) w.put("", "degrees");
+    if (d.settings.complex) w.put("", "complex");
+    if (d.settings.seed != 0) w.put("", "seed", std::to_string(d.settings.seed));
     w.axis("x", d.settings.x);
     w.axis("y", d.settings.y);
+    w.axis("z", d.settings.z);
 
     for (const RowData& r : d.rows) {
         w.put("", "row", escape(r.input.text));
         w.style("  ", r.style);
         if (!r.visible) w.put("  ", "hidden");
+        if (r.input.isFolder) w.put("  ", "folder");
+        if (r.inFolder) w.put("  ", "in-folder");
+        if (r.collapsed) w.put("  ", "collapsed");
+        if (!r.onClick.empty()) w.put("  ", "on-click", escape(r.onClick));
+        if (r.interval > 0) w.put("  ", "interval", number(r.interval));
+        if (r.input.binsLeft) w.put("  ", "bins-left");
+        if (r.input.barHeight != BarHeight::Count)
+            w.put("  ", "bars", kBarHeights[int(r.input.barHeight)]);
         for (int i = 0; i < 3; ++i)
             if (r.slider.custom) w.put("  ", kSliderKeys[i], escape(r.slider.text[i]));
         if (r.slider.playback != Slider{}.playback)
@@ -241,6 +279,9 @@ std::string writeDocument(const Document& d) {
         if (r.slider.speed != Slider{}.speed) w.put("  ", "slider-speed", number(r.slider.speed));
         for (int i = 0; i < 2; ++i)
             if (!r.input.bounds[i].empty()) w.put("  ", kBoundKeys[i], escape(r.input.bounds[i]));
+        for (int i = 0; i < 2; ++i)
+            if (!r.input.bounds2[std::size_t(i)].empty()) w.put("  ", kBound2Keys[i], escape(r.input.bounds2[i]));
+        if (r.input.extended) w.put("  ", "extended");
         for (std::size_t i = 0; i < r.input.columns.size(); ++i) {
             w.put("  ", "column", escape(r.input.columns[i].header));
             if (i >= 2) w.style("    ", r.columnStyle(int(i)));
@@ -271,6 +312,19 @@ std::optional<Document> readDocument(std::string_view text, std::string& error) 
             double v[4];
             if (readNumbers(value, v, 4) && v[2] > 0 && v[3] > 0)
                 d.view = Document::View{v[0], v[1], v[2], v[3]};
+        } else if (key == "view-3d") {
+            double v[8];
+            if (!readNumbers(value, v, 8) || !(v[3] > 0 && v[4] > 0 && v[5] > 0)) return true;
+            SpaceView& s = d.spaceView.emplace();
+            s.view.cx = v[0], s.view.cy = v[1], s.view.cz = v[2];
+            s.view.unitsX = v[3], s.view.unitsY = v[4], s.view.unitsZ = v[5];
+            s.turn = std::remainder(v[6], 360), s.tilt = std::clamp(v[7], -90.0, 90.0);
+        } else if (key == "3d") {
+            d.settings.space = true;
+        } else if (key == "hide-box") {
+            d.settings.showBox = false;
+        } else if (key == "no-perspective") {
+            d.settings.perspective = false;
         } else if (key == "hide-grid") {
             d.settings.showGrid = false;
         } else if (key == "hide-minor-grid") {
@@ -281,10 +335,16 @@ std::optional<Document> readDocument(std::string_view text, std::string& error) 
             d.settings.showNumbers = false;
         } else if (key == "degrees") {
             d.settings.degrees = true;
+        } else if (key == "complex") {
+            d.settings.complex = true;
+        } else if (key == "seed") {
+            readNumbers(value, &d.settings.seed, 1);
         } else if (key.starts_with("x-")) {
             readAxis(d.settings.x, key.substr(2), value);
         } else if (key.starts_with("y-")) {
             readAxis(d.settings.y, key.substr(2), value);
+        } else if (key.starts_with("z-")) {
+            readAxis(d.settings.z, key.substr(2), value);
         }
         return true;
     });
@@ -293,6 +353,7 @@ std::optional<Document> readDocument(std::string_view text, std::string& error) 
                       : "This isn't a desmic file.";
         return std::nullopt;
     }
+    tidyFolders(d.rows);
     for (RowData& r : d.rows) {
         if (!r.slider.custom || !r.slider.applyText()) continue;
         Slider normal;

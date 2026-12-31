@@ -69,14 +69,13 @@ std::string tickLabel(double value, double step) {
 // A power of ten just finer than a pixel: moving by it still looks smooth.
 double pixelStep(double unitsPerPixel) { return std::pow(10, std::floor(std::log10(unitsPerPixel))); }
 
-// Readable on top of lines.
+} // namespace
+
 void outlinedText(ImDrawList* dl, ImVec2 p, ImU32 color, ImU32 outline, const std::string& text) {
     for (const auto& [dx, dy] : {std::pair(-1, 0), {1, 0}, {0, -1}, {0, 1}})
         dl->AddText({p.x + float(dx), p.y + float(dy)}, outline, text.c_str());
     dl->AddText(p, color, text.c_str());
 }
-
-} // namespace
 
 double clampUnits(double units, double center) {
     return std::clamp(units, std::max(std::fabs(center) * 1e-14, 1e-290), 1e290);
@@ -206,7 +205,8 @@ void App::drawGraph() {
     ImGui::SetCursorScreenPos(graphPos_);
     ImGui::InvisibleButton("canvas", size);
     const bool hovered = ImGui::IsItemHovered();
-    handleMouse(hovered);
+    if (settings_.space) projectSpace(), handleSpaceMouse(hovered);
+    else handleMouse(hovered);
     limitView();
     if (changed_) analyzeRows();
 
@@ -214,9 +214,16 @@ void App::drawGraph() {
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     dl->PushClipRect(graphPos_, {graphPos_.x + size.x, graphPos_.y + size.y});
     const bool requested = requestCurves();
-    drawGrid(dl);
+    if (settings_.space) projectSpace();
+    else drawGrid(dl);
     if (requested) plotter_.waitForPlots(frameTime() / 3);
     collectCurves();
+    if (settings_.space) {
+        drawSpace(dl, hovered);
+        dl->PopClipRect();
+        ImGui::End();
+        return;
+    }
     updateIntersections();
     dl->AddCallback(
         [](const ImDrawList*, const ImDrawCmd* cmd) {
@@ -285,7 +292,7 @@ void App::handleMouse(bool hovered) {
     } else if (drag_ == Drag::Point && moved) {
         const auto [x, y] =
             toWorld({io.MousePos.x + dragOffset_.x, io.MousePos.y + dragOffset_.y});
-        movePoint(dragPoint_, x, y);
+        movePoint(dragPoint_, {x, y, NAN});
     }
 
     handleWheel(hovered);
@@ -300,7 +307,8 @@ void App::handleMouse(bool hovered) {
     } else if (drag_ == Drag::StretchY) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
     } else if (drag_ == Drag::Point ||
-               (hovered && drag_ == Drag::None && pointNear(io.MousePos, true))) {
+               (hovered && drag_ == Drag::None &&
+                (pointNear(io.MousePos, true) || clickableAt(io.MousePos) >= 0))) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
 }
@@ -404,16 +412,18 @@ std::optional<App::PointRef> App::pointNear(ImVec2 p, bool movableOnly) {
     float bestDistance = reach;
     for (int i = 0; i < int(rows_.size()); ++i) {
         const Row& r = rows_[i];
-        if (!r.visible || r.analysis.kind != Kind::Points) continue;
+        if (!r.shown || r.analysis.kind != Kind::Points) continue;
         for (std::size_t k = 0; k < r.analysis.points.size(); ++k) {
             const Point& point = r.analysis.points[k];
-            if (movableOnly && !isMovable(point.x) && !isMovable(point.y)) continue;
-            const ImVec2 at = toScreen(point.x.value, point.y.value);
+            if (movableOnly && !isMovable(point.x) && !isMovable(point.y) &&
+                !(point.isSpatial && isMovable(point.z)))
+                continue;
+            const ImVec2 at = onScreen(point);
             // Big points can be grabbed anywhere inside.
             const float distance = std::hypot(at.x - p.x, at.y - p.y) -
                                    std::max(0.f, r.columnStyle(point.column).pointSize / 2 + kRing - reach);
             // On a tie, prefer what's drawn on top.
-            if (distance <= bestDistance) {
+            if (distance <= bestDistance && !(settings_.space && isHidden(point))) {
                 bestDistance = distance;
                 best = PointRef{i, k};
             }
@@ -429,7 +439,7 @@ std::optional<App::CurvePlace> App::curveNear(ImVec2 at) const {
     double bestDistance = touch ? kFingerDistance : kGrabDistance;
     for (int i = 0; i < int(rows_.size()); ++i) {
         const Row& r = rows_[i];
-        if (!r.visible || !r.analysis.curve) continue;
+        if (!r.shown || !r.analysis.curve) continue;
         const auto geometry = plotter_.result(r.id);
         auto place = trace(*r.analysis.curve, geometry.get(), view_, x, y, bestDistance,
                            r.analysis.parameter != "θ");
@@ -456,6 +466,49 @@ std::optional<Intersection> App::intersectionNear(ImVec2 at) const {
     return best;
 }
 
+int App::clickableAt(ImVec2 at) {
+    auto clickable = [&](int i) { return i >= 0 && !rows_[std::size_t(i)].onClick.empty(); };
+    if (std::none_of(rows_.begin(), rows_.end(), [](const Row& r) { return !r.onClick.empty(); })) return -1;
+    if (const auto point = pointNear(at, false)) return clickable(point->row) ? point->row : -1;
+    if (settings_.space) {
+        const auto place = spaceCurveNear(at);
+        return place && clickable(place->row) ? place->row : -1;
+    }
+    if (const auto place = curveNear(at); place && clickable(place->row)) return place->row;
+    const auto [x, y] = toWorld(at);
+    for (int i = int(rows_.size()) - 1; i >= 0; --i) { // what's on top first
+        const Row& r = rows_[std::size_t(i)];
+        if (clickable(i) && r.shown && r.analysis.curve && fills(*r.analysis.curve, x, y)) return i;
+    }
+    return -1;
+}
+
+const std::string& App::labelText(const std::string& label) const {
+    if (label.find("${") == std::string::npos) return label;
+    const auto [found, isNew] = labels_.try_emplace(label);
+    std::string& text = found->second;
+    if (!isNew) return text;
+    for (std::size_t at = 0; at < label.size();) {
+        const std::size_t start = label.find("${", at), end = label.find('}', start);
+        text += label.substr(at, start - at);
+        if (start == label.npos) break;
+        if (end == label.npos) {
+            text += label.substr(start);
+            break;
+        }
+        const std::string name = label.substr(start + 2, end - start - 2);
+        const auto row = std::find_if(rows_.begin(), rows_.end(), [&](const Row& r) {
+            return (r.analysis.kind == Kind::Variable || r.analysis.isComplex) && r.analysis.name == name;
+        });
+        const Analysis a = row != rows_.end() ? row->analysis
+                                              : alsoAnalyzed(name);
+        const bool isNumber = (a.kind == Kind::Value || a.kind == Kind::Variable || a.isComplex) && !a.isList;
+        text += !isNumber ? "?" : valueText(a, 0, 6);
+        at = end + 1;
+    }
+    return text;
+}
+
 // It's a click if the mouse stayed about where it was.
 bool App::isClick() const {
     const ImGuiIO& io = ImGui::GetIO();
@@ -466,7 +519,19 @@ bool App::isClick() const {
 // As in Desmos: clicking a curve selects it, and clicking an intersection keeps its
 // coordinates visible, or hides them again.
 void App::clickGraph(ImVec2 at) {
+    if (const int i = clickableAt(at); i >= 0) {
+        const Analysis action = alsoAnalyzed(rows_[std::size_t(i)].onClick);
+        if (action.kind == Kind::Action) run(action, false);
+        else message_ = "What should happen on a click doesn't work.\n" +
+                        (action.error.empty() ? "Write an action like a -> a + 1" : action.error);
+        return;
+    }
     if (pointNear(at, false)) return;
+    if (settings_.space) {
+        const auto place = spaceCurveNear(at);
+        selected_ = place ? rows_[place->row].id : -1;
+        return;
+    }
     if (const auto i = intersectionNear(at)) {
         if (!std::erase_if(labeled_, [&](const Intersection& l) { return l.x == i->x && l.y == i->y; }))
             labeled_.push_back(*i);
@@ -476,20 +541,29 @@ void App::clickGraph(ImVec2 at) {
     selected_ = place ? rows_[place->row].id : -1;
 }
 
-void App::movePoint(PointRef ref, double x, double y) {
+void App::movePoint(PointRef ref, const std::array<double, 3>& to) {
     if (ref.row >= int(rows_.size()) || ref.point >= rows_[ref.row].analysis.points.size()) return;
     Row& r = rows_[ref.row];
     const Point point = r.analysis.points[ref.point];
-    // y comes later in the text, so changing it first keeps x's position valid.
-    for (const auto& [c, value, units] :
-         {std::tuple(point.y, y, view_.unitsAt(false, y)),
-          std::tuple(point.x, x, view_.unitsAt(true, x))}) {
+    std::array<double, 3> units{view_.unitsAt(true, to[0]), view_.unitsAt(false, to[1]), 0};
+    if (settings_.space) {
+        const View& v = space_.view;
+        units = {v.unitsX, v.unitsY, v.unitsZ};
+        for (double& u : units) u /= projection_.scale();
+    }
+    // What's later in the text changes first, which keeps the positions of the others valid.
+    for (const auto& [c, value, units] : {std::tuple(point.z, point.isSpatial ? to[2] : NAN, units[2]),
+                                          std::tuple(point.y, to[1], units[1]),
+                                          std::tuple(point.x, to[0], units[0])}) {
         if (!std::isfinite(value)) continue;
         if (c.column >= 0) {
             r.input.columns[c.column].cells[c.row] = formatNumber(roundTo(value, pixelStep(units)));
             changed_ = true;
         } else if (c.isLiteral()) {
-            r.input.text.replace(c.begin, c.end - c.begin, formatNumber(roundTo(value, pixelStep(units))));
+            const double rounded = roundTo(value, pixelStep(units));
+            if (c.sign >= 0) r.input.text[std::size_t(c.sign)] = rounded < 0 ? '-' : '+';
+            r.input.text.replace(c.begin, c.end - c.begin,
+                                 formatNumber(c.sign >= 0 ? std::fabs(rounded) : rounded));
             changed_ = true;
         } else if (Row* s = sliderNamed(c.variable)) {
             s->slider.playing = false;
@@ -513,6 +587,18 @@ void App::drawButtons() {
         ImGui::SetItemTooltip("%s", tip);
         return pressed;
     };
+    if (settings_.space) {
+        const View& v = space_.view;
+        if (button("+", "Zoom in")) zoomSpace(0.5);
+        if (button("-", "Zoom out")) zoomSpace(2);
+        if (button("Reset", "Back to the default view\nDrag to rotate, Shift+drag to move")) space_ = {};
+        if (button("Settings", "Grid and axis ranges")) ImGui::OpenPopup("settings");
+        drawSettings();
+        const auto [least, most] = std::minmax({v.unitsX, v.unitsY, v.unitsZ});
+        if (settings_.space && most / least > 1 + 1e-9 && button("1:1", "Make all axes the same scale"))
+            equalizeSpace();
+        return;
+    }
     if (button("+", "Zoom in\nShift+scroll close to an axis: only that one"))
         zoom(0.5, 0.5, center);
     if (button("-", "Zoom out")) zoom(2, 2, center);
@@ -538,7 +624,7 @@ bool App::requestCurves() {
     int selected = -1;
     bool requested = false;
     for (Row& r : rows_) {
-        if (!r.visible || !r.analysis.curve) {
+        if (!r.shown || !r.analysis.curve) {
             if (r.plotted) plotter_.remove(r.id);
             r.plotted = nullptr;
             continue;
@@ -547,15 +633,15 @@ bool App::requestCurves() {
         // Plots extend past the view, so a small pan can reuse the last one. This also
         // keeps dashes from sliding along curves while panning.
         if (r.plotted != r.analysis.curve || r.plottedDetail != detail ||
-            !covers(r.plottedView, view_)) {
-            r.plottedView = plotter_.request(r.id, r.analysis.curve, view_, detail);
+            !covers(r.plottedView, shownView())) {
+            r.plottedView = plotter_.request(r.id, r.analysis.curve, shownView(), detail);
             r.plotted = r.analysis.curve;
             r.plottedDetail = detail;
             requested = true;
         }
         if (r.id == selected_) selected = r.id;
     }
-    plotter_.intersect(selected);
+    plotter_.intersect(settings_.space ? -1 : selected);
     return requested;
 }
 
@@ -564,8 +650,9 @@ void App::collectCurves() {
     for (const Row& r : rows_) {
         const Style& s = r.style;
         const Color c = baseColor(s);
-        // One from before an axis became logarithmic would end up somewhere else.
-        if (auto g = plotter_.result(r.id); g && g->logX == view_.logX && g->logY == view_.logY)
+        // One from before an axis became logarithmic, or for the other mode, would end up somewhere else.
+        const View& v = shownView();
+        if (auto g = plotter_.result(r.id); g && g->logX == v.logX && g->logY == v.logY && g->space == v.space)
             items_.push_back({r.id, std::move(g), {c[0], c[1], c[2], s.opacity},
                               s.lineWidth, s.line, s.fillOpacity});
     }
@@ -577,10 +664,11 @@ void App::prepareAhead() {
 }
 
 PlottedLines App::plottedLines() const {
-    PlottedLines lines{{}, {}, settings_.degrees, preferences_.simplify, preferences_.plotDetail};
+    PlottedLines lines{{}, {}, settings_.degrees, preferences_.simplify,
+                       preferences_.plotDetail, settings_.seed, settings_.complex, settings_.space};
     for (const Row& r : rows_) {
         lines.inputs.push_back(r.input);
-        lines.visible.push_back(r.visible);
+        lines.visible.push_back(r.shown);
     }
     return lines;
 }
@@ -605,10 +693,10 @@ bool App::prepareSlider() {
     PlottedLines lines = plottedLines();
     lines.inputs[std::size_t(index)].text.clear();
     Prepared& p = prepared_;
-    if (p.slider != slider->id || !(*p.lines == lines) || !covers(p.view, view_) ||
+    if (p.slider != slider->id || !(*p.lines == lines) || !covers(p.view, shownView()) ||
         p.bounds.min != s.min || p.bounds.max != s.max || p.bounds.step != s.step ||
         p.bounds.passesMax() != s.passesMax()) {
-        p = {slider->id, 0, std::make_shared<const PlottedLines>(std::move(lines)), s, view_, {}};
+        p = {slider->id, 0, std::make_shared<const PlottedLines>(std::move(lines)), s, shownView(), {}};
         const double step = s.step > 0 ? s.step : automaticStep(s);
         const double count = std::ceil((s.max - s.min) / step);
         // With more, most of them can't be reached with the mouse.
@@ -617,7 +705,7 @@ bool App::prepareSlider() {
             if (p.texts.empty() || p.texts.back() != text) p.texts.push_back(std::move(text));
         }
         std::vector<Upcoming> upcoming;
-        for (const std::string& text : p.texts) upcoming.push_back({p.lines, view_, index, text});
+        for (const std::string& text : p.texts) upcoming.push_back({p.lines, shownView(), index, text});
         plotter_.prepare(std::move(upcoming));
     }
     const double along = (slider->analysis.value - s.min) / (s.max - s.min);
@@ -631,32 +719,36 @@ void App::prepareSteps() {
     if (held_) return;
     Prepared& p = prepared_;
     PlottedLines settings{{}, {}, settings_.degrees, preferences_.simplify,
-                          preferences_.plotDetail};
+                          preferences_.plotDetail, settings_.seed, settings_.complex, settings_.space};
     if (p.slider < 0 && p.lines && p.revision == history_.revision() && *p.lines == settings &&
-        p.view == view_)
+        p.view == shownView())
         return;
-    p = {-1, history_.revision(), std::make_shared<const PlottedLines>(settings), {}, view_, {}};
+    p = {-1, history_.revision(), std::make_shared<const PlottedLines>(settings), {}, shownView(), {}};
     std::vector<Upcoming> upcoming;
     // Touchpads scroll by any amount, so there's no telling where that leads.
-    if (scrolledView_ == view_ && scrolled_ != 0 && scrolled_ == std::round(scrolled_)) {
+    if (scrolledView_ == shownView() && scrolled_ != 0 && scrolled_ == std::round(scrolled_)) {
         const auto lines = std::make_shared<const PlottedLines>(plottedLines());
-        const View now = view_;
-        for (const float wheel : {scrolled_, scrolled_, scrolled_}) {
-            scroll(wheel);
-            upcoming.push_back({lines, view_});
+        const View now = view_, spaceNow = space_.view;
+        for (int i = 0; i < 3; ++i) {
+            if (settings_.space) zoomSpace(std::pow(0.88, scrolled_));
+            else scroll(scrolled_);
+            upcoming.push_back({lines, shownView()});
         }
         view_ = now;
+        space_.view = spaceNow;
     }
     for (const int steps : {-1, 1, -2, 2}) {
         const History::State* state = history_.nearby(steps);
         if (!state) continue;
         PlottedLines lines = settings;
+        bool folderShown = true;
         for (const History::Entry& e : state->rows) {
+            if (e.data.input.isFolder) folderShown = e.data.visible;
             lines.inputs.push_back(e.data.input);
-            lines.visible.push_back(e.data.visible);
+            lines.visible.push_back(e.data.visible && (folderShown || !e.data.inFolder));
         }
         upcoming.push_back({std::make_shared<const PlottedLines>(std::move(lines)),
-                            inCurrentAxes(state->view)});
+                            settings_.space ? state->space.view : inCurrentAxes(state->view)});
     }
     plotter_.prepare(std::move(upcoming));
 }
@@ -686,43 +778,48 @@ void App::updateIntersections() {
 void App::renderCurves() {
     const ImGuiIO& io = ImGui::GetIO();
     const float s = io.DisplayFramebufferScale.x;
-    renderer_.draw(items_, view_, int(std::lround(graphPos_.x * s)),
-                   int(std::lround(graphPos_.y * s)), int(std::lround(view_.width * s)),
-                   int(std::lround(view_.height * s)),
-                   int(std::lround(io.DisplaySize.y * io.DisplayFramebufferScale.y)), s,
-                   frameTime());
+    const int x = int(std::lround(graphPos_.x * s)), y = int(std::lround(graphPos_.y * s)),
+              width = int(std::lround(view_.width * s)), height = int(std::lround(view_.height * s)),
+              all = int(std::lround(io.DisplaySize.y * io.DisplayFramebufferScale.y));
+    // The other one has nothing to draw, and frees what it had.
+    renderer_.draw(settings_.space ? std::vector<CurveRenderer::Item>{} : items_, view_, x, y, width, height, all,
+                   s, frameTime());
+    if (settings_.space)
+        scene_.draw(items_, marks_, space_.view, projection_, x, y, width, height, all, s, frameTime());
+    else scene_.clear();
 }
 
 // ---------------------------------------------------------------- grid
+
+std::vector<App::Tick> App::evenTicks(double low, double high, double unitsPerPixel, const std::string& typed) {
+    std::vector<Tick> result;
+    const auto step = parseConstant(typed);
+    const bool chosen = step && *step > 0;
+    const Ticks t = chosen ? Ticks(unitsPerPixel, *step) : Ticks(unitsPerPixel);
+    const bool pi = chosen && (typed.find('p') != typed.npos || typed.find("π") != typed.npos ||
+                               typed.find("tau") != typed.npos);
+    const double every = std::round(t.major / t.minor), last = std::floor(high / t.minor);
+    for (double k = std::ceil(low / t.minor); k <= last; ++k) {
+        const double value = k * t.minor;
+        const bool major = std::fmod(k, every) == 0;
+        std::string label;
+        if (major && k != 0) {
+            if (pi) label = multipleOfPi(value).value_or("");
+            // Steps like 0.25 need more digits than their size says.
+            if (label.empty()) label = chosen ? shortNumber(value, 10) : tickLabel(value, t.major);
+        }
+        result.push_back({value, major, std::move(label)});
+    }
+    return result;
+}
 
 std::vector<App::Tick> App::ticks(bool isX) const {
     const double center = isX ? view_.cx : view_.cy, units = isX ? view_.unitsX : view_.unitsY;
     const double half = (isX ? view_.width : view_.height) / 2 * units;
     const double low = center - half, high = center + half;
+    if (!(isX ? view_.logX : view_.logY)) return evenTicks(low, high, units, (isX ? settings_.x : settings_.y).step);
+
     std::vector<Tick> result;
-
-    if (!(isX ? view_.logX : view_.logY)) {
-        const std::string& typed = (isX ? settings_.x : settings_.y).step;
-        const auto step = parseConstant(typed);
-        const bool chosen = step && *step > 0;
-        const Ticks t = chosen ? Ticks(units, *step) : Ticks(units);
-        const bool pi = chosen && (typed.find('p') != typed.npos || typed.find("π") != typed.npos ||
-                                   typed.find("tau") != typed.npos);
-        const double every = std::round(t.major / t.minor), last = std::floor(high / t.minor);
-        for (double k = std::ceil(low / t.minor); k <= last; ++k) {
-            const double value = k * t.minor;
-            const bool major = std::fmod(k, every) == 0;
-            std::string label;
-            if (major && k != 0) {
-                if (pi) label = multipleOfPi(value).value_or("");
-                // Steps like 0.25 need more digits than their size says.
-                if (label.empty()) label = chosen ? shortNumber(value, 10) : tickLabel(value, t.major);
-            }
-            result.push_back({value, major, std::move(label)});
-        }
-        return result;
-    }
-
     const double decade = 1 / units; // in pixels
     auto text = [](double value) { return shortNumber(value, value >= 1e-4 && value < 1e6 ? 12 : 6); };
     if (decade > 1200) {
@@ -967,7 +1064,7 @@ void App::drawPoints(ImDrawList* dl, bool hovered) const {
                           : std::nullopt;
     for (int i = 0; i < int(rows_.size()); ++i) {
         const Row& r = rows_[i];
-        if (!r.visible || r.analysis.kind != Kind::Points) continue;
+        if (!r.shown || r.analysis.kind != Kind::Points) continue;
         connectPoints(dl, r);
         for (std::size_t k = 0; k < r.analysis.points.size(); ++k) {
             const double x = r.analysis.points[k].x.value, y = r.analysis.points[k].y.value;
@@ -975,7 +1072,8 @@ void App::drawPoints(ImDrawList* dl, bool hovered) const {
             if ((view_.logX && x <= 0) || (view_.logY && y <= 0)) continue;
             const ImVec2 p = toScreen(x, y);
             const Style& s = r.columnStyle(r.analysis.points[k].column);
-            const ImU32 color = this->color(s);
+            const Color base = baseColor(s, k);
+            const ImU32 color = toColor(base, s.opacity);
             const float stroke = std::max(1.5f, s.pointSize / 5);
             const bool highlighted = near && near->row == i && near->point == k;
             const bool movable = isMovable(r.analysis.points[k].x) || isMovable(r.analysis.points[k].y);
@@ -983,14 +1081,13 @@ void App::drawPoints(ImDrawList* dl, bool hovered) const {
             const float growth = dragged ? dragGrowth_ : 0;
             const float radius = s.pointSize / 2 + 3 * growth;
             if (movable || highlighted) {
-                Style ring = s;
-                ring.opacity *= highlighted ? 0.4f : 0.25f;
-                dl->AddCircleFilled(p, radius + kRing, this->color(ring));
+                const float opacity = s.opacity * (highlighted ? 0.4f : 0.25f);
+                dl->AddCircleFilled(p, radius + kRing, toColor(base, opacity));
             }
             if (highlighted) {
                 readout = &s;
                 readoutAt = p;
-                readoutText = coordinates(x, y);
+                readoutText = r.analysis.isComplex ? valueText(r.analysis, k, 6) : coordinates(x, y);
                 onCurve = false;
             }
             if (s.point == PointStyle::Filled) {
@@ -1004,7 +1101,9 @@ void App::drawPoints(ImDrawList* dl, bool hovered) const {
                 dl->AddLine({p.x - d, p.y + d}, {p.x + d, p.y - d}, color, stroke);
             }
             if (s.label && !(highlighted && s.labelText.empty())) {
-                const std::string text = s.labelText.empty() ? coordinates(x, y) : s.labelText;
+                const std::string text = !s.labelText.empty() ? labelText(s.labelText)
+                                         : r.analysis.isComplex ? valueText(r.analysis, k, 6)
+                                                                : coordinates(x, y);
                 outlinedText(dl, {p.x + radius + kRing, p.y - radius - ImGui::GetFontSize()}, color, blend(0), text);
             }
         }

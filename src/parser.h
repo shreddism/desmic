@@ -15,9 +15,12 @@ struct Failure {
     std::string message;
     std::string missing{};  // the undefined variable that caused it
     bool wrongType = false; // a point where a number is needed, or the reverse
+    bool needsComplex = false; // would work in complex mode
+    bool needsSpace = false;   // would work in 3D mode
 };
 [[noreturn]] void fail(std::string message);
 [[noreturn]] void failType(std::string message);
+[[noreturn]] void failWithoutSpace(std::string message);
 // Fails unless a function got as many arguments as it takes.
 void checkCount(const std::string& function, std::size_t given, std::size_t wanted);
 
@@ -42,6 +45,7 @@ int nesting(const Token& t);             // 1 for ( [ {, -1 for ) ] }, otherwise
 bool endsOperand(const Token& t);        // whether something that has a value can end with it
 bool isDigit(char c);
 bool isAlpha(char c);
+std::vector<std::string> functionNames(); // all that are built in
 bool isNote(std::string_view line); // starts with a quotation mark
 
 // ---------------------------------------------------------------- syntax tree
@@ -55,8 +59,8 @@ struct Node {
         Name,
         Operation,
         Call,          // of a defined function, or its derivative if `count` > 0
-        Tuple,         // a point
-        Member,        // P.x or P.y; `name` is the coordinate
+        Tuple,         // a point, with two or three coordinates
+        Member,        // P.x, P.y or P.z; `name` is the coordinate
         Comparison,    // kids related by `relations`, e.g. 0 < x <= 1
         Piecewise,     // condition, value, condition, value, ..., and maybe a final value
         List,          // items, with an Ellipsis standing for the numbers in a range
@@ -67,6 +71,7 @@ struct Node {
         Loop,          // `op` from kids[0] to kids[1] over kids[2], with the variable `name`
         Derivative,    // of kids[0] with respect to `name`, `count` times
         With,          // kids[0] where each names[i] is kids[i + 1]
+        Assign,        // an action that sets `name` to kids[0]
     } type;
     double number = 0;
     std::string name{};
@@ -74,7 +79,7 @@ struct Node {
     std::vector<NodePtr> kids{};
     std::vector<std::string> relations{};
     std::vector<std::string> names{};
-    int count = 0;
+    int count = 0; // of derivatives. For a ListFunction, a number that tells it apart from others.
     std::size_t begin = 0, end = 0; // where a literal number or a derivative is in the line
 };
 

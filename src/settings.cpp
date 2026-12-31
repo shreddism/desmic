@@ -23,12 +23,27 @@ ImU32 toColor(const Color& c, float opacity) {
     return ImGui::ColorConvertFloat4ToU32({c[0], c[1], c[2], opacity});
 }
 
+Color App::blendColor(float amount) const {
+    const Color &from = preferences_.theme.background, &to = preferences_.theme.text;
+    Color c;
+    for (std::size_t i = 0; i < 3; ++i) c[i] = from[i] + amount * (to[i] - from[i]);
+    return c;
+}
+
 ImU32 App::blend(float amount, float alpha) const {
     return ImGui::ColorConvertFloat4ToU32(
         mix(preferences_.theme.background, preferences_.theme.text, amount, alpha));
 }
 
-Color App::baseColor(const Style& s) const {
+const std::vector<Color>* App::namedColor(const std::string& name) const {
+    for (const auto& [other, colors] : namedColors_)
+        if (other == name && !colors.empty()) return &colors;
+    return nullptr;
+}
+
+Color App::baseColor(const Style& s, std::size_t item) const {
+    if (!s.colorName.empty())
+        if (const auto* named = namedColor(s.colorName)) return (*named)[item % named->size()];
     const auto& colors = preferences_.theme.colors;
     return s.swatch >= 0 && s.swatch < int(colors.size()) ? colors[std::size_t(s.swatch)] : s.color;
 }
@@ -97,17 +112,26 @@ void App::drawSettings() {
     ImGui::EndDisabled();
     ImGui::Checkbox("Axis numbers", &s.showNumbers);
     ImGui::SameLine(half);
-    ImGui::BeginDisabled(!s.showGrid || s.x.isLog || s.y.isLog);
-    ImGui::Checkbox("Polar grid", &s.polarGrid);
-    ImGui::EndDisabled();
-    if (s.x.isLog || s.y.isLog)
-        ImGui::SetItemTooltip("Not available with logarithmic axes");
+    if (s.space) {
+        ImGui::Checkbox("Box", &s.showBox);
+        ImGui::Checkbox("Perspective", &s.perspective);
+        ImGui::SetItemTooltip("Show what's closer larger");
+        ImGui::SeparatorText("Axes");
+        for (int axis = 0; axis < 3; ++axis) drawSpaceAxisSettings(axis);
+    } else {
+        ImGui::BeginDisabled(!s.showGrid || s.x.isLog || s.y.isLog);
+        ImGui::Checkbox("Polar grid", &s.polarGrid);
+        ImGui::EndDisabled();
+        if (s.x.isLog || s.y.isLog)
+            ImGui::SetItemTooltip("Not available with logarithmic axes");
 
-    drawAxisSettings(true);
-    drawAxisSettings(false);
+        drawAxisSettings(true);
+        drawAxisSettings(false);
+    }
 
     ImGui::SeparatorText("Angles");
-    int degrees = s.degrees;
+    ImGui::BeginDisabled(s.complex);
+    int degrees = s.usesDegrees();
     bool edited = ImGui::RadioButton("Radians", &degrees, 0);
     ImGui::SameLine(half);
     edited |= ImGui::RadioButton("Degrees", &degrees, 1);
@@ -115,6 +139,10 @@ void App::drawSettings() {
         s.degrees = degrees != 0;
         changed_ = true;
     }
+    ImGui::EndDisabled();
+    if (ImGui::Checkbox("Complex mode", &s.complex)) changed_ = true;
+    ImGui::SetItemTooltip("Makes i the imaginary unit and draws complex numbers as points.\n"
+                          "sqrt(-1) is i then, and angles are in radians.");
 
     ImGui::SeparatorText("Appearance");
     if (ImGui::Button("Theme...")) ImGui::OpenPopup("theme");
@@ -132,6 +160,14 @@ void App::drawSettings() {
     ImGui::Separator();
     if (ImGui::Button("Advanced...")) ImGui::OpenPopup("advanced");
     drawAdvanced();
+    ImGui::SameLine(half);
+    if (ImGui::Button(s.space ? "2D mode" : "3D mode")) {
+        setSpace(!s.space);
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SetItemTooltip(s.space ? "Back to a graph in the plane"
+                                  : "Graph surfaces, curves and points in space, with z as the third coordinate.\n"
+                                    "The expressions stay the same.");
     ImGui::EndPopup();
     ImGui::PopStyleVar();
 }
@@ -148,34 +184,11 @@ void App::drawAxisSettings(bool isX) {
     const double center = isX ? view_.cx : view_.cy;
     const double half = (isX ? view_.width * view_.unitsX : view_.height * view_.unitsY) / 2;
     const double shown[2] = {fromAxis(center - half, axis.isLog), fromAxis(center + half, axis.isLog)};
-    int edited = -1;
-    const float fieldWidth = 90;
-    for (int i = 0; i < 2; ++i) {
-        const int id = (isX ? 0 : 2) + i;
-        // Follow the view, except in the field being typed in.
-        if (editedRange_ != id) {
-            rangeText_[id] = shortNumber(shown[i], 6);
-            // The parser reads "e" as a constant, so scientific notation won't do.
-            if (rangeText_[id].find('e') != std::string::npos)
-                rangeText_[id] = formatNumber(std::strtod(rangeText_[id].c_str(), nullptr));
-        }
-        ImGui::PushID(i);
-        if (i) ImGui::SameLine();
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(i == 0 ? "From" : "to");
-        ImGui::SameLine(i == 0 ? 62.f : 0.f);
-        ImGui::SetNextItemWidth(fieldWidth);
-        ImGui::InputText("##range", &rangeText_[id], ImGuiInputTextFlags_AutoSelectAll);
-        if (ImGui::IsItemActive()) editedRange_ = id;
-        else if (editedRange_ == id) editedRange_ = -1;
-        if (ImGui::IsItemEdited()) edited = i;
-        ImGui::PopID();
-    }
-    if (edited >= 0) {
-        const auto typed = parseConstant(rangeText_[(isX ? 0 : 2) + edited]);
-        const double bound = typed ? toAxis(*typed, axis.isLog) : NAN;
-        const double low = edited == 0 ? bound : center - half;
-        const double high = edited == 1 ? bound : center + half;
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("From");
+    ImGui::SameLine(62);
+    drawRangeFields(isX ? 0 : 2, shown, [&](double from, double to) {
+        const double low = toAxis(from, axis.isLog), high = toAxis(to, axis.isLog);
         const double units = (high - low) / (isX ? view_.width : view_.height);
         const double middle = low + (high - low) / 2;
         // Incomplete or impossible input leaves the view alone.
@@ -183,7 +196,8 @@ void App::drawAxisSettings(bool isX) {
             (isX ? view_.cx : view_.cy) = middle;
             (isX ? view_.unitsX : view_.unitsY) = units;
         }
-    }
+    });
+    const float fieldWidth = 90;
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Step");
     ImGui::SameLine(62);
@@ -198,6 +212,38 @@ void App::drawAxisSettings(bool isX) {
     ImGui::SetNextItemWidth(fieldWidth);
     ImGui::InputText("##label", &axis.label);
     ImGui::PopID();
+}
+
+// Two fields for a range, which call `apply` when one is edited. The other keeps its value.
+void App::drawRangeFields(int firstField, const double (&shown)[2],
+                          const std::function<void(double, double)>& apply) {
+    int edited = -1;
+    for (int i = 0; i < 2; ++i) {
+        const int id = firstField + i;
+        // Follow the view, except in the field being typed in.
+        if (editedRange_ != id) {
+            rangeText_[id] = shortNumber(shown[i], 6);
+            // The parser reads "e" as a constant, so scientific notation won't do.
+            if (rangeText_[id].find('e') != std::string::npos)
+                rangeText_[id] = formatNumber(std::strtod(rangeText_[id].c_str(), nullptr));
+        }
+        ImGui::PushID(i);
+        if (i) {
+            ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("to");
+            ImGui::SameLine();
+        }
+        ImGui::SetNextItemWidth(90);
+        ImGui::InputText("##range", &rangeText_[id], ImGuiInputTextFlags_AutoSelectAll);
+        if (ImGui::IsItemActive()) editedRange_ = id;
+        else if (editedRange_ == id) editedRange_ = -1;
+        if (ImGui::IsItemEdited()) edited = i;
+        ImGui::PopID();
+    }
+    if (edited < 0) return;
+    const double typed = parseConstant(rangeText_[firstField + edited]).value_or(NAN);
+    apply(edited == 0 ? typed : shown[0], edited == 1 ? typed : shown[1]);
 }
 
 void App::drawTheme() {

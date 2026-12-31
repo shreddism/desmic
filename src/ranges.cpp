@@ -102,13 +102,18 @@ bool hasRange(Op op) {
     switch (op) {
     case Op::Mod: case Op::Atan2: case Op::Gcd: case Op::Lcm: case Op::Choose: case Op::Permute:
     case Op::Factorial: case Op::Digamma: case Op::ExpMoment: case Op::TrigMoment: case Op::MeanPow:
-    case Op::MeanPowOdd: case Op::MeanPowEven:
+    case Op::MeanPowOdd: case Op::MeanPowEven: case Op::Statistic:
         return false;
     default: return !isLoop(op);
     }
 }
 
-void rangesOf(const Program& program, const Range* x, const Range* y, Range* out, std::size_t total) {
+void rangesOf(const Program& program, const Range* x, const Range* y, Range* out, std::size_t n) {
+    rangesOf(program, x, y, nullptr, out, n);
+}
+
+void rangesOf(const Program& program, const Range* x, const Range* y, const Range* z, Range* out,
+              std::size_t total) {
     // For each register, those for the lower ends and then those for the upper ones
     const std::size_t block = std::clamp<std::size_t>(32768 / program.registers, 4, kBlock);
     thread_local std::vector<double> memory;
@@ -123,6 +128,7 @@ void rangesOf(const Program& program, const Range* x, const Range* y, Range* out
         for (std::size_t k = 0; k < n; ++k) {
             lows(0)[k] = x[at + k].low, highs(0)[k] = x[at + k].high;
             lows(1)[k] = y[at + k].low, highs(1)[k] = y[at + k].high;
+            if (z) lows(2)[k] = z[at + k].low, highs(2)[k] = z[at + k].high;
         }
         for (const Instr& i : program.code) {
             const double *aLow = lows(i.a), *aHigh = highs(i.a);

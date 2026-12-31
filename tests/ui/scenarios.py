@@ -8,7 +8,8 @@ import os
 import time
 from math import cos, exp, hypot, sin
 
-from driver import (ADD, ADD_EXPRESSION, ADD_NOTE, ADD_TABLE, ADVANCED, DETAIL_MAX, DETAIL_MIN,
+from driver import (ADD, ADD_EXPRESSION, ADD_FOLDER, ADD_NOTE, ADD_TABLE, ADVANCED, DETAIL_MAX,
+                    DETAIL_MIN, FUNCTIONS, MODE,
                     REDO, REMEMBER, RESET, SETTINGS, SIMPLIFICATION, UNDO, WIDTH, Failed, handle)
 
 ALL = {}
@@ -20,6 +21,22 @@ def scenario(*rows, document=""):
         ALL[function.__name__] = function, document + "".join(f"row {r}\n" for r in rows)
         return function
     return add
+
+
+def COLLAPSE(i):
+    return 56, handle(i)[1]
+
+
+def RUN(i):  # below a slider
+    return 65, 169
+
+
+def REPEAT(i):
+    return 125, 169
+
+
+def is_colored(pixel):
+    return max(pixel) - min(pixel) > 60
 
 
 def is_blue(pixel):
@@ -243,7 +260,7 @@ def text_size(app):
             return [line for line in f if line.startswith("expression-size")]
     app.shot()
     app.click(*SETTINGS)
-    app.drag((1160, 652), (1300, 652))
+    app.drag((1160, 680), (1300, 680))
     app.expect("the size", sizes, ["expression-size 36\n"])
     app.shot()
     app.key("Escape")
@@ -612,6 +629,190 @@ def brackets(app):
     app.type("{x>0:|x|,1/(x+2")
     app.expect_rows("y=x", "{x>0:|x|,1/(x+2)}")
     app.key("Up")
+    app.shot()
+
+
+def structure(app):
+    """The rows, with > in front of folders and + in front of what's in one."""
+    rows = []
+    for line in app.session():
+        key, _, value = line.partition(" ")
+        if key == "row":
+            rows.append(value)
+        elif key == "folder":
+            rows[-1] = ">" + rows[-1]
+        elif key == "in-folder":
+            rows[-1] = "+" + rows[-1]
+    return rows
+
+
+def expect_structure(app, *expected):
+    app.expect("the folders", lambda: structure(app), list(expected))
+
+
+@scenario()
+def folders(app):
+    """Making a folder, writing in it, collapsing and hiding it, and undo."""
+    app.type("y=1")
+    app.click(*ADD)
+    app.click(*ADD_FOLDER)
+    app.type("Lines")
+    app.key("Return")
+    app.type("y=3")
+    app.key("Return")
+    app.type("y=5")
+    expect_structure(app, "y=1", ">Lines", "+y=3", "+y=5")
+    app.shot()
+    app.key("Down")
+    app.type("y=7")
+    expect_structure(app, "y=1", ">Lines", "+y=3", "+y=5", "y=7")
+    line = app.at(-5, 3)
+    shown = lambda: is_colored(app.pixel(*line))
+    app.wait(shown, "a line from the folder")
+    app.click(*handle(1))  # hides what's in it
+    app.wait(lambda: not shown(), "it to be hidden")
+    app.expect("only the folder is hidden", lambda: len(app.lines("hidden")), 1)
+    app.click(*handle(1))
+    app.wait(shown, "it to be shown again")
+
+    app.click(*COLLAPSE(1))
+    app.expect("it's collapsed", lambda: len(app.lines("collapsed")), 1)
+    if not shown():
+        raise Failed("Collapsing hides the line")
+    app.shot()
+    app.click(150, handle(1)[1])
+    app.key("Down")  # over what isn't listed
+    app.type("+1")
+    expect_structure(app, "y=1", ">Lines", "+y=3", "+y=5", "y=7+1")
+    app.click(*COLLAPSE(1))
+    app.click(317, handle(1)[1])  # deletes it with everything in it
+    expect_structure(app, "y=1", "y=7+1")
+    app.ctrl("z")
+    expect_structure(app, "y=1", ">Lines", "+y=3", "+y=5", "y=7+1")
+    app.click(*handle(1), which=3)
+    app.shot()
+    app.click(handle(1)[0] + 40, handle(1)[1] + 18)  # Ungroup
+    expect_structure(app, "y=1", "y=3", "y=5", "y=7+1")
+    app.ctrl("z")
+    expect_structure(app, "y=1", ">Lines", "+y=3", "+y=5", "y=7+1")
+
+
+@scenario("y=1", "F\n folder", "y=3\n in-folder", "y=5", "G\n folder")
+def folder_dragging(app):
+    """Rows go in and out of folders, and folders move with what's in them."""
+    expect_structure(app, "y=1", ">F", "+y=3", "y=5", ">G")
+    app.drag(handle(0), handle(1))
+    expect_structure(app, ">F", "+y=1", "+y=3", "y=5", ">G")
+    app.drag((39, handle(2)[1]), handle(3))
+    expect_structure(app, ">F", "+y=1", "y=5", "y=3", ">G")
+    app.drag(handle(0), handle(3))
+    expect_structure(app, "y=5", "y=3", ">F", "+y=1", ">G")
+    app.drag(handle(2), handle(4))
+    expect_structure(app, "y=5", "y=3", ">G", ">F", "+y=1")
+    app.drag((39, handle(4)[1]), handle(5))  # onto the blank line
+    expect_structure(app, "y=5", "y=3", ">G", ">F", "y=1")
+    app.click(150, handle(2)[1])
+    app.click(*ADD)
+    app.click(*ADD_EXPRESSION)
+    app.type("a=2")
+    expect_structure(app, "y=5", "y=3", ">G", "+a=2", ">F", "y=1")
+    for _ in range(3):
+        app.key("BackSpace")
+    expect_structure(app, "y=5", "y=3", ">G", "+", ">F", "y=1")
+    app.key("BackSpace")
+    expect_structure(app, "y=5", "y=3", ">G", ">F", "y=1")
+
+
+@scenario("y=2x")
+def function_menu(app):
+    """Choosing a function types it where the caret was."""
+    app.click(150, 57)
+    app.key("End")
+    app.type("+")
+    app.click(*FUNCTIONS)
+    app.shot()
+    app.type("hyperbolic cos")
+    app.shot()
+    app.key("Return")
+    app.type("x")
+    app.expect_rows("y=2x+cosh(x)")
+    app.type(")-1")  # the bracket that's already there
+    app.expect_rows("y=2x+cosh(x)-1")
+    app.click(*FUNCTIONS)
+    app.type("sqrt")
+    app.key("Return")
+    app.type("9")
+    app.expect_rows("y=2x+cosh(x)-1sqrt(9)")
+    app.key("Down")
+    app.click(*FUNCTIONS)
+    app.click(200, 122)  # the first in the list
+    app.type("1")
+    app.expect_rows("y=2x+cosh(x)-1sqrt(9)", "sin(1)")
+    app.click(*FUNCTIONS)
+    app.key("Escape")
+    app.settle()
+    app.expect_rows("y=2x+cosh(x)-1sqrt(9)", "sin(1)")
+
+
+@scenario("a = 1", "a -> a + 1", "(2, 3)\n on-click a -> 10a",
+          "polygon((-8,-8),(-2,-8),(-2,-2),(-8,-2))\n on-click a -> 0",
+          "b = 2\n slider-min 0\n slider-max 3\n slider-step", "b -> b + 5")
+def actions(app):
+    """Running actions with buttons, clicks and by themselves."""
+    first = lambda: app.rows()[0]
+    app.shot()
+    app.click(*RUN(1))
+    app.expect("one more", first, "a = 2")
+    app.click(*RUN(1))
+    app.expect("one more", first, "a = 3")
+    app.ctrl("z")
+    app.expect("undone", first, "a = 2")
+    app.click(*app.at(2, 3))
+    app.expect("a click on the point", first, "a = 20")
+    app.click(*app.at(-5, -5))
+    app.expect("a click in the polygon", first, "a = 0")
+    app.click(*app.at(5, -5))
+    app.settle()
+    app.expect("a click on nothing", first, "a = 0")
+    app.click(65, 414)  # the other one's button
+    app.expect("the slider's maximum", lambda: app.rows()[4], "b = 3")
+
+
+@scenario("a = 0", "a -> a + 1\n interval 100", "b = 0")
+def repeating(app):
+    """An action that repeats isn't something to undo, and stops."""
+    first = lambda: float(app.rows()[0][4:])
+    app.click(*REPEAT(1))
+    time.sleep(2.5)  # nothing is saved until it stops
+    app.click(*REPEAT(1))
+    app.wait(lambda: first() != 0, "it to repeat")
+    last = first()
+    if not 15 <= last <= 30:
+        raise Failed(f"It ran {last} times in 2.5 seconds")
+    app.settle()
+    app.expect("it stopped", first, last)
+    app.ctrl("z")
+    app.settle()
+    app.expect("nothing to undo", first, last)
+
+
+@scenario("random()", "C = rgb(0, 0, 255)", "y = 2", "a = 3")
+def colors_and_copies(app):
+    """New random numbers, a color from a variable, and copies of rows."""
+    app.shot()
+    before = app.lines("seed")
+    app.click(120, 118)  # New random numbers
+    app.wait(lambda: app.lines("seed") not in (before, []), "another seed")
+    app.click(22, 220, which=3)
+    app.click(44, 269)  # the color
+    app.expect("its color", lambda: app.lines("color-name"), ["color-name C"])
+    app.wait(lambda: is_blue(app.pixel(*app.at(5, 2))), "a blue line")
+    app.click(60, 487)  # Duplicate
+    app.expect_rows("random()", "C = rgb(0, 0, 255)", "y = 2", "y = 2", "a = 3")
+    app.expect("the same style", lambda: app.lines("color-name"), ["color-name C"] * 2)
+    app.click(22, 303, which=3)
+    app.click(60, 318)
+    app.expect_rows("random()", "C = rgb(0, 0, 255)", "y = 2", "y = 2", "a = 3", "a_1 = 3")
     app.shot()
 
 
@@ -1248,11 +1449,30 @@ def settings(app):
                ["polar-grid", "degrees", "x-label time", "x-step pi/2"])
 
 
+@scenario("z = 1 + 2i", "z^2", "y = sqrt(-1)x")
+def complex_mode(app):
+    """Turning it on from an error, dragging a complex number, and the setting."""
+    app.shot()
+    app.click(130, 118)  # Turn on complex mode
+    app.expect("the mode", lambda: app.lines("complex"), ["complex"])
+    app.shot()
+    app.drag(app.at(1, 2), app.at(3, -1))
+    app.expect("the number to move", lambda: app.rows()[0], "z = 3 - 1i")
+    app.drag(app.at(3, -1), app.at(-2, 4))
+    app.expect("the number to move back", lambda: app.rows()[0], "z = -2 + 4i")
+    app.shot()
+    app.click(*SETTINGS)
+    app.shot()
+    app.click(1146, 544)  # Degrees, which this mode doesn't have
+    app.click(971, 579)  # Complex mode
+    app.expect("the mode", lambda: app.lines("complex", "degrees"), [])
+
+
 @scenario("y=x")
 def theme(app):
     """Choosing colors, which stay after a restart."""
     app.click(*SETTINGS)
-    app.click(1010, 614)
+    app.click(1010, 643)
     app.shot()
     app.click(1101, 442)  # Dark
     app.click(1059, 483)  # Background
@@ -1315,3 +1535,99 @@ def idle(app):
     app.settle()
     if (used := app.cpu(4)) > 1:
         raise Failed(f"Used {used / 100} s of processor time in 4 s")
+
+
+# ---------------------------------------------------------------- 3D
+
+
+def numbers(text):
+    return [float(n) for n in text.strip("()").split(",")]
+
+
+@scenario("z=x^2-y^2", "(1,2,3)")
+def space_mode(app):
+    """Into 3D and back, with one list and a view for each; rotating, zooming, undo, restarting."""
+    middle = 810, 400
+    app.expect("nothing in 2D", lambda: is_colored(app.pixel(830, 420)), False)
+    app.click(115, 133)  # Switch to 3D mode
+    app.expect("the mode", lambda: app.lines("3d"), ["3d"])
+    app.expect("a surface", lambda: is_colored(app.pixel(830, 420)), True)
+    app.shot()
+    app.click(*SETTINGS)
+    app.shot()
+    app.key("Escape")
+    app.drag(middle, (910, 450))
+    unit = 10 / 800
+    app.expect("the angles", app.space_view, [0, 0, 0, unit, unit, unit, -10, 42])
+    app.shot()
+    app.ctrl("z")
+    app.expect("the angles before", app.space_view, [0, 0, 0, unit, unit, unit, 30, 22])
+    app.ctrl("y")
+    app.expect("the angles again", app.space_view, [0, 0, 0, unit, unit, unit, -10, 42])
+    app.move(*middle)
+    app.scroll(1)
+    zoomed = round(unit * 0.88, 4)
+    app.expect("the zoom", app.space_view, [0, 0, 0, zoomed, zoomed, zoomed, -10, 42])
+    app.settle()
+    app.quit()
+    app.start()
+    app.expect("a surface after a restart", lambda: is_colored(app.pixel(650, 610)), True)
+    app.click(*SETTINGS)
+    app.click(1152, 726)  # 2D mode
+    app.expect("the mode", lambda: app.lines("3d"), [])
+    app.expect("nothing in 2D", lambda: is_colored(app.pixel(650, 610)), False)
+    app.expect_rows("z=x^2-y^2", "(1,2,3)")
+    app.click(*SETTINGS)
+    app.click(*MODE)
+    app.expect("the mode", lambda: app.lines("3d"), ["3d"])
+    app.expect("the same view", app.space_view, [0, 0, 0, zoomed, zoomed, zoomed, -10, 42])
+    app.click(*RESET)
+    app.expect("the default view", app.space_view, [0, 0, 0, unit, unit, unit, 30, 22])
+
+
+@scenario("(1,2,3)", "a=2", "(a,-1,0)", document="desmic 1\n3d\n")
+def space_points(app):
+    """Dragging points in 3D: at the same height, and up with Shift. Sliders follow."""
+    def expect(row, *place):
+        app.wait(lambda: all(abs(a - b) < 0.06 for a, b in zip(numbers(app.rows()[row]), place)),
+                 f"the point to be at {place}")
+
+    app.move(*app.in_space(1, 2, 3))
+    time.sleep(0.3)  # software rendering can be behind at first
+    app.drag(app.in_space(1, 2, 3), app.in_space(3, -1, 3))
+    expect(0, 3, -1, 3)
+    app.shot()
+    with app.holding("Shift_L"):
+        app.drag(app.in_space(3, -1, 3), app.in_space(3, -1, 1))
+    expect(0, 3, -1, 1)
+    app.ctrl("z")
+    expect(0, 3, -1, 3)
+    app.drag(app.in_space(2, -1, 0), app.in_space(4, 2, 0))
+    app.wait(lambda: abs(float(app.rows()[1].split("=")[1]) - 4) < 0.06, "the slider to be at 4")
+    app.move(*app.in_space(4, 2, 0))
+    app.settle()
+    app.shot()
+    if (used := app.cpu(3)) > 1:
+        raise Failed(f"Used {used / 100} s of processor time in 3 s")
+
+
+@scenario("y=x^2", "(cos(u),sin(u),v)", document="desmic 1\n3d\n")
+def space_ranges(app):
+    """Extending a curve to 3D, and the ranges of a surface's two parameters."""
+    app.expect("only a line", lambda: is_colored(app.pixel(*map(round, app.in_space(1, 1, 2)))), False)
+    app.click(*handle(0), which=3)
+    time.sleep(0.3)
+    app.shot()
+    app.click(76, 183)  # Extend to 3D
+    app.key("Escape")
+    app.expect("the setting", lambda: app.lines("extended"), ["extended"])
+    app.expect("a surface", lambda: is_colored(app.pixel(*map(round, app.in_space(1, 1, 2)))), True)
+    app.click(220, 134)
+    app.type("2pi")
+    app.click(220, 168)
+    app.type("3")
+    app.expect("the ranges", lambda: app.lines("to", "to-2"), ["to 2pi", "to-2 3"])
+    app.shot()
+    unit = 10 / 800
+    app.fingers([(760, 400), (860, 400)], [(710, 400), (910, 400)])
+    app.wait(lambda: app.space_view() and abs(app.space_view()[3] - unit / 2) < 1e-3, "the pinch to zoom")

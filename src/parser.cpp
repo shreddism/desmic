@@ -1,9 +1,11 @@
 #include "parser.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <optional>
 #include <utility>
 
@@ -11,6 +13,7 @@ namespace desmic {
 
 void fail(std::string message) { throw Failure{std::move(message)}; }
 void failType(std::string message) { throw Failure{std::move(message), {}, true}; }
+void failWithoutSpace(std::string message) { throw Failure{std::move(message), {}, false, false, true}; }
 void checkCount(const std::string& function, std::size_t given, std::size_t wanted) {
     if (given != wanted)
         fail("'" + function + "' takes " + std::to_string(wanted) +
@@ -38,11 +41,14 @@ constexpr Builtin kBuiltins[] = {
     {"arcsinh", Op::Asinh}, {"arccosh", Op::Acosh}, {"arctanh", Op::Atanh},
     {"asinh", Op::Asinh}, {"acosh", Op::Acosh}, {"atanh", Op::Atanh},
     {"sec", Op::Cos, "arcsec", Reciprocal::Result}, {"csc", Op::Sin, "arccsc", Reciprocal::Result},
-    {"cot", Op::Tan, "arccot", Reciprocal::Result}, {"sech", Op::Cosh, nullptr, Reciprocal::Result},
-    {"csch", Op::Sinh, nullptr, Reciprocal::Result}, {"coth", Op::Tanh, nullptr, Reciprocal::Result},
+    {"cot", Op::Tan, "arccot", Reciprocal::Result}, {"sech", Op::Cosh, "arcsech", Reciprocal::Result},
+    {"csch", Op::Sinh, "arccsch", Reciprocal::Result}, {"coth", Op::Tanh, "arccoth", Reciprocal::Result},
     {"arcsec", Op::Acos, nullptr, Reciprocal::Argument},
     {"arccsc", Op::Asin, nullptr, Reciprocal::Argument},
     {"arccot", Op::Atan, nullptr, Reciprocal::Argument},
+    {"arcsech", Op::Acosh, nullptr, Reciprocal::Argument},
+    {"arccsch", Op::Asinh, nullptr, Reciprocal::Argument},
+    {"arccoth", Op::Atanh, nullptr, Reciprocal::Argument},
     {"sqrt", Op::Sqrt}, {"cbrt", Op::Cbrt}, {"root", Op::Pow}, {"exp", Op::Exp},
     {"ln", Op::Ln}, {"log", Op::Log10}, {"abs", Op::Abs}, {"sign", Op::Sign}, {"sgn", Op::Sign},
     {"floor", Op::Floor}, {"ceil", Op::Ceil}, {"round", Op::Round}, {"erf", Op::Erf},
@@ -52,9 +58,19 @@ constexpr Builtin kBuiltins[] = {
     {"distance", Op::Abs}, {"midpoint", Op::Add},
 };
 
+// Those that work on whole lists, or on something that isn't a number
 constexpr const char* kListFunctions[] = {
     "length", "count", "total", "mean", "median", "stdev", "stdevp", "var", "varp", "mad",
-    "quantile", "sort", "unique", "join", "repeat", "cov", "covp", "corr"};
+    "quantile", "quartile", "sort", "shuffle", "unique", "join", "repeat", "cov", "covp", "corr",
+    "spearman", "stats", "random",
+    "normaldist", "tdist", "chisqdist", "uniformdist", "binomialdist", "poissondist", "geodist",
+    "pdf", "cdf", "inversecdf",
+    "ztest", "ttest", "zproptest", "chisqtest", "chisqgof",
+    "null", "pleft", "pright", "score", "dof", "stderr", "estimate", "conf", "lower", "upper",
+    "histogram", "dotplot", "boxplot", "polygon", "segment", "triangle", "vector", "sphere", "rgb", "hsv", "oklab", "oklch",
+    "real", "imag", "conj", "arg"};
+// Of these, the ones that can do without arguments
+constexpr const char* kWithoutArguments[] = {"random", "normaldist", "uniformdist"};
 
 const Builtin* findBuiltin(std::string_view name) {
     for (const Builtin& b : kBuiltins)
@@ -62,18 +78,53 @@ const Builtin* findBuiltin(std::string_view name) {
     return nullptr;
 }
 
+bool needsArguments(std::string_view name) {
+    return std::none_of(std::begin(kWithoutArguments), std::end(kWithoutArguments),
+                        [&](const char* other) { return name == other; });
+}
+
 bool isLoopName(std::string_view s) { return s == "sum" || s == "prod" || s == "int"; }
 
+// Every word that's longer than a letter, by its first one. Each letter of a line is compared with
+// them, on every edit.
+struct Word {
+    std::string_view text;
+    bool isFunction;
+};
+const std::vector<Word>& wordsWith(char first) {
+    static const auto kWords = [] {
+        std::array<std::vector<Word>, 128> words;
+        for (const std::string_view w : {"pi", "tau", "theta", "rho", "phi", "infty", "for", "with", "cross"})
+            words[std::size_t(w[0])].push_back({w, false});
+        for (const std::string_view w : {"sum", "prod", "int"}) words[std::size_t(w[0])].push_back({w, true});
+        for (const Builtin& b : kBuiltins) words[std::size_t(b.name[0])].push_back({b.name, true});
+        for (const char* w : kListFunctions) words[std::size_t(w[0])].push_back({w, true});
+        for (auto& list : words) // longest first
+            std::sort(list.begin(), list.end(),
+                      [](const Word& a, const Word& b) { return a.text.size() > b.text.size(); });
+        return words;
+    }();
+    return kWords[std::size_t(first) & 127];
+}
+
 bool isFunctionName(std::string_view s) {
-    for (const char* name : kListFunctions)
-        if (s == name) return true;
-    return isLoopName(s) || findBuiltin(s);
+    const auto& words = wordsWith(s[0]);
+    return s.size() > 1 && std::any_of(words.begin(), words.end(), [&](const Word& w) {
+               return w.isFunction && w.text == s;
+           });
 }
 
 } // namespace
 
 bool isConstantName(std::string_view s) {
     return s == "e" || s == "pi" || s == "tau" || s == "infty";
+}
+
+std::vector<std::string> functionNames() {
+    std::vector<std::string> names{"sum", "prod", "int"};
+    for (const Builtin& b : kBuiltins) names.push_back(b.name);
+    names.insert(names.end(), std::begin(kListFunctions), std::end(kListFunctions));
+    return names;
 }
 
 // ---------------------------------------------------------------- lexer
@@ -99,9 +150,10 @@ bool endsOperand(const Token& t) {
 
 std::vector<Token> tokenize(std::string_view s, bool tolerant) {
     static constexpr std::pair<std::string_view, std::string_view> kUnicode[] = {
-        {"π", "pi"}, {"τ", "tau"}, {"θ", "theta"}, {"·", "*"}, {"×", "*"}, {"÷", "/"}, {"−", "-"},
+        {"π", "pi"}, {"τ", "tau"}, {"θ", "theta"}, {"ρ", "rho"}, {"φ", "phi"}, {"ϕ", "phi"},
+        {"·", "*"}, {"×", "cross"}, {"÷", "/"}, {"−", "-"},
         {"≤", "<="}, {"≥", ">="}, {"∞", "infty"}, {"√", "sqrt"}, {"∑", "sum"}, {"∏", "prod"},
-        {"∫", "int"}, {"…", "..."}, {"′", "'"}, {"’", "'"}};
+        {"∫", "int"}, {"…", "..."}, {"′", "'"}, {"’", "'"}, {"→", "->"}};
     std::vector<Token> out;
     std::size_t i = 0;
 
@@ -120,7 +172,7 @@ std::vector<Token> tokenize(std::string_view s, bool tolerant) {
                 i = j + braces;
             }
         }
-        if (base == "for" || base == "with") {
+        if (base == "for" || base == "with" || base == "cross") {
             out.push_back({Tok::Symbol, std::move(base)});
             return;
         }
@@ -147,18 +199,19 @@ std::vector<Token> tokenize(std::string_view s, bool tolerant) {
         } else if (isAlpha(c)) {
             // Adjacent letters multiply, so only take several for a known word.
             std::size_t best = 1;
-            auto consider = [&](std::string_view word) {
-                if (word.size() > best && s.substr(i).starts_with(word)) best = word.size();
-            };
-            for (const Builtin& b : kBuiltins) consider(b.name);
-            for (const char* word : kListFunctions) consider(word);
-            for (const char* word : {"pi", "tau", "theta", "infty", "for", "with", "sum", "prod", "int"})
-                consider(word);
+            for (const Word& word : wordsWith(c)) {
+                if (!s.substr(i).starts_with(word.text)) continue;
+                best = word.text.size();
+                break;
+            }
             i += best;
             name(std::string(s.substr(i - best, best)));
         } else if (s.substr(i, 3) == "...") {
             out.push_back({Tok::Symbol, "..."});
             i += 3;
+        } else if (s.substr(i, 2) == "->") {
+            out.push_back({Tok::Symbol, "->"});
+            i += 2;
         } else if (c != 0 && std::strchr("+-*/^()=,|!_{}[]<>:.~'", c)) {
             const bool orEqual = (c == '<' || c == '>') && i + 1 < s.size() && s[i + 1] == '=';
             out.push_back({Tok::Symbol, std::string(s.substr(i, 1 + orEqual))});
@@ -382,6 +435,14 @@ private:
 
     NodePtr expression() {
         DepthGuard guard(depth_);
+        if (peek().type == Tok::Name && at_ + 1 < tokens_.size() && tokens_[at_ + 1].text == "->") {
+            const std::string name = variable();
+            if (name == "x" || name == "y") fail("An action can't change x or y");
+            ++at_;
+            auto n = makeNode(Node::Assign, name);
+            n->kids.push_back(expression());
+            return n;
+        }
         NodePtr left = term();
         for (;;) {
             if (accept("+")) left = makeOp(Op::Add, std::move(left), term());
@@ -395,7 +456,12 @@ private:
         for (;;) {
             if (accept("*")) left = makeOp(Op::Mul, std::move(left), unary());
             else if (accept("/")) left = makeOp(Op::Div, std::move(left), unary());
-            else return left;
+            else if (accept("cross")) {
+                auto n = makeNode(Node::ListFunction, "cross");
+                n->kids.push_back(std::move(left));
+                n->kids.push_back(unary());
+                left = std::move(n);
+            } else return left;
         }
     }
 
@@ -448,16 +514,18 @@ private:
                 base = makeOp(Op::Factorial, std::move(base));
             } else if (accept(".")) {
                 const Token member = peek();
-                if (member.type == Tok::Function) { // L.total
-                    ++at_;
+                // A test's .p is only a function there, as anything else can be called p.
+                if (member.type == Tok::Function || member.text == "p") { // L.total
+                    const int place = int(at_++);
                     std::vector<NodePtr> args;
                     args.push_back(std::move(base));
                     if (accept("("))
                         for (NodePtr& arg : arguments()) args.push_back(std::move(arg));
                     base = apply(member.text, std::move(args), nullptr);
+                    if (base->type == Node::ListFunction) base->count = place;
                     continue;
                 }
-                if (member.text != "x" && member.text != "y") fail("Expected .x or .y");
+                if (member.text != "x" && member.text != "y" && member.text != "z") fail("Expected .x, .y or .z");
                 ++at_;
                 auto n = makeNode(Node::Member, member.text);
                 n->kids.push_back(std::move(base));
@@ -603,7 +671,7 @@ private:
             auto items = arguments();
             if (items.empty()) fail("Nothing between '(' and ')'");
             if (items.size() == 1) return std::move(items[0]);
-            if (items.size() != 2) fail("A point needs 2 coordinates");
+            if (items.size() > 3) fail("A point needs 2 or 3 coordinates");
             auto n = makeNode(Node::Tuple);
             n->kids = std::move(items);
             return n;
@@ -638,6 +706,7 @@ private:
 
     NodePtr builtin(std::string name) {
         if (isLoopName(name)) return loop(name);
+        const int place = int(at_);
         NodePtr base, exp;
         if (name == "log" && accept("_")) base = subscript();
         if (accept("^")) { // sin^2(x)
@@ -662,11 +731,12 @@ private:
         }
 
         NodePtr result = apply(name, std::move(args), std::move(base));
+        if (result->type == Node::ListFunction) result->count = place;
         return exp ? makeOp(Op::Pow, std::move(result), std::move(exp)) : std::move(result);
     }
 
     static NodePtr apply(const std::string& name, std::vector<NodePtr> args, NodePtr base) {
-        if (args.empty()) fail("'" + name + "' needs an argument");
+        if (args.empty() && needsArguments(name)) fail("'" + name + "' needs an argument");
         auto wants = [&](std::size_t count) { checkCount(name, args.size(), count); };
         const Builtin* b = findBuiltin(name);
         const bool folds = b && (b->op == Op::Min || b->op == Op::Max || b->op == Op::Gcd ||
