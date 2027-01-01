@@ -282,7 +282,7 @@ speed goes from 0.1x to 10x, where 1x takes four seconds from one bound to the o
 | Drag / scroll | pan / zoom |
 | Ctrl+drag on an axis | pan only along that axis |
 | Shift+scroll | zoom only the axis that the mouse is close to |
-| Shift+drag on an axis | zoom that axis, with the origin staying in place |
+| Shift+drag on an axis | zoom that axis, with the origin staying in place, or the edge closest to it if it's out of view |
 | Shift+drag elsewhere | zoom both axes like that, with the same proportions, by dragging away from the origin or toward it |
 | Alt+drag | zoom like with Shift, but each axis as far as you drag along it |
 | Drag a point | moves it, if its coordinates are numbers or slider variables; those have a ring |
@@ -319,7 +319,7 @@ to scroll, and hold it on a dot for color and style.
 | Scroll / pinch | zoom |
 | Ctrl+drag, or drag with two fingers | move what's in the box |
 | Ctrl+drag at an axis | moves it only along that axis |
-| Shift+drag at an axis | zooms that axis, with 0 staying in place |
+| Shift+drag at an axis | zooms that axis, with 0 staying in place, or the side of the box closest to it |
 | Shift+drag elsewhere | zoom with the origin staying in place, by dragging away from it or toward it |
 | Shift+scroll at an axis | zooms only that axis, around the mouse |
 | Pinch with both fingers at an axis | stretches and moves only that axis |

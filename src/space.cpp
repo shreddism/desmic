@@ -98,7 +98,8 @@ void App::panSpaceAxis(Axis axis, ImVec2 from, ImVec2 to) {
     center = std::clamp(center - (edge->along(to) - edge->along(from)) * 2 * kHalf * units, -1e280, 1e280);
 }
 
-// Like App::stretch: 0 stays in place, and the value that was under the mouse follows it.
+// Like App::stretch: 0 stays in place, or the closest side of the cube if it's out of view, and the value
+// that was under the mouse follows it.
 void App::stretchSpaceAxis(Axis axis) {
     const auto edge = numberedEdge(int(axis) - 1);
     if (!edge) return;
@@ -106,11 +107,12 @@ void App::stretchSpaceAxis(Axis axis) {
     double &center = centerOf(space_.view, int(axis) - 1), &units = unitsOf(space_.view, int(axis) - 1);
     auto place = [&](ImVec2 p) { return (edge->along(p) - 0.5) * 2 * kHalf; };
     const double pixel = 2 * kHalf / std::hypot(edge->high.x - edge->low.x, edge->high.y - edge->low.y);
-    const double factor = pullFrom(-center / units, place(dragStart_),
+    const double origin = std::clamp(-center / units, -kHalf, kHalf), fixed = center + origin * units;
+    const double factor = pullFrom(origin, place(dragStart_),
                                    place({io.MousePos.x - io.MouseDelta.x, io.MousePos.y - io.MouseDelta.y}),
                                    place(io.MousePos)).factor(pixel);
     const double next = clampUnits(units * factor, center);
-    center *= next / units;
+    center = fixed + (center - fixed) * (next / units);
     units = next;
 }
 

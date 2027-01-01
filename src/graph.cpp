@@ -134,12 +134,17 @@ double App::Pull::factor(double pixel) const {
 }
 
 // Zooms with the mouse, as in Desmos: the origin stays where it is, and what was under the mouse at the
-// beginning follows it. Along one axis, both separately, or both by the same factor.
+// beginning follows it. Along one axis, both separately, or both by the same factor. For one axis, it's the
+// closest edge of the view that stays if the origin is out of view.
 void App::stretch() {
     const ImGuiIO& io = ImGui::GetIO();
-    // There's no 0 on a logarithmic axis, so it's the edge, where the other axis is drawn.
-    const double fixedX = view_.logX ? view_.cx - view_.width / 2 * view_.unitsX : 0;
-    const double fixedY = view_.logY ? view_.cy - view_.height / 2 * view_.unitsY : 0;
+    const bool single = drag_ == Drag::StretchX || drag_ == Drag::StretchY;
+    auto fixed = [&](double center, double half, bool isLog) {
+        // There's no 0 on a logarithmic axis, so it's the edge, where the other axis is drawn.
+        return isLog ? center - half : single ? std::clamp(0.0, center - half, center + half) : 0;
+    };
+    const double fixedX = fixed(view_.cx, view_.width / 2 * view_.unitsX, view_.logX);
+    const double fixedY = fixed(view_.cy, view_.height / 2 * view_.unitsY, view_.logY);
     // Places are in pixels from the middle of the view.
     const double middleX = graphPos_.x + view_.width / 2, middleY = graphPos_.y + view_.height / 2;
     const double nowX = io.MousePos.x - middleX, nowY = middleY - io.MousePos.y;

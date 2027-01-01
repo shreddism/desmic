@@ -1365,6 +1365,31 @@ def moving_along(app):
     app.expect_rows("(3,0)", "y=x")
 
 
+@scenario("y=x")
+def stretching_edge(app):
+    """Dragging an axis with Shift while the origin is out of view: the edge closest to it stays."""
+    unit = 20 / 940
+
+    def drag(start, end, key="Shift"):
+        with app.holding(key):
+            app.drag(start, end)
+
+    app.click(*RESET)
+    drag((1200, 400), (600, 400), "Ctrl")  # 0 is now 130 pixels to the left of the view
+    app.expect_view(600 * unit, 0, unit, unit)
+    drag((540, 400), (740, 400))  # from 200 to 400 pixels away from the left edge
+    app.expect_view((130 + 235) * unit, 0, unit / 2, unit)
+    app.click(*RESET)
+    drag((500, 400), (1100, 400), "Ctrl")  # and to the right of it
+    drag((1080, 400), (1180, 400))
+    app.expect_view((-130 - 940) * unit, 0, unit * 2, unit)
+    app.click(*RESET)
+    drag((810, 700), (810, 200), "Ctrl")  # and above
+    app.expect_view(0, -500 * unit, unit, unit)
+    drag((810, 200), (810, 400))
+    app.expect_view(0, (-100 - 200) * unit, unit, unit / 2)
+
+
 @scenario("y=x", document="x-log\n")
 def stretching_log(app):
     """The same on a logarithmic axis, which keeps its left end."""
@@ -2159,6 +2184,11 @@ def stretches_space(app, place):
     expect(0, -1, 0, unit, unit / 2, unit)
     app.ctrl("z")
     expect(0, -2, 0, unit, unit, unit)
+    app.click(*RESET)
+    drag(app.in_space(*place(-4)), app.in_space(*place(4)), "Ctrl")  # 0 is past the end, which is then -3
+    expect(0, -8, 0, unit, unit, unit)
+    drag(app.in_space(*place(2)), app.in_space(*place(-1)))  # from 3 to 6 away from that
+    expect(0, -5.5, 0, unit, unit / 2, unit)
     app.click(*RESET)
     # Away from the axes, everything by the same factor, and only along the diagonal
     drag((910, 250), (970, 210))  # from 100 + 150 pixels away from the origin
