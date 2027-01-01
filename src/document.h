@@ -74,7 +74,8 @@ struct GraphSettings {
     bool complex = false; // i is the imaginary unit, and angles are in radians
     std::uint32_t seed = 0; // of the random numbers
     bool space = false;   // in 3D
-    bool showBox = true, perspective = true; // there, where the grid is the plane with z = 0
+    bool showBox = true;  // there, where the grid is the plane with z = 0
+    int perspective = kUsualPerspective; // percent; 0 shows parallel lines as parallel
     Axis x{}, y{}, z{};
     bool usesDegrees() const { return degrees && !complex; }
     bool operator==(const GraphSettings&) const = default;
@@ -93,6 +94,7 @@ struct Document {
     GraphSettings settings{};
     std::optional<SpaceView> spaceView{}; // the same in 3D, which has only this one
     std::string file; // only in the automatically saved session: the file it came from
+    bool isFileView = false; // there, if the view wasn't changed since
 };
 
 std::string writeDocument(const Document& document);

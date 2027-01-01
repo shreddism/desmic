@@ -9,8 +9,8 @@ import time
 from math import cos, exp, hypot, sin
 
 from driver import (ADD, ADD_EXPRESSION, ADD_FOLDER, ADD_NOTE, ADD_TABLE, ADVANCED, DETAIL_MAX,
-                    DETAIL_MIN, FUNCTIONS, MODE,
-                    REDO, REMEMBER, RESET, SETTINGS, SIMPLIFICATION, UNDO, WIDTH, Failed, handle)
+                    DETAIL_MIN, FUNCTIONS, HEIGHT, MODE, PANEL, REDO, REMEMBER, RESET, SETTINGS,
+                    SIMPLIFICATION, UNDO, WIDTH, Failed, handle)
 
 ALL = {}
 ON_BOX = "numbers-on-box\n"  # the numbers of the axes in 3D
@@ -136,6 +136,13 @@ def blank_line(app):
     app.expect_rows()
     app.type("e=5")
     app.expect_rows("e=5")
+    app.key("Return", "Return")
+    app.expect_rows("e=5", "")
+    app.quit()
+    app.start()
+    app.click(200, 57)
+    app.type("+1")  # so that it's saved again, with the one at the end
+    app.expect_rows("e=5+1", "")
 
 
 @scenario("a=1", "b=2")
@@ -261,7 +268,7 @@ def text_size(app):
             return [line for line in f if line.startswith("expression-size")]
     app.shot()
     app.click(*SETTINGS)
-    app.drag((1160, 680), (1300, 680))
+    app.drag((1071, 659), (1211, 659))
     app.expect("the size", sizes, ["expression-size 36\n"])
     app.shot()
     app.key("Escape")
@@ -355,6 +362,21 @@ def playback(app):
     app.expect("the maximum", value, end)
     if (used := app.cpu(2)) > 1:
         raise Failed(f"Uses the processor after stopping: {used}")
+
+
+@scenario("y=x+100")
+def curve_out_of_view(app):
+    """A graph looks like an empty one if there's nothing of its curve to draw, until it's moved there."""
+    axis, beside = app.at(0, 1), app.at(0.25, 0.25)
+
+    def check(what):
+        app.expect(what, lambda: [max(app.pixel(*axis)) < 150, app.pixel(*beside), max(app.pixel(30, 700)) > 200],
+                   [True, (255, 255, 255), True])
+    check("the empty graph")
+    app.move(700, 300)  # which draws it again
+    check("the same")
+    app.type("y=2")
+    app.expect("another curve", lambda: is_colored(app.pixel(*app.at(1, 2))), True)
 
 
 @scenario("a=0.5", "y=a")
@@ -542,6 +564,49 @@ def scripts(app):
 
 
 @scenario()
+def limits(app):
+    """One superscript and subscript for anything, and Up and Down between the limits of integrals."""
+    app.type("int_0")
+    app.key("Up")
+    app.shot()
+    app.type("1")
+    app.expect_rows("int_{0}^{1}")
+    app.key("Down")
+    app.type("5")
+    app.key("Up")
+    app.type("2")
+    app.key("Right")
+    app.type("x dx")
+    app.expect_rows("int_{05}^{12}x dx")
+    app.shot()
+    app.key("Home", "Down")  # from the symbol
+    app.type("3")
+    app.expect_rows("int_{305}^{12}x dx")
+    app.key("End", "Return")
+    app.type("sum")
+    app.key("Down")
+    app.type("n=1")
+    app.key("Up")
+    app.type("4")
+    app.key("Right")
+    app.type("n^2")
+    app.key("Right")
+    app.type("_3")  # not for the 2
+    app.expect_rows("int_{305}^{12}x dx", "sum_{n=1}^{4}n_{3}^{2}")
+    app.shot()
+    app.key("Right")  # past the superscript
+    app.type("a^5")
+    app.key("Left", "Left", "BackSpace")  # what was between two of them
+    app.expect_rows("int_{305}^{12}x dx", "sum_{n=1}^{4}n_{3}^{25}")
+    app.key("End")
+    app.type("+^")
+    app.type("7")
+    app.expect_rows("int_{305}^{12}x dx", "sum_{n=1}^{4}n_{3}^{25}+7")
+    app.ctrl("z")
+    app.expect("undo", lambda: "sum_{n=1}^{4}n_{3}^{25}+7" in app.rows(), False)
+
+
+@scenario()
 def fractions(app):
     """Left and Right going past fractions, and typing next to them."""
     app.type("1/2")
@@ -576,6 +641,40 @@ def fractions(app):
     app.click(250, 60)  # to the right of it
     app.type("y")
     app.expect_rows("7/8*y")
+    app.shot()
+    app.replace("y=(1/x+2*x-3)+4")  # + - and * stay at the bottom, and the bracket ends it
+    app.expect_rows("y=(1/(x+2*x-3))+4")
+    app.replace("1/x+2/3")
+    app.expect_rows("1/(x+2/3)")
+    app.shot()
+    app.key("Right", "Right")  # out of both
+    app.type("/4")
+    app.expect_rows("1/(x+2/3)/4")
+    app.shot()
+    app.key("Home", "Right", "Right")  # to the start of the innermost top
+    app.type("/")
+    app.shot()
+    app.type("5")
+    app.expect_rows("(5/*1)/(x+2/3)/4")
+    app.ctrl("a")
+    app.key("BackSpace")
+    app.type("/")  # begins at the top
+    app.shot()
+    app.type("x+1")
+    app.key("Down")
+    app.type("2")
+    app.expect_rows("(x+1)/2")
+    app.ctrl("a")
+    app.type("/3")  # with all of it at the top
+    app.expect_rows("(x+1)/2/3")
+    app.shot()
+    app.ctrl("z")
+    app.expect("undo", lambda: app.rows()[0] != "(x+1)/2/3", True)
+    app.replace("2x+5")
+    with app.holding("Shift"):
+        app.key("Left", "Left", "Left")
+    app.type("/7")
+    app.expect_rows("2*(x+5)/7")
     app.shot()
 
 
@@ -1247,7 +1346,7 @@ def undo_view_log(app):
     app.type("+1")
     app.expect_rows("x^2+1")
     app.click(*SETTINGS)
-    app.click(1146, 282)
+    app.click(1057, 261)
     app.key("Escape")
     low, high = math.log10(800 * unit - 10), math.log10(800 * unit + 10)
     moved = (low + high) / 2, 0, (high - low) / 940, unit
@@ -1581,6 +1680,56 @@ def touch_list(app):
         raise Failed("Holding a dot also hid the curve")
 
 
+# ---------------------------------------------------------------- constructions
+
+@scenario("A=(0,0)", "B=(4,0)", "k=circle(A,B)", "P=glider(k,0.125)", "a=0.25", "glider(segment(A,(-4,4)),a)", "line(A,P)")
+def gliders(app):
+    """Points on a circle and a segment follow the mouse along those, and what depends on them moves."""
+    def place():
+        return float(app.rows()[3].split(",")[1].rstrip(")"))
+    app.click(*RESET)
+    app.settle()
+    half = 4 / math.sqrt(2)
+    app.shot()
+    app.drag(app.at(half, half), app.at(3, 3 * math.sqrt(3)))
+    app.wait(lambda: abs(place() - 1 / 6) < 0.002, "the glider to move to 60°")
+    app.expect("the line to follow", lambda: is_colored(app.pixel(*app.at(-3, -3 * math.sqrt(3)))), True)
+    app.shot()
+    app.drag(app.at(-1, 1), app.at(-3, 3))
+    app.wait(lambda: abs(float(app.rows()[4].split("=")[1]) - 0.75) < 0.003, "the slider to follow")
+    app.drag(app.at(-3, 3), app.at(-6, 6.5))
+    app.expect("the end of the segment", lambda: app.rows()[4], "a = 1")
+    app.drag(app.at(4, 0), app.at(6, 0))  # B, which makes the circle larger
+    app.expect("the point", lambda: app.rows()[1].replace(" ", ""), "B=(6,0)")
+    app.ctrl("z")
+    app.ctrl("z")
+    app.expect("what undo brings back", lambda: app.rows()[4] != "a = 1", True)
+    app.shot()
+
+
+@scenario("A=(1,2)")
+def construct(app):
+    """Typing names that contain others, like int and arc, and degrees from the menu."""
+    def row(i):
+        return (app.rows()[i:] or [None])[0]
+    app.click(200, 98)
+    app.type("P=intersection(line(A,(3,2)),circle(A,2))", 0.01)
+    app.expect("the line", lambda: row(1), "P=intersection(line(A,(3,2)),circle(A,2))")
+    app.key("Return")
+    app.type("strictintersection(arc((0,0),(1,1),(2,0)),ray(A,(1,0)))", 0.01)
+    app.key("Return")
+    app.type("directedangle(P,A,(1,5))", 0.01)
+    app.key("Return")
+    app.type("sin(30", 0.01)
+    app.click(*FUNCTIONS)
+    app.type("Degrees, also", 0.01)
+    app.key("Return")
+    app.expect("the degrees", lambda: row(4), "sin(30°)")
+    app.key("BackSpace")
+    app.expect("nothing left of it", lambda: row(4), "sin(30)")
+    app.shot()
+
+
 # ---------------------------------------------------------------- settings and files
 
 
@@ -1588,8 +1737,8 @@ def touch_list(app):
 def log_axes(app):
     """Logarithmic axes from the settings, and dragging a point on them."""
     app.click(*SETTINGS)
-    app.click(1146, 282)
-    app.click(1146, 416)
+    app.click(1057, 261)
+    app.click(1057, 395)
     app.shot()
     app.expect("logarithmic axes", lambda: app.lines("x-log", "y-log"), ["x-log", "y-log"])
     app.key("Escape")
@@ -1610,15 +1759,44 @@ def log_axes(app):
 def settings(app):
     """Grid, axis and angle settings."""
     app.click(*SETTINGS)
-    app.click(1146, 218)  # Polar grid
-    app.click(1070, 352)  # Step
+    app.click(1057, 197)  # Polar grid
+    app.click(981, 331)  # Step
     app.replace("pi/2")
-    app.click(1210, 352)  # Label
+    app.click(1121, 331)  # Label
     app.type("time")
-    app.click(1146, 550)  # Degrees
+    app.click(1057, 529)  # Degrees
     app.shot()
     app.expect("the settings", lambda: app.lines("polar-grid", "degrees", "x-label", "x-step"),
                ["polar-grid", "degrees", "x-label time", "x-step pi/2"])
+
+
+@scenario("y=x")
+def settings_place(app):
+    """The settings open next to their button, wherever that's clicked, and stay there."""
+    def menu(right=WIDTH, y=135):
+        """What's dark there, as the grid shows through a little."""
+        pixels, x = app.server.pixels(), right - 420
+        return [bytes(v < 150 for v in pixels[(row * WIDTH + x) * 4:(row * WIDTH + x + 320) * 4])
+                for row in range(y, y + 300)]
+    app.click(1200, 138)
+    app.move(700, 700)
+    time.sleep(0.3)
+    first = menu()
+    app.shot()
+    app.click(700, 700)
+    app.expect("whether it closed", lambda: menu() != first, True)
+    app.click(1262, 160)
+    app.move(700, 700)
+    app.expect("the same place", lambda: menu() == first, True)
+    # The range of the x axis depends on the width, so this compares what's above it.
+    app.resize(1000, 800)
+    app.expect("the place in a narrow window", lambda: menu(1000)[:130] == first[:130], True)
+    app.shot()
+    app.resize(1280, 700)  # not enough room below
+    app.expect("the place in a low window", lambda: menu(y=107)[:130] == first[:130], True)
+    app.shot()
+    app.resize(WIDTH, HEIGHT)
+    app.expect("the first place", lambda: menu() == first, True)
 
 
 @scenario("z = 1 + 2i", "z^2", "y = sqrt(-1)x")
@@ -1635,8 +1813,8 @@ def complex_mode(app):
     app.shot()
     app.click(*SETTINGS)
     app.shot()
-    app.click(1146, 544)  # Degrees, which this mode doesn't have
-    app.click(971, 579)  # Complex mode
+    app.click(1057, 523)  # Degrees, which this mode doesn't have
+    app.click(882, 558)  # Complex mode
     app.expect("the mode", lambda: app.lines("complex", "degrees"), [])
 
 
@@ -1644,10 +1822,10 @@ def complex_mode(app):
 def theme(app):
     """Choosing colors, which stay after a restart."""
     app.click(*SETTINGS)
-    app.click(1010, 643)
+    app.click(921, 622)
     app.shot()
-    app.click(1101, 442)  # Dark
-    app.click(1059, 483)  # Background
+    app.click(960, 442)  # Dark
+    app.click(927, 483)  # Background
     app.replace("102040")
     app.key("Escape", "Escape")
     navy = 0x10, 0x20, 0x40
@@ -1700,6 +1878,86 @@ def files(app):
     app.expect_rows("y=x^{2}/4", "a=37")
 
 
+@scenario("random(3)", "y=x")
+def random_file(app):
+    """Opening a file with random numbers isn't a change, but getting others is."""
+    app.expect_title("Untitled*")
+    app.ctrl("s")
+    time.sleep(0.4)
+    app.type("random")
+    app.key("Return")
+    app.expect_title("random.desmic")
+    write(app, "typed.desmic", "row random(3)\n")  # without a seed
+    for name in "typed.desmic", "random.desmic":
+        open_file(app, name)
+        app.expect_title(name)
+        app.settle()
+        app.expect_title(name)
+        app.quit()
+        app.start()
+        app.settle()
+        app.expect_title(name)
+    app.click(125, 116)  # New random numbers
+    app.expect_title("random.desmic*")
+
+
+@scenario()
+def moved_view(app):
+    """Moving the graph is a change to save, but not clicking it, or moving it back."""
+    unit = 20 / 940
+    write(app, "graph.desmic", f"view 0 0 {unit} {unit}\nrow y=x\n")
+    write(app, "default.desmic", "row y=x^2\n")
+    app.drag((700, 600), (794, 553))
+    app.expect_view(-2, -1, unit, unit)
+    app.expect_title("Untitled")  # there's nothing in it to save
+    open_file(app, "graph.desmic")  # so there's no question either
+    app.expect_title("graph.desmic")
+    app.drag((900, 700), (902, 700), steps=2)  # a click
+    app.settle()
+    app.expect_title("graph.desmic")
+    app.quit()
+    app.start()
+    app.settle()
+    app.expect_title("graph.desmic")
+    app.drag((700, 600), (794, 553))
+    app.expect_title("graph.desmic*")
+    app.ctrl("z")
+    app.expect_title("graph.desmic")
+    app.ctrl("y")
+    app.expect_title("graph.desmic*")
+    app.settle()
+    app.quit()
+    app.start()
+    app.settle()
+    app.expect_title("graph.desmic*")
+    app.ctrl("n")
+    time.sleep(0.4)
+    app.shot()  # asks about it
+    app.key("Escape")
+    app.settle()
+    app.expect_rows("y=x")
+    app.ctrl("s")
+    app.expect_title("graph.desmic")
+    with open(os.path.join(app.folder, "graph.desmic")) as f:
+        saved = next(line for line in f if line.startswith("view ")).split()
+    if abs(float(saved[1]) + 2) > 0.1 or abs(float(saved[2]) + 1) > 0.1:
+        raise Failed(f"Saved {saved}")
+    open_file(app, "default.desmic")  # without a view
+    app.expect_rows("y=x^2")
+    app.expect_title("default.desmic")
+    app.server.resize(app.server.windows()[-1], 1100, 700)  # isn't a change
+    app.settle()
+    app.expect_title("default.desmic")
+    app.server.resize(app.server.windows()[-1], WIDTH, HEIGHT)
+    app.settle()
+    app.expect_title("default.desmic")
+    app.move(1000, 600)
+    app.scroll(-2)
+    app.expect_title("default.desmic*")
+    app.click(*RESET)
+    app.expect_title("default.desmic")
+
+
 @scenario("L=[1...5]", "y=L sin(x)", "int_0^x sin(t^2) dt", "r=theta")
 def idle(app):
     """Uses no processor time when nothing happens."""
@@ -1747,7 +2005,7 @@ def space_mode(app):
     app.expect_rows("z=x^2-y^2")
     app.expect("a surface after a restart", lambda: is_colored(app.pixel(650, 610)), True)
     app.click(*SETTINGS)
-    app.click(1152, 726)  # 2D mode
+    app.click(1063, 705)  # 2D mode
     app.expect("the mode", app.in_3d, False)
     app.expect("nothing in 2D", lambda: is_colored(app.pixel(650, 610)), False)
     app.expect_rows("z=x^2-y^2", "(1,2)")
@@ -1760,7 +2018,7 @@ def space_mode(app):
     app.type("(0,0,1)")
     app.expect_rows("z=x^2-y^2", "(0,0,1)")
     app.click(*SETTINGS)
-    app.click(1152, 726)
+    app.click(1063, 705)
     app.expect("the mode", app.in_3d, False)
     app.expect_rows("z=x^2-y^2", "(1,2)", "y=3")
     app.ctrl("z")  # what was done here, not in 3D
@@ -1811,7 +2069,7 @@ def space_files(app):
     app.expect_rows("z^2=x^2+y^2", "b=1")
     app.click(*SETTINGS)
     time.sleep(0.3)
-    app.click(1152, 726)  # 2D mode
+    app.click(1063, 705)  # 2D mode
     app.expect("the mode", app.in_3d, False)
     app.expect_rows("y=x", "a=3")
     open_file(app, "old.desmic")  # asks about the 3D graph
@@ -1826,6 +2084,38 @@ def space_files(app):
     app.shot()
     app.key("Return")
     app.wait(lambda: os.path.exists(os.path.join(app.folder, "old.desmic3d")), "the converted file")
+
+
+@scenario(document="3d\n")
+def moved_space_view(app):
+    """The same as moved_view in 3D, where dragging rotates, and the strength of the perspective."""
+    write(app, "graph.desmic3d", "row z=x^2-y^2\n")
+    open_file(app, "graph.desmic3d")
+    app.expect_rows("z=x^2-y^2")
+    app.expect_title("graph.desmic3d")
+    app.drag((900, 700), (902, 700), steps=2)  # a click
+    app.settle()
+    app.expect_title("graph.desmic3d")
+    app.quit()
+    app.start()
+    app.settle()
+    app.expect_title("graph.desmic3d")
+    app.drag((900, 500), (1000, 500))
+    app.expect_title("graph.desmic3d*")
+    app.ctrl("n")
+    time.sleep(0.4)
+    app.shot()
+    app.key("Escape")
+    app.click(*RESET)
+    app.expect_title("graph.desmic3d")
+    app.click(*SETTINGS)
+    app.drag((1071, 222), (1211, 222))
+    app.shot()
+    app.expect("the perspective", lambda: app.lines("perspective"), ["perspective 100"])
+    app.expect_title("graph.desmic3d*")
+    app.drag((1168, 222), (900, 222))
+    app.shot()
+    app.expect("the perspective", lambda: app.lines("perspective"), ["perspective 0"])
 
 
 @scenario("y=x^2", "a=1")
@@ -1875,6 +2165,63 @@ def arguments(app):
     app.start()
     app.expect("the mode of the old session", app.in_3d, True)
     app.expect_rows("(1,2,3)")
+
+
+@scenario("polyhedron((3,0,-2),(-2,3,-2),(-2,-3,-2),(0,0,3),(3,0,-2),(-2,3,-2))", document="3d\n")
+def space_zoom_back(app):
+    """Zooming in and out again leaves rounding errors, and surfaces can still be found under the mouse."""
+    def colors():
+        """Around the mouse, where the dot would be."""
+        pixels = app.server.pixels()
+        return [pixels[(y * WIDTH + 790) * 4:(y * WIDTH + 811) * 4] for y in range(410, 431)]
+    app.move(360, 780)
+    app.settle()
+    without = colors()
+    for steps in 5, 20:
+        app.move(800, 420)
+        app.expect(f"a dot before {steps} steps", lambda: colors() != without, True)
+        app.scroll(steps)
+        app.settle()
+        app.scroll(-steps)
+        app.expect(f"a dot after {steps} steps", lambda: colors() != without, True)
+        app.move(360, 780)
+        app.expect("no dot", lambda: colors() == without, True)
+
+
+@scenario("z=[-3,0,3]+sin(3x)cos(y)\n  opacity 0.4", "z=x/2", document="3d\n")
+def space_hovering(app):
+    """The dot under the mouse in 3D leaves nothing behind, although only what's around it is drawn again."""
+    places = [(700, 300), (760, 420), (900, 380), (1000, 500), (840, 560), (701, 302)]
+
+    def graph():
+        """As soon as it stays the same."""
+        def now():
+            pixels = app.server.pixels()
+            return [pixels[(y * WIDTH + PANEL + 5) * 4:(y + 1) * WIDTH * 4] for y in range(HEIGHT)]
+        seen = [now()]
+
+        def stays():
+            seen.append(now())
+            return len(seen) > 4 and seen[-1] == seen[-2] == seen[-3] == seen[-4]
+        app.wait(stays, "the graph to be done")
+        return seen[-1]
+
+    def like(before):
+        """Graphics cards may round a few pixels in another way if they only draw a part."""
+        return all(a == b or max(abs(p - q) for p, q in zip(a, b)) <= 2 for a, b in zip(before, graph()))
+    app.move(300, 700)
+    without = graph()
+    app.move(*places[0])
+    first = graph()
+    if first == without:
+        raise Failed("There's no dot")
+    for place in places:
+        app.move(*place)
+    app.move(*places[0])
+    app.shot()
+    app.expect("the same as at first", lambda: like(first), True)
+    app.move(300, 700)
+    app.expect("no dot", lambda: like(without), True)
 
 
 @scenario("(1,2,3)", "a=2", "(a,-1,0)", document="3d\n")
@@ -2109,7 +2456,7 @@ def space_numbers(app):
     app.click(*SETTINGS)
     app.click(*ADVANCED)
     app.shot()
-    app.click(1201, 694)  # On box
+    app.click(1077, 771)  # On box
     app.key("Escape")
     app.key("Escape")
     with app.holding("Shift_L"):

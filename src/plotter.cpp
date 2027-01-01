@@ -55,9 +55,8 @@ Plotter::~Plotter() {
     {
         std::lock_guard lock(mutex_);
         stopping_ = true;
-        for (auto& [id, s] : slots_)
-            if (s.refining) *s.refining = true;
-        for (const Preparing& p : preparing_) *p.stop = true;
+        for (auto& [id, s] : slots_) s.stop();
+        for (const Preparing& p : preparing_) p.stop->now();
     }
     wake_.notify_all();
     for (std::thread& t : threads_) t.join();
@@ -86,7 +85,7 @@ View Plotter::request(int id, std::shared_ptr<const Curve> curve, const View& vi
     Slot& s = slots_[id]; // only this thread adds and removes them
     if (!s.serial) s.serial = ++counter_;
     keepIfSeen(s);
-    if (s.refining) *std::exchange(s.refining, nullptr) = true;
+    if (s.refining) std::exchange(s.refining, nullptr)->now();
     if (s.detail != detail) std::fill(std::begin(s.cost), std::end(s.cost), Seconds(0));
     const std::uint64_t request = s.requested = ++counter_;
     const auto found = cache_.find(*curve, view, detail);
@@ -96,6 +95,9 @@ View Plotter::request(int id, std::shared_ptr<const Curve> curve, const View& vi
     const auto now = Clock::now();
     s.refineTime = now - s.requestTime < kMoving ? now + kStill : now;
     s.requestTime = lastRequest_ = now;
+    // While something moves, a plot of where it was before is better than none. Afterwards, it would
+    // only hold up the new one.
+    if (s.plotting) s.plotting->at(s.refineTime);
     s.remembered = found && found->plot->bytes() > kSmall ? found->plot : nullptr;
     s.pending = !found || s.remembered;
     s.expected = found ? Seconds(0) : s.cost[draftFor(s)];
@@ -118,7 +120,7 @@ void Plotter::remove(int id) {
         const auto it = slots_.find(id);
         if (it == slots_.end()) return;
         keepIfSeen(it->second);
-        if (it->second.refining) *it->second.refining = true;
+        it->second.stop();
         slots_.erase(it);
         if (intersected_ < 0) return;
         intersectionsPending_ = true;
@@ -132,7 +134,7 @@ void Plotter::forget(int id) {
         std::lock_guard lock(mutex_);
         drop(cache_.forget(id));
         // Those would be added later.
-        for (const Preparing& p : preparing_) *p.stop = true;
+        for (const Preparing& p : preparing_) p.stop->now();
     }
     wake_.notify_one();
 }
@@ -140,10 +142,9 @@ void Plotter::forget(int id) {
 void Plotter::clear() {
     {
         std::lock_guard lock(mutex_);
-        for (auto& [id, s] : slots_)
-            if (s.refining) *s.refining = true;
+        for (auto& [id, s] : slots_) s.stop();
         slots_.clear();
-        for (const Preparing& p : preparing_) *p.stop = true;
+        for (const Preparing& p : preparing_) p.stop->now();
         upcoming_.clear();
         begun_.clear();
         intersections_ = nullptr;
@@ -250,7 +251,7 @@ void Plotter::remember(bool on) {
     parts_.clear();
     upcoming_.clear();
     begun_.clear();
-    for (const Preparing& p : preparing_) *p.stop = true;
+    for (const Preparing& p : preparing_) p.stop->now();
     wake_.notify_one();
 }
 
@@ -265,8 +266,8 @@ void Plotter::prepare(std::vector<Upcoming> upcoming, std::size_t first) {
         // What isn't needed anymore would only take time away from the rest.
         for (const Preparing& p : preparing_) {
             const auto same = std::find(upcoming_.begin(), upcoming_.end(), p.what);
-            if (same == upcoming_.end()) *p.stop = true;
-            else if (!*p.stop) begun_[std::size_t(same - upcoming_.begin())] = true;
+            if (same == upcoming_.end()) p.stop->now();
+            else if (!p.stop->wasDue()) begun_[std::size_t(same - upcoming_.begin())] = true;
         }
         if (upcoming_.empty()) return;
     }
@@ -299,7 +300,7 @@ bool Plotter::nextUpcoming(std::size_t& index) const {
 void Plotter::prepareNext(std::unique_lock<std::mutex>& lock, std::size_t index) {
     begun_[index] = true;
     const Upcoming next = upcoming_[index];
-    const Stop stop = std::make_shared<std::atomic<bool>>(false);
+    const auto stop = std::make_shared<Stop>();
     const auto entry = preparing_.insert(preparing_.end(), {next, stop});
     const int detail = next.lines->detail;
 
@@ -313,16 +314,16 @@ void Plotter::prepareNext(std::unique_lock<std::mutex>& lock, std::size_t index)
     lock.lock();
 
     bool shown = false;
-    for (std::size_t i = 0; i < analyses.size() && !*stop; ++i) {
+    for (std::size_t i = 0; i < analyses.size() && !stop->wasDue(); ++i) {
         const auto& curve = analyses[i].curve;
         if (!curve || !next.lines->visible[i] || cache_.find(*curve, next.view, detail)) continue;
         lock.unlock();
         auto geometry = std::make_shared<const Geometry>(plot(*curve, next.view, detail, &parts_));
-        auto packed = *stop ? nullptr : std::make_shared<const PackedGeometry>(*geometry);
+        auto packed = stop->wasDue() ? nullptr : std::make_shared<const PackedGeometry>(*geometry);
         lock.lock();
         plottedBytes_ += bytesOf(*geometry);
         lastPlot_ = Clock::now();
-        if (*stop) break;
+        if (stop->wasDue()) break;
         upcomingBytes_ += packed->bytes();
         cache_.add(curve, next.view, detail, std::move(packed),
                    i < next.lines->ids.size() ? next.lines->ids[i] : -1);
@@ -332,7 +333,7 @@ void Plotter::prepareNext(std::unique_lock<std::mutex>& lock, std::size_t index)
                 !(s.view == next.view) || !(*s.curve == *curve))
                 continue;
             s.pending = false;
-            if (s.refining) *std::exchange(s.refining, nullptr) = true;
+            if (s.refining) std::exchange(s.refining, nullptr)->now();
             show(s, geometry, s.curve, s.view, detail, s.requested);
             shown = true;
         }
@@ -437,9 +438,9 @@ void Plotter::plotSlot(std::unique_lock<std::mutex>& lock, int id, Slot& slot, b
     const double detail = std::ldexp(fullDetail, -draft);
     const std::uint64_t serial = slot.serial, request = slot.requested;
     CurveParts* const parts = remembers_ ? &parts_ : nullptr;
-    const Stop stop = std::make_shared<std::atomic<bool>>(false);
+    const auto stop = std::make_shared<Stop>();
     if (refine) slot.refining = stop;
-    else slot.pending = false, ++slot.running;
+    else slot.plotting = stop, slot.pending = false, ++slot.running;
     slot.lastStart = ++counter_;
 
     lock.unlock();
@@ -456,11 +457,16 @@ void Plotter::plotSlot(std::unique_lock<std::mutex>& lock, int id, Slot& slot, b
 
     plottedBytes_ += bytesOf(*geometry);
     lastPlot_ = end;
-    if (*stop) return; // there's something newer
+    const bool isStopped = stop->wasDue(); // there's something newer
     if (const auto it = slots_.find(id); it != slots_.end() && it->second.serial == serial) {
         Slot& s = it->second;
-        if (refine) s.refining = nullptr;
-        else --s.running;
+        if (!refine) s.plotting = nullptr, --s.running;
+        else if (!isStopped) s.refining = nullptr;
+        if (isStopped) {
+            // It would have taken even longer, which is enough to know that it needs a draft.
+            if (!refine && s.detail == fullDetail) s.cost[draft] = std::max(s.cost[draft], cost);
+            return;
+        }
         if (s.detail == fullDetail) {
             s.cost[draft] = cost;
             // Half the detail is usually a quarter of the work. Going by that, it may be
@@ -473,7 +479,7 @@ void Plotter::plotSlot(std::unique_lock<std::mutex>& lock, int id, Slot& slot, b
             announce(lock);
         }
     }
-    if (!remembers_ || draft > 0) return;
+    if (isStopped || !remembers_ || draft > 0) return;
     lock.unlock();
     auto packed = std::make_shared<const PackedGeometry>(*geometry);
     geometry.reset();

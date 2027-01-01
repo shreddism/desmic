@@ -16,6 +16,7 @@ std::size_t hashOf(const Curve& c) {
     for (const Parametric& p : c.parametric) h.add(p.x), h.add(p.y), h.add(p.from), h.add(p.to);
     for (const Polygon& p : c.polygons)
         for (const auto& [x, y] : p.points) h.add(x), h.add(y);
+    for (const AngleMark& a : c.angles) h.add(a.x), h.add(a.y), h.add(a.from), h.add(a.sweep);
     for (const Surface& s : c.space.surfaces) {
         h.add(std::uint64_t(s.type) << 8 | std::uint64_t(s.axis));
         h.add(s.x), h.add(s.y), h.add(s.z);
@@ -26,7 +27,7 @@ std::size_t hashOf(const Curve& c) {
     for (const SpaceCurve& s : c.space.curves)
         h.add(s.x), h.add(s.y), h.add(s.z), h.add(s.from), h.add(s.to);
     for (const Shape& s : c.space.shapes) {
-        h.add(std::uint64_t(s.type)), h.add(s.radius);
+        h.add(std::uint64_t(s.type)), h.add(s.size);
         for (const SpacePoint& p : s.points)
             for (const double v : p) h.add(v);
     }
@@ -49,6 +50,7 @@ std::size_t bytesOf(const Curve& c) {
     }
     for (const Program& p : c.regions) sum += bytesOf(p);
     for (const Polygon& p : c.polygons) sum += sizeof p + p.points.size() * sizeof p.points[0];
+    sum += c.angles.size() * sizeof(AngleMark);
     for (const Parametric& p : c.parametric) sum += sizeof p + bytesOf(p.x) + bytesOf(p.y);
     for (const Surface& s : c.space.surfaces)
         sum += sizeof s + bytesOf(s.x) + bytesOf(s.y) + bytesOf(s.z) + (s.domain ? bytesOf(*s.domain) : 0);

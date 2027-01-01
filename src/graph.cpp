@@ -173,11 +173,19 @@ void App::limitView() {
     limit(view_.logY, view_.cy, view_.unitsY, view_.height);
 }
 
-void App::resetView() {
-    view_.cx = view_.logX ? 1 : 0;
-    view_.cy = view_.logY ? 1 : 0;
-    view_.unitsX = (view_.logX ? kDefaultDecades : kDefaultWidth) / view_.width;
-    view_.unitsY = (view_.logY ? kDefaultDecades : kDefaultWidth) / view_.width;
+View App::defaultView() const {
+    View v = view_;
+    v.cx = v.logX ? 1 : 0;
+    v.cy = v.logY ? 1 : 0;
+    v.unitsX = (v.logX ? kDefaultDecades : kDefaultWidth) / v.width;
+    v.unitsY = (v.logY ? kDefaultDecades : kDefaultWidth) / v.width;
+    return v;
+}
+
+// After a move from there that isn't worth a step to undo, or a question about saving it.
+void App::amendView(const View& before) {
+    if (savedView_ && sameView(*savedView_, before)) savedView_ = view_;
+    history_.amendView(view_);
 }
 
 void App::setLog(bool isX, bool isLog) {
@@ -222,10 +230,11 @@ void App::drawGraph() {
     view_.width = size.x;
     view_.height = size.y;
     if (std::exchange(reset_, false)) resetView();
+    if (!savedView_) savedView_ = defaultView();
     // The size of the window can change what fits on a logarithmic axis.
     const View before = view_;
     limitView();
-    if (!(view_ == before)) history_.amendView(view_);
+    if (!(view_ == before)) amendView(before);
 
     ImGui::SetNextWindowPos(graphPos_);
     ImGui::SetNextWindowSize(size);
@@ -264,12 +273,7 @@ void App::drawGraph() {
         return;
     }
     updateIntersections();
-    dl->AddCallback(
-        [](const ImDrawList*, const ImDrawCmd* cmd) {
-            static_cast<App*>(cmd->UserCallbackData)->renderCurves();
-        },
-        this);
-    dl->AddCallback(ImGui::GetPlatformIO().DrawCallback_ResetRenderState, nullptr);
+    addCurves(dl);
     drawIntersections(dl, hovered);
     drawPoints(dl, hovered);
     dl->PopClipRect();
@@ -316,7 +320,7 @@ void App::handleMouse(bool hovered) {
     for (Finger& f : fingers_) f.before = f.at;
     // The rest pans or drags something.
     if (ImGui::IsItemDeactivated() && isClick()) {
-        history_.amendView(view_); // the little that it moved isn't worth a step
+        amendView(history_.present().view);
         clickGraph(io.MouseClickedPos[0]);
     }
     // Points take a moment to expand and shrink back. After waiting for input, the time
@@ -413,13 +417,20 @@ void App::fingerUp(std::uint64_t id) {
 
 // Keeps the same spot of the graph under the fingers as they move.
 void App::pinchWithFingers() {
+    const bool x = fingerAxis_ != Axis::Y, y = fingerAxis_ != Axis::X;
+    const auto [before, now, factor] = measurePinch(x, y);
+    if (x) view_.cx -= (now.x - before.x) * view_.unitsX;
+    if (y) view_.cy += (now.y - before.y) * view_.unitsY;
+    zoom(x ? factor : 1, y ? factor : 1, now);
+}
+
+App::Pinch App::measurePinch(bool x, bool y) const {
     const float n = float(fingers_.size());
     ImVec2 before{0, 0}, now{0, 0};
     for (const Finger& f : fingers_) {
         before = {before.x + f.before.x / n, before.y + f.before.y / n};
         now = {now.x + f.at.x / n, now.y + f.at.y / n};
     }
-    const bool x = fingerAxis_ != Axis::Y, y = fingerAxis_ != Axis::X;
     auto spread = [&](ImVec2 p, ImVec2 center) {
         return std::hypot(x ? p.x - center.x : 0, y ? p.y - center.y : 0) / n;
     };
@@ -429,10 +440,7 @@ void App::pinchWithFingers() {
         spreadBefore += spread(f.before, before);
         spreadNow += spread(f.at, now);
     }
-    const double factor = std::max(spreadBefore, 10.f) / std::max(spreadNow, 10.f);
-    if (x) view_.cx -= (now.x - before.x) * view_.unitsX;
-    if (y) view_.cy += (now.y - before.y) * view_.unitsY;
-    zoom(x ? factor : 1, y ? factor : 1, now);
+    return {before, now, std::max(spreadBefore, 10.f) / std::max(spreadNow, 10.f)};
 }
 
 // The axis that both positions are close to. One that's out of view counts as being at
@@ -494,7 +502,7 @@ std::optional<App::CurvePlace> App::curveNear(ImVec2 at) const {
         if (!r.shown || !r.analysis.curve) continue;
         const auto geometry = plotter_.result(r.id);
         auto place = trace(*r.analysis.curve, geometry.get(), view_, x, y, bestDistance,
-                           r.analysis.parameter != "θ");
+                           !r.analysis.parameter.empty() && r.analysis.parameter != "θ");
         if (!place) continue;
         const ImVec2 p = toScreen(place->x, place->y);
         bestDistance = std::hypot(p.x - at.x, p.y - at.y);
@@ -550,11 +558,13 @@ const std::string& App::labelText(const std::string& label) const {
         }
         const std::string name = label.substr(start + 2, end - start - 2);
         const auto row = std::find_if(rows_.begin(), rows_.end(), [&](const Row& r) {
-            return (r.analysis.kind == Kind::Variable || r.analysis.isComplex) && r.analysis.name == name;
+            const Analysis& a = r.analysis;
+            return (a.kind == Kind::Variable || a.isComplex || a.isAngle) && a.name == name;
         });
         const Analysis a = row != rows_.end() ? row->analysis
                                               : alsoAnalyzed(name);
-        const bool isNumber = (a.kind == Kind::Value || a.kind == Kind::Variable || a.isComplex) && !a.isList;
+        const bool isNumber =
+            (a.kind == Kind::Value || a.kind == Kind::Variable || a.isComplex || a.isAngle) && !a.isList;
         text += !isNumber ? "?" : valueText(a, 0, 6);
         at = end + 1;
     }
@@ -566,6 +576,10 @@ bool App::isClick() const {
     const ImGuiIO& io = ImGui::GetIO();
     return clicking_ &&
            io.MouseDragMaxDistanceSqr[0] < io.MouseDragThreshold * io.MouseDragThreshold;
+}
+
+bool App::mayBecomeClick() const {
+    return (drag_ == Drag::Pan || drag_ == Drag::Rotate) && isClick();
 }
 
 // As in Desmos: clicking a curve selects it, and clicking an intersection keeps its
@@ -596,6 +610,10 @@ void App::clickGraph(ImVec2 at) {
 std::array<bool, 2> App::dragsAlong(const Row& r, const Point& p) const {
     if (settings_.space) return {false, false};
     const Style& s = r.columnStyle(p.column);
+    if (p.glide) { // it follows the mouse along its path
+        const bool drags = s.drag != PointDrag::None && isMovable(p.glide->at);
+        return {drags, drags};
+    }
     return {s.dragsAlongX() && isMovable(p.x), s.dragsAlongY() && isMovable(p.y)};
 }
 
@@ -604,10 +622,9 @@ void App::movePoint(PointRef ref, double x, double y) {
     Row& r = rows_[ref.row];
     const Point point = r.analysis.points[ref.point];
     const auto [alongX, alongY] = dragsAlong(r, point);
-    // What's later in the text changes first, which keeps the position of the other one valid.
-    for (const auto& [c, value, units, drags] : {std::tuple(point.y, y, view_.unitsAt(false, y), alongY),
-                                                 std::tuple(point.x, x, view_.unitsAt(true, x), alongX)}) {
-        if (!drags || !std::isfinite(value)) continue;
+    // `units` is how much the value changes within a pixel.
+    auto change = [&](const Coordinate& c, double value, double units) {
+        if (!std::isfinite(value)) return;
         if (c.column >= 0) {
             r.input.columns[c.column].cells[c.row] = formatNumber(roundTo(value, pixelStep(units)));
             changed_ = true;
@@ -621,7 +638,15 @@ void App::movePoint(PointRef ref, double x, double y) {
             s->slider.playing = false;
             setSlider(*s, value, pixelStep(units));
         }
+    };
+    if (point.glide) {
+        const double unitsX = view_.unitsAt(true, x), aspect = unitsX / view_.unitsAt(false, y);
+        if (alongX) change(point.glide->at, point.glide->closest(x, y, aspect), unitsX / point.glide->length(aspect));
+        return;
     }
+    // What's later in the text changes first, which keeps the position of the other one valid.
+    if (alongY) change(point.y, y, view_.unitsAt(false, y));
+    if (alongX) change(point.x, x, view_.unitsAt(true, x));
 }
 
 // ---------------------------------------------------------------- buttons
@@ -827,6 +852,15 @@ void App::updateIntersections() {
     }
     labeled_ = std::move(labeled);
     intersections_ = std::move(found);
+}
+
+void App::addCurves(ImDrawList* dl) {
+    dl->AddCallback(
+        [](const ImDrawList*, const ImDrawCmd* cmd) {
+            static_cast<App*>(cmd->UserCallbackData)->renderCurves();
+        },
+        this);
+    dl->AddCallback(ImGui::GetPlatformIO().DrawCallback_ResetRenderState, nullptr);
 }
 
 void App::renderCurves() {

@@ -107,7 +107,7 @@ std::optional<Trace> trace(const Curve& curve, const Geometry* geometry, const V
         }
     }
     // The plot may still be of what the curve was before.
-    if (best || !geometry || geometry->ends.size() != curve.boundaries.size() + curve.parametric.size() + !curve.polygons.empty())
+    if (best || !geometry || geometry->ends.size() != curve.lines())
         return best;
 
     // Elsewhere, and where they're steep, begin with the closest spot on the drawn line.

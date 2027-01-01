@@ -92,7 +92,8 @@ private:
     void loadSession();
     std::string sessionPath() const { return sessionFolder_ + "session" + extensionFor(settings_.space); }
     bool isModified() const;
-    void markSaved() { savedContent_ = writeDocument(document(false)); }
+    bool isViewModified() const;
+    void markSaved();
     void openFile(const std::string& path);
     void save(bool chooseName);
     void saveTo(const std::string& path);
@@ -205,6 +206,11 @@ private:
     void handleMouse(bool hovered);
     void handleWheel(bool hovered);
     void pinchWithFingers();
+    struct Pinch {
+        ImVec2 before, now; // the middle of the fingers
+        float factor;       // for zooming
+    };
+    Pinch measurePinch(bool x, bool y) const; // along those axes
     enum class Axis { None, X, Y, Z };
     Axis axisNear(ImVec2 a, ImVec2 b, float distance) const;
     void drawButtons();
@@ -226,15 +232,18 @@ private:
     PlottedLines plottedLines() const;
     bool prepareSlider();
     void prepareSteps();
+    void addCurves(ImDrawList* dl); // has them drawn there
     void renderCurves();
     void connectPoints(ImDrawList* dl, const Row& row) const;
     void drawPoints(ImDrawList* dl, bool hovered) const;
     void drawIntersections(ImDrawList* dl, bool hovered) const;
     void drawReadout(ImDrawList* dl, ImVec2 at, const std::string& text, bool below) const;
-    void resetView();
+    View defaultView() const;
+    void resetView() { view_ = defaultView(); }
     void setView(const Document::View& view);
     void equalizeScales();
     void limitView();
+    void amendView(const View& before);
     void setLog(bool isX, bool isLog);
     void convertAxis(bool isX, bool isLog);
     void zoom(double factorX, double factorY, ImVec2 about);
@@ -268,6 +277,7 @@ private:
     int clickableAt(ImVec2 p);
     const std::string& labelText(const std::string& label) const; // with the values of ${...}
     bool isClick() const; // or will be, if the mouse is released now
+    bool mayBecomeClick() const; // so what has moved until now may not count
     void clickGraph(ImVec2 p);
     void updateIntersections();
     Row* sliderNamed(const std::string& name);
@@ -440,6 +450,8 @@ private:
         History history{};
         bool newHistory = true;
         std::string path{}, savedContent{};
+        std::optional<View> savedView{};
+        SpaceView savedSpace{};
         bool modified = false;
     };
     OtherGraph other_;
@@ -449,6 +461,8 @@ private:
     SDL_Window* window_;
     std::string path_;         // of the open file; empty if it has none yet
     std::string savedContent_; // the document as of the last save, without its view
+    std::optional<View> savedView_; // and that; empty until the next frame if it's the default one
+    SpaceView savedSpace_;          // the same in 3D
     std::string title_;
     bool quit_ = false;
     Action pending_ = Action::None; // waiting for the answer about unsaved changes
@@ -477,7 +491,12 @@ struct InterfaceFont {
 void tooltip(const char* text);
 // ImGui::BeginPopup, for popups that Escape should close.
 bool beginMenu(const char* id);
-// With at most that many digits, like "%.*g".
+// The same, but `at` a place instead of the mouse: its top left corner, or the right one if `isLeft`.
+// Where there isn't enough room, it's moved just as far as necessary.
+bool beginMenu(const char* id, ImVec2 at, bool isLeft = false);
+// For a menu below the last item.
+ImVec2 belowItem();
+// With at most that many digits, like "%.*g", but never "-0".
 std::string shortNumber(double value, int digits);
 // One of the values, or "undefined". Complex numbers look like 1 + 2i.
 std::string valueText(const Analysis& analysis, std::size_t i, int digits);

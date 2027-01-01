@@ -62,6 +62,7 @@ namespace desmic {
     F(void, LinkProgram, GLuint)                                                               \
     F(void, ReadBuffer, GLenum)                                                                \
     F(void, RenderbufferStorageMultisample, GLenum, GLsizei, GLenum, GLsizei, GLsizei)         \
+    F(void, Scissor, GLint, GLint, GLsizei, GLsizei)                                           \
     F(void, ShaderSource, GLuint, GLsizei, const char* const*, const GLint*)                   \
     F(void, TexImage2D, GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum,         \
       const void*)                                                                             \
@@ -90,5 +91,12 @@ struct Gl {
 extern Gl gl;
 
 GLuint buildProgram(const char* vertex, const char* fragment); // 0 if that fails
+// A triangle that covers everything, for glDrawArrays with 3 vertices
+inline constexpr const char* kCoveringVertex = R"(#version 330 core
+void main() {
+    vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0;
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+)";
 
 } // namespace desmic

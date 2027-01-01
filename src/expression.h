@@ -40,7 +40,16 @@ struct Parametric {
 // Straight lines between points, closed and filled if there are at least three.
 struct Polygon {
     std::vector<std::pair<double, double>> points;
+    bool isArrow = false; // from the first to the second
     bool operator==(const Polygon&) const = default;
+};
+
+// Shows an angle at a corner. It has the same size at any zoom.
+struct AngleMark {
+    double x, y;
+    double from, sweep; // radians, counterclockwise from the direction of the x axis
+    bool directed = false;
+    bool operator==(const AngleMark&) const = default;
 };
 
 // In 3D. Programs with all of x, y and z take them in that order.
@@ -68,9 +77,9 @@ struct SpaceCurve {
 
 using SpacePoint = std::array<double, 3>;
 struct Shape {
-    enum Type { Sphere, Arrow, Polygon } type;
-    std::vector<SpacePoint> points; // center, both ends, or corners
-    double radius = 0;
+    enum Type { Sphere, Arrow, Polygon, Line, Ray, Angle } type;
+    std::vector<SpacePoint> points; // center, both ends, or corners; for an angle, its corner is in the middle
+    double size = 0; // radius, or the angle in radians, which begins at the first point
     bool operator==(const Shape&) const = default;
 };
 
@@ -89,8 +98,13 @@ struct Curve {
     std::vector<Program> regions{}; // filled where these are >= 0
     std::vector<Parametric> parametric{};
     std::vector<Polygon> polygons{};
+    std::vector<AngleMark> angles{};
     Space space{};
     bool operator==(const Curve&) const = default;
+
+    // These are plotted as a single line, after all others.
+    bool hasShapes() const { return !polygons.empty() || !angles.empty(); }
+    std::size_t lines() const { return boundaries.size() + parametric.size() + hasShapes(); }
 };
 
 // One coordinate of a point, and what to change in order to move it.
@@ -105,11 +119,27 @@ struct Coordinate {
     bool isLiteral() const { return end > begin || column >= 0; }
 };
 
+// What a point such as glider(circle(A, 2), 0.1) moves along. (geometry.cpp)
+struct Glide {
+    Coordinate at; // the number that says where it is
+    // Straight lines between these, where `at` can go from `least` to `most` on the last one
+    std::vector<std::pair<double, double>> corners{};
+    double least = 0, most = 1;
+    // Or else, as center + u cos(s) + v sin(s) for s from 0 to `sweep`
+    std::array<std::pair<double, double>, 3> round{};
+    double sweep = 0;
+    // The number for the place closest to (x, y), where a unit of y is `aspect` times as long on the
+    // screen as one of x. `length` is in those of x.
+    double closest(double x, double y, double aspect) const;
+    double length(double aspect) const;
+};
+
 struct Point {
     Coordinate x, y;
     int column = 0; // of the table that y is from
     Coordinate z{}; // if it has one:
     bool isSpatial = false;
+    std::shared_ptr<const Glide> glide{}; // if it's one, and not in 3D
 };
 
 enum class Kind {
@@ -139,6 +169,7 @@ struct Analysis {
     double value = 0;           // Variable and Value
     bool isList = false;        // then they're in `values` instead
     std::vector<double> values;
+    bool isAngle = false;       // Curve: shows angles, whose values are there as well
     bool isComplex = false;     // Points: the numbers are in `values`, and as points
     std::vector<double> imaginary; // the other part of these values
     bool slider = false;        // Variable set to a plain number

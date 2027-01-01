@@ -67,7 +67,12 @@ constexpr const char* kListFunctions[] = {
     "pdf", "cdf", "inversecdf",
     "ztest", "ttest", "zproptest", "chisqtest", "chisqgof",
     "null", "pleft", "pright", "score", "dof", "stderr", "estimate", "conf", "lower", "upper",
-    "histogram", "dotplot", "boxplot", "polygon", "segment", "triangle", "vector", "sphere", "rgb", "hsv", "oklab", "oklch",
+    "histogram", "dotplot", "boxplot", "rgb", "hsv", "oklab", "oklch",
+    "polygon", "triangle", "segment", "line", "ray", "vector", "circle", "arc", "sphere", "polyhedron",
+    "parallel", "perpendicular", "anglebisector", "intersection", "strictintersection", "glider",
+    "angle", "directedangle", "angles", "directedangles", "coterminal", "supplement",
+    "center", "radius", "start", "end", "vertices", "segments", "area", "perimeter",
+    "translate", "rotate", "dilate", "reflect",
     "real", "imag", "conj", "arg"};
 // Of these, the ones that can do without arguments
 constexpr const char* kWithoutArguments[] = {"random", "normaldist", "uniformdist"};
@@ -145,7 +150,7 @@ int nesting(const Token& t) {
 
 bool endsOperand(const Token& t) {
     return t.type == Tok::Number || t.type == Tok::Name || nesting(t) < 0 || t.text == "|" ||
-           t.text == "!";
+           t.text == "!" || t.text == "°";
 }
 
 std::vector<Token> tokenize(std::string_view s, bool tolerant) {
@@ -153,7 +158,7 @@ std::vector<Token> tokenize(std::string_view s, bool tolerant) {
         {"π", "pi"}, {"τ", "tau"}, {"θ", "theta"}, {"ρ", "rho"}, {"φ", "phi"}, {"ϕ", "phi"},
         {"·", "*"}, {"×", "cross"}, {"÷", "/"}, {"−", "-"},
         {"≤", "<="}, {"≥", ">="}, {"∞", "infty"}, {"√", "sqrt"}, {"∑", "sum"}, {"∏", "prod"},
-        {"∫", "int"}, {"…", "..."}, {"′", "'"}, {"’", "'"}, {"→", "->"}};
+        {"∫", "int"}, {"…", "..."}, {"′", "'"}, {"’", "'"}, {"→", "->"}, {"°", "°"}};
     std::vector<Token> out;
     std::size_t i = 0;
 
@@ -354,9 +359,21 @@ private:
         if (peek().type == Tok::End) return;
         for (const char* closing : {")", "}", "]"})
             if (isSymbol(closing)) fail(std::string("Unmatched '") + closing + "'");
-        fail("Unexpected '" + peek().text + "'");
+        unexpected();
+    }
+    [[noreturn]] void unexpected() const {
+        const std::string& s = peek().text;
+        if (peek().type == Tok::Symbol && (s == "^" || s == "_")) {
+            if (at_ == 0 || !endsOperand(tokens_[at_ - 1])) fail("Nothing before '" + s + "'");
+            if (s == "^") fail("There's a superscript already. Use parentheses, as in (x^2)^3");
+            fail("Only a name can have a subscript, and just one, before any superscript: x_1^2");
+        }
+        // The top of a fraction isn't there yet.
+        if (s == "/" && (at_ == 0 || !endsOperand(tokens_[at_ - 1]))) fail("Expression is incomplete");
+        fail("Unexpected '" + s + "'");
     }
     void expect(const char* s) {
+        if (isSymbol("^") || isSymbol("_")) unexpected();
         if (!accept(s)) fail(std::string("Missing '") + s + "'");
     }
 
@@ -512,6 +529,8 @@ private:
         for (;;) {
             if (accept("!")) {
                 base = makeOp(Op::Factorial, std::move(base));
+            } else if (accept("°")) {
+                base = makeOp(Op::Mul, std::move(base), makeNode(Node::ListFunction, "°"));
             } else if (accept(".")) {
                 const Token member = peek();
                 // A test's .p is only a function there, as anything else can be called p.
@@ -683,7 +702,8 @@ private:
         }
         if (t.text == "{") return piecewise();
         if (t.text == "[") return brackets(false);
-        fail("Unexpected '" + t.text + "'");
+        --at_;
+        unexpected();
     }
 
     // After '(': comma-separated expressions and the closing ')'.
@@ -741,7 +761,8 @@ private:
         const Builtin* b = findBuiltin(name);
         const bool folds = b && (b->op == Op::Min || b->op == Op::Max || b->op == Op::Gcd ||
                                  b->op == Op::Lcm);
-        if (!b || (folds && args.size() == 1)) {
+        const bool ofShape = name == "midpoint" && args.size() == 1;
+        if (!b || ofShape || (folds && args.size() == 1)) {
             auto n = makeNode(Node::ListFunction, name);
             n->kids = std::move(args);
             return n;

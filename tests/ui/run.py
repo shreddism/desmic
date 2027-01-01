@@ -3,9 +3,11 @@
 
     tests/ui/run.py                 all of them
     tests/ui/run.py undo tables     just these
+    tests/ui/run.py --gpu undo      draws with the graphics card, still without showing anything
     tests/ui/run.py --list
 
-Needs Linux with Xvfb, libXtst, a C compiler and SDL's development files.
+Needs Linux with Xvfb, libXtst, a C compiler and SDL's development files. For --gpu, it's
+Xwayland and KWin instead of Xvfb. bench.py measures how fast it draws.
 """
 import argparse
 import concurrent.futures
@@ -26,14 +28,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ALL = scenarios.ALL
 
 
-def run(name, binary, folder, inject):
+def run(name, binary, folder, inject, gpu):
     """Returns what went wrong, or None, and how long it took."""
     start = time.time()
     function, document, preferences = ALL[name]
     os.makedirs(folder)
     app = error = None
     try:
-        app = App(binary, folder, document, inject, preferences)
+        app = App(binary, folder, document, inject, preferences, gpu)
         function(app)
         if app.process.poll() is None:
             app.quit()
@@ -61,11 +63,14 @@ def main():
     parser.add_argument("names", nargs="*", metavar="name", help="which ones to run")
     parser.add_argument("--app", default=os.path.join(HERE, "../../build/desmic"),
                         help="another build, such as one with sanitizers")
-    parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) * 3 // 4),
-                        help="how many to run at the same time")
+    parser.add_argument("--jobs", type=int, help="how many to run at the same time")
+    parser.add_argument("--gpu", action="store_true", help="draw with the graphics card")
     parser.add_argument("--keep", metavar="FOLDER", help="keep screenshots and sessions there")
     parser.add_argument("--list", action="store_true")
     options = parser.parse_args()
+    # They mostly wait, but drawing without a graphics card keeps the processor busy.
+    processors = os.cpu_count() or 2
+    jobs = options.jobs or max(1, processors * 3 // (2 if options.gpu else 4))
     if options.list:
         print("\n".join(f"{name:14} {f.__doc__}" for name, (f, *_) in ALL.items()))
         return 0
@@ -73,8 +78,9 @@ def main():
         parser.error("unknown: " + ", ".join(sorted(unknown)))
     if not os.path.exists(options.app):
         parser.error(f"{options.app} doesn't exist; build it first")
-    if not shutil.which("Xvfb"):
-        parser.error("Xvfb isn't installed")
+    for needed in ["Xwayland", "kwin_wayland"] if options.gpu else ["Xvfb"]:
+        if not shutil.which(needed):
+            parser.error(f"{needed} isn't installed")
 
     folder = tempfile.mkdtemp(prefix="desmic-ui-")
     if options.keep:
@@ -87,8 +93,8 @@ def main():
     names = options.names or list(ALL)
     failed = 0
     # Each gets a process of its own, because of the connection to its X server.
-    with concurrent.futures.ProcessPoolExecutor(options.jobs, max_tasks_per_child=1) as pool:
-        tasks = {pool.submit(run, n, options.app, os.path.join(folder, n), inject): n for n in names}
+    with concurrent.futures.ProcessPoolExecutor(jobs, max_tasks_per_child=1) as pool:
+        tasks = {pool.submit(run, n, options.app, os.path.join(folder, n), inject, options.gpu): n for n in names}
         for task in concurrent.futures.as_completed(tasks):
             error, seconds = task.result()
             failed += error is not None
@@ -101,7 +107,7 @@ def main():
             target = os.path.join(options.keep, name)
             shutil.rmtree(target, ignore_errors=True)
             shutil.copytree(os.path.join(folder, name), target,
-                            ignore=shutil.ignore_patterns("input", "runtime"))
+                            ignore=shutil.ignore_patterns("input", "runtime", "server-*"))
     if failed and not options.keep:
         print(f"\n{failed} failed. Screenshots and sessions are in {folder}")
     else:

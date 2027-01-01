@@ -1036,9 +1036,9 @@ void plotSphere(const Shape& s, const Frame& f, double detail, Mesh& out) {
     const SpacePoint c = s.points[0];
     const GridEval eval = [&](const double* u, const double* v, Vec* p, std::size_t n) {
         for (std::size_t i = 0; i < n; ++i) {
-            const double r = s.radius * std::sin(v[i]);
+            const double r = s.size * std::sin(v[i]);
             p[i] = f.pixels(c[0] + r * std::cos(u[i]), c[1] + r * std::sin(u[i]),
-                            c[2] + s.radius * std::cos(v[i]));
+                            c[2] + s.size * std::cos(v[i]));
         }
     };
     const double from[2] = {0, 0}, to[2] = {2 * std::numbers::pi, std::numbers::pi};
@@ -1072,6 +1072,62 @@ void plotArrow(const Shape& s, const Frame& f, Mesh& out) {
     for (std::uint32_t i = 0; i < kParts; ++i) {
         const std::uint32_t at = first + 3 * i;
         out.triangles.insert(out.triangles.end(), {at, at + 3, at + 1, at + 2, at + 5, middle});
+    }
+}
+
+// The part of an endless line or ray that's in the cube
+void plotStraight(const Shape& s, const Frame& f, Mesh& out) {
+    const Vec a = f.pixels(s.points[0][0], s.points[0][1], s.points[0][2]);
+    const Vec b = f.pixels(s.points[1][0], s.points[1][1], s.points[1][2]);
+    const Vec along = normalized(b - a);
+    if (!a.finite() || !b.finite() || !(dot(along, along) > 0)) return;
+    constexpr double kEndless = std::numeric_limits<double>::infinity();
+    double from = s.type == Shape::Ray ? 0 : -kEndless, to = kEndless;
+    for (int axis = 0; axis < 3; ++axis) {
+        const double p = (-kHalf - a[axis]) / along[axis], q = (kHalf - a[axis]) / along[axis];
+        if (along[axis] == 0) {
+            if (std::fabs(a[axis]) > kHalf) return;
+            continue;
+        }
+        from = std::max(from, std::min(p, q)), to = std::min(to, std::max(p, q));
+    }
+    if (from < to) addLine(out, a + along * from, a + along * to);
+}
+
+// As in the plane, a part of a circle around the corner, or a square if it's a right angle
+void plotAngle(const Shape& s, const Frame& f, Mesh& out) {
+    auto pixels = [&](const SpacePoint& p) { return f.pixels(p[0], p[1], p[2]); };
+    const Vec corner = pixels(s.points[1]);
+    if (!corner.finite()) return;
+    auto direction = [&](std::size_t i) {
+        return Vec{s.points[i][0] - s.points[1][0], s.points[i][1] - s.points[1][1], s.points[i][2] - s.points[1][2]};
+    };
+    const Vec u = normalized(direction(0)), c = direction(2);
+    Vec v = normalized(c - u * dot(c, u));
+    if (!(dot(v, v) > 0)) // it's straight, so any side will do
+        v = normalized(cross(u, std::fabs(u.z) < 0.9 ? Vec{0, 0, 1} : Vec{1, 0, 0}));
+    // Each axis can have another scale.
+    auto toward = [&](double radians) {
+        const Vec at = u * std::cos(radians) + v * std::sin(radians);
+        const SpacePoint p{s.points[1][0] + at.x, s.points[1][1] + at.y, s.points[1][2] + at.z};
+        return normalized(pixels(p) - corner);
+    };
+    constexpr double kRadius = 40, kSquare = 24;
+    std::vector<Vec> edge;
+    if (std::fabs(std::fabs(s.size) - std::numbers::pi / 2) < 1e-9) {
+        const Vec a = toward(0) * kSquare, b = toward(s.size) * kSquare;
+        edge = {corner + a, corner + a + b, corner + b};
+    } else {
+        const int parts = std::clamp(int(std::ceil(std::fabs(s.size) * 8)), 1, 100);
+        for (int i = 0; i <= parts; ++i) edge.push_back(corner + toward(s.size * i / parts) * kRadius);
+    }
+    const Vec normal = normalized(cross(edge.front() - corner, edge[1] - corner));
+    const auto first = std::uint32_t(out.vertices.size());
+    out.vertices.push_back(vertex(corner, normal));
+    for (const Vec& p : edge) out.vertices.push_back(vertex(p, normal));
+    for (std::uint32_t i = 1; i < edge.size(); ++i) {
+        addLine(out, edge[i - 1], edge[i]);
+        out.triangles.insert(out.triangles.end(), {first, first + i, first + i + 1});
     }
 }
 
@@ -1246,8 +1302,7 @@ Geometry plotSpace(const Curve& curve, const View& view, double detail, CurvePar
     g.unitsX = view.unitsX, g.unitsY = view.unitsY, g.unitsZ = view.unitsZ;
     const Frame f(view);
     const Space& s = curve.space;
-    const bool hasFlat = !curve.boundaries.empty() || !curve.regions.empty() || !curve.parametric.empty() ||
-                         !curve.polygons.empty();
+    const bool hasFlat = curve.lines() > 0 || !curve.regions.empty();
     const bool isSolid = !s.solids.empty();
     const std::size_t solids = s.surfaces.size(), curves = solids + s.solids.size(),
                       shapes = curves + s.curves.size(), flat = shapes + s.shapes.size();
@@ -1268,12 +1323,15 @@ Geometry plotSpace(const Curve& curve, const View& view, double detail, CurvePar
             const Shape& shape = s.shapes[i - shapes];
             if (shape.type == Shape::Sphere) plotSphere(shape, f, detail, out);
             else if (shape.type == Shape::Arrow) plotArrow(shape, f, out);
+            else if (shape.type == Shape::Line || shape.type == Shape::Ray) plotStraight(shape, f, out);
+            else if (shape.type == Shape::Angle) plotAngle(shape, f, out);
             else plotPolygon(shape, f, out);
         } else {
             plotFlat(curve, view, f, detail, out, known);
         }
         if (i < flat) measureRuns(out.lines);
-        for (Mesh::Vertex& v : out.vertices) v.isFill = i >= flat || isSolid;
+        const bool isAngle = i >= shapes && i < flat && s.shapes[i - shapes].type == Shape::Angle;
+        for (Mesh::Vertex& v : out.vertices) v.isFill = i >= flat || isSolid || isAngle;
     });
     if (parts.size() == 1) g.mesh = std::move(parts[0]);
     else append(g.mesh, parts);

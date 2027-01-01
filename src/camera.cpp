@@ -12,8 +12,11 @@ namespace desmic {
 namespace {
 
 constexpr double kRadius = 700;    // around the center, everything is within that many pixels
-constexpr double kDistance = 3200; // of the viewer
+constexpr double kClosest = 1280;  // distance of the viewer with the strongest perspective
 constexpr double kMargin = 1.02;   // around the cube, for its numbers
+
+// How much larger that is on the screen, as its outline is closer than the center
+double growth(double nearness) { return 1 / std::sqrt(1 - kRadius * kRadius * nearness * nearness); }
 
 // How far dragging by a pixel rotates the graph, in degrees
 constexpr double kDragSpeed = 0.15;
@@ -27,9 +30,9 @@ void SpaceView::rotate(double dx, double dy) {
     tilt = std::clamp(tilt + dy * kDragSpeed, -90.0, 90.0);
 }
 
-Projection::Projection(const SpaceView& view, bool perspective, double x, double y, double width,
+Projection::Projection(const SpaceView& view, int perspective, double x, double y, double width,
                        double height)
-    : nearness_(perspective ? 1 / kDistance : 0), centerX_(x + width / 2), centerY_(y + height / 2),
+    : nearness_(perspective / (100 * kClosest)), centerX_(x + width / 2), centerY_(y + height / 2),
       width_(width), height_(height) {
     const double turn = view.turn * std::numbers::pi / 180, tilt = view.tilt * std::numbers::pi / 180;
     const double c = std::cos(turn), s = std::sin(turn);
@@ -37,9 +40,10 @@ Projection::Projection(const SpaceView& view, bool perspective, double x, double
     right_ = {-s, c, 0};
     up_ = {-std::sin(tilt) * c, -std::sin(tilt) * s, std::cos(tilt)};
     scale_ = std::max(1.0, std::min(width, height)) / (2 * kRadius * kMargin);
+    // The margin is enough for up to the usual one. What's stronger would go past the window.
+    if (perspective > kUsualPerspective)
+        scale_ *= growth(kUsualPerspective / (100 * kClosest)) / growth(nearness_);
 }
-
-double Projection::distance() const { return kDistance; }
 
 Projection::OnScreen Projection::toScreen(const Point& p) const {
     const double toward = dot(p, toViewer_), w = 1 - toward * nearness_;

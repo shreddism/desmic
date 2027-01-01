@@ -214,16 +214,24 @@ private:
     Box row(float size, bool untilIntegralEnds = false) {
         Nested nested(depth_);
         Box all = line(size);
+        const std::size_t firstToken = at_;
         while (!atEnd()) {
             const Token& t = peek();
             if (t.type == Tok::Symbol && closes(t.text)) break;
             if (untilIntegralEnds && endsIntegral()) break;
+            if (is("/") && (at_ == firstToken || followsOperator())) { // without a top
+                if (spaceBefore()) all.append(space(size));
+                const int start = begin();
+                all.append(divide(size, start, {empty(smaller(size, 0.88f), start), std::nullopt}));
+                continue;
+            }
             if (is("^") || is("_")) { // what it belongs to is missing
                 if (spaceBefore()) all.append(space(size));
                 Box base;
                 if (followsOperator()) base = empty(size, begin());
                 if (is("^")) raise(base, size);
                 else lower(base, size, Formula::Script::Subscript);
+                base.scripts.back().attached = false;
                 all.append(std::move(base));
                 continue;
             }
@@ -306,8 +314,13 @@ private:
             at_ = firstToken;
             return product(size).box;
         }
-        while (is("/")) {
-            const int end = previousEnd();
+        return divide(size, start, std::move(top));
+    }
+
+    // Continues at the first slash.
+    Box divide(float size, int start, Piece top) {
+        for (bool first = true; is("/"); first = false) {
+            const int end = first ? std::max(start, previousEnd()) : previousEnd();
             const bool bare = top.bare.has_value();
             Box above = std::move(bare ? *top.bare : top.box);
             top = {fraction(size, start, end, std::move(above), bare), std::nullopt};
@@ -345,7 +358,7 @@ private:
         const bool bareBottom = piece.bare.has_value();
         Box below = std::move(bareBottom ? *piece.bare : piece.box);
         const int last = previousEnd();
-        Formula::Stop first = stop(0, small, !bareTop), final = stop(below.width, small, !bareBottom);
+        Formula::Stop first = stop(start == end ? topWidth / 2 : 0, small, !bareTop), final = stop(below.width, small, !bareBottom);
         const int bottomBegin = bareBottom ? below.places.front().first : slash + 1;
 
         const float width = std::max(above.width, below.width) + 2 * side;
@@ -388,7 +401,7 @@ private:
         for (;;) {
             const bool member = is(".") && (peek(1).type == Tok::Function || peek(1).text == "x" ||
                                             peek(1).text == "y" || peek(1).text == "p");
-            if (is("!") || is("'")) {
+            if (is("!") || is("'") || is("°")) {
                 result.box.append(space(size));
                 result.box.append(token(size, shown(peek().text)));
             } else if (member) {
@@ -430,7 +443,7 @@ private:
             b.append(std::move(inner));
             const bool closed = is("}");
             if (closed) ++at_;
-            script_ = {{}, mark, opened, last, closed ? previousEnd() : last, true, closed, {}};
+            script_ = {{}, mark, opened, last, closed ? previousEnd() : last, true, closed, true, {}};
             return b;
         }
         while (is("-") || is("+")) b.append(symbol(size));
@@ -440,7 +453,7 @@ private:
         } else {
             b.append(empty(size, previousEnd()));
         }
-        script_ = {{}, mark, position, previousEnd(), previousEnd(), false, true, {}};
+        script_ = {{}, mark, position, previousEnd(), previousEnd(), false, true, true, {}};
         return b;
     }
 
@@ -578,7 +591,7 @@ private:
         b.include(std::move(subscript), b.width + 0.02f * size, 0.2f * size);
         b.width += 0.04f * size;
         const int end = position + int(below.size());
-        finish(b, {{}, start + int(underscore), position, end, int(t.end), braces, true, {}},
+        finish(b, {{}, start + int(underscore), position, end, int(t.end), braces, true, true, {}},
                Formula::Script::Subscript, stop(b.width, size), is("^") && !spaceBefore());
         return b;
     }
@@ -614,7 +627,7 @@ private:
         const float small = smaller(size, 0.55f);
         ++at_;
         Box inner, index;
-        Formula::Script radicand{Formula::Script::Radicand, start, nameEnd, 0, 0, false, true, {}};
+        Formula::Script radicand{Formula::Script::Radicand, start, nameEnd, 0, 0, false, true, true, {}};
         if (is("(")) {
             radicand.braces = true;
             inner = enclosed(')', [&] {
@@ -632,7 +645,7 @@ private:
                     radicand.mark = this->begin();
                     if (is(",")) ++at_;
                     index.scripts.push_back({Formula::Script::Index, start, begin, radicand.mark,
-                                             previousEnd(), true, true, {}});
+                                             previousEnd(), true, true, true, {}});
                 }
                 const std::size_t from = at_;
                 radicand.begin = previousEnd();

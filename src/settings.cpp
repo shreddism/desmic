@@ -95,9 +95,11 @@ void App::applyTheme() {
     accented(ImGuiCol_NavCursor, 1);
 }
 
+// Next to its button, which is the last item.
 void App::drawSettings() {
+    const ImVec2 button = ImGui::GetItemRectMin();
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 12));
-    const bool open = beginMenu("settings");
+    const bool open = beginMenu("settings", {button.x - 6, button.y}, true);
     if (!open) {
         ImGui::PopStyleVar();
         editedRange_ = -1;
@@ -114,8 +116,13 @@ void App::drawSettings() {
     ImGui::SameLine(half);
     if (s.space) {
         ImGui::Checkbox("Box", &s.showBox);
-        ImGui::Checkbox("Perspective", &s.perspective);
-        ImGui::SetItemTooltip("Show what's closer larger");
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Perspective");
+        ImGui::SameLine(half);
+        ImGui::SetNextItemWidth(150);
+        ImGui::SliderInt("##perspective", &s.perspective, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SetItemTooltip("How much larger to show what's closer.\n"
+                              "At 0%%, parallel lines stay parallel.");
         ImGui::SeparatorText("Axes");
         for (int axis = 0; axis < 3; ++axis) drawSpaceAxisSettings(axis);
     } else {
@@ -247,7 +254,7 @@ void App::drawRangeFields(int firstField, const double (&shown)[2],
 }
 
 void App::drawTheme() {
-    if (!beginMenu("theme")) return;
+    if (!beginMenu("theme", belowItem())) return;
     Theme& t = preferences_.theme;
     const Theme before = t;
     if (ImGui::Button("Light")) t = kLightTheme;
@@ -268,7 +275,7 @@ void App::drawTheme() {
 }
 
 void App::drawAdvanced() {
-    if (!beginMenu("advanced")) return;
+    if (!beginMenu("advanced", belowItem())) return;
     if (ImGui::Checkbox("Expression simplification", &preferences_.simplify)) changed_ = true;
     ImGui::SetItemTooltip("Use formulas and other shortcuts for integrals, sums and powers.\n"
                           "Turn this off to compare with calculating them step by step,\n"

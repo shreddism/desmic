@@ -28,6 +28,9 @@ struct Rect {
     double x0, y0, x1, y1;
     bool contains(Vec p) const { return p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1; }
 };
+Vec operator+(Vec a, Vec b) { return {a.x + b.x, a.y + b.y}; }
+Vec operator-(Vec a, Vec b) { return {a.x - b.x, a.y - b.y}; }
+Vec operator*(Vec a, double k) { return {a.x * k, a.y * k}; }
 double distance(Vec a, Vec b) { return std::hypot(a.x - b.x, a.y - b.y); }
 Vec middle(Vec a, Vec b) { return {0.5 * (a.x + b.x), 0.5 * (a.y + b.y)}; }
 Vec between(Vec a, Vec b, double t) { return {a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)}; }
@@ -522,6 +525,29 @@ void plotLine(const Parametric& c, Geometry& g, const Rect& bounds) {
     }
 }
 
+// A curve that's small on the screen has many samples in each pixel. Joining what's too short to see
+// leaves less to draw, and far fewer pairs for `intersections` to compare.
+void joinShort(std::vector<Segment>& segments, std::vector<std::pair<double, double>>& parameters) {
+    constexpr float kShort = 0.25f; // pixels
+    auto isShort = [](const Segment& s) { return std::fabs(s.bx - s.ax) < kShort && std::fabs(s.by - s.ay) < kShort; };
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < segments.size(); ++i) {
+        const Segment s = segments[i];
+        if (kept > 0) {
+            Segment& last = segments[kept - 1];
+            const Segment both{last.ax, last.ay, s.bx, s.by};
+            if (last.bx == s.ax && last.by == s.ay && isShort(last) && isShort(both)) {
+                last = both;
+                parameters[kept - 1].second = parameters[i].second;
+                continue;
+            }
+        }
+        segments[kept] = s, parameters[kept] = parameters[i];
+        ++kept;
+    }
+    segments.resize(kept), parameters.resize(kept);
+}
+
 // Samples are at the same places for any range, and only the ends are calculated for this one.
 void plotParametric(const Parametric& c, Geometry& g, const View& view, const Rect& bounds, double detail,
                     CurveParts* known) {
@@ -544,6 +570,7 @@ void plotParametric(const Parametric& c, Geometry& g, const View& view, const Re
         for (int k = -1; k <= count + 1; ++k) samples.push_back(range.at(i, k, count));
         Geometry part;
         CurveSampler(eval, bounds, options, part, true, {}).runInside(samples);
+        joinShort(part.segments, part.parameters);
         return CurvePart{std::move(part.segments), {}, std::move(part.parameters)};
     });
     joinParts(parts, &CurvePart::segments, range, [&](Segment& s, bool second, double t) {
@@ -1066,6 +1093,14 @@ void fillPolygon(const std::vector<Vec>& points, std::vector<Vertex>& out) {
     }
 }
 
+// Two lines back from the tip
+void addArrowHead(Geometry& g, const Rect& bounds, Vec tip, Vec direction, double size) {
+    const Vec back = direction * (-0.87 * size), side = Vec{-direction.y, direction.x} * (0.5 * size);
+    if (!back.finite()) return;
+    addClipped(g.segments, bounds, tip + back + side, tip);
+    addClipped(g.segments, bounds, tip, tip + back - side);
+}
+
 void plotPolygons(const std::vector<Polygon>& polygons, Geometry& g, const Rect& bounds) {
     std::vector<Vec> points;
     for (const Polygon& polygon : polygons) {
@@ -1079,6 +1114,45 @@ void plotPolygons(const std::vector<Polygon>& polygons, Geometry& g, const Rect&
         for (std::size_t i = 0; i + !closed < points.size(); ++i)
             addClipped(g.segments, bounds, points[i], points[(i + 1) % points.size()]);
         if (closed) fillPolygon(clipped(points, bounds), g.triangles);
+        if (polygon.isArrow && !closed) {
+            const Vec way = points[1] - points[0];
+            const double length = std::hypot(way.x, way.y);
+            addArrowHead(g, bounds, points[1], way * (1 / length), std::min(14.0, 0.4 * length));
+        }
+    }
+}
+
+// A part of a circle around the corner, or a square if it's a right angle
+void plotAngles(const std::vector<AngleMark>& angles, Geometry& g, const Rect& bounds) {
+    for (const AngleMark& angle : angles) {
+        if (stopped()) return;
+        const Vec corner{g.pixelX(angle.x), g.pixelY(angle.y)};
+        constexpr double kRadius = 24, kSquare = 14;
+        if (!corner.finite() || corner.x < bounds.x0 - kRadius || corner.x > bounds.x1 + kRadius ||
+            corner.y < bounds.y0 - kRadius || corner.y > bounds.y1 + kRadius)
+            continue;
+        // The axes may have different scales.
+        auto toward = [&](double radians) {
+            const Vec v{std::cos(radians) / g.unitsX, std::sin(radians) / g.unitsY};
+            return v * (1 / std::hypot(v.x, v.y));
+        };
+        std::vector<Vec> edge;
+        if (!angle.directed && std::fabs(std::fabs(angle.sweep) - std::numbers::pi / 2) < 1e-9) {
+            const Vec a = toward(angle.from) * kSquare, b = toward(angle.from + angle.sweep) * kSquare;
+            edge = {corner + a, corner + a + b, corner + b};
+        } else {
+            const int parts = std::clamp(int(std::ceil(std::fabs(angle.sweep) * 6)), 1, 100);
+            for (int i = 0; i <= parts; ++i) edge.push_back(corner + toward(angle.from + angle.sweep * i / parts) * kRadius);
+        }
+        for (std::size_t i = 0; i + 1 < edge.size(); ++i) {
+            addClipped(g.segments, bounds, edge[i], edge[i + 1]);
+            for (const Vec& v : {corner, edge[i], edge[i + 1]}) g.triangles.push_back({float(v.x), float(v.y)});
+        }
+        if (!angle.directed || angle.sweep == 0) continue;
+        // Turned a little, as the end of the line is curved
+        const double turn = angle.sweep > 0 ? 1 : -1;
+        const Vec out = toward(angle.from + angle.sweep), along = Vec{-out.y, out.x} * turn;
+        addArrowHead(g, bounds, edge.back(), along * 0.97 - out * 0.24, std::min(9.0, kRadius * std::fabs(angle.sweep) / 2));
     }
 }
 
@@ -1138,7 +1212,7 @@ Geometry plot(const Curve& curve, const View& view, double detail, CurveParts* k
     // One for each region and line, as they can be plotted at the same time
     const std::size_t regions = curve.regions.size(), boundaries = curve.boundaries.size();
     const std::size_t lines = regions + boundaries + curve.parametric.size();
-    std::vector<Geometry> parts(lines + !curve.polygons.empty(), g); // all of those are one
+    std::vector<Geometry> parts(lines + curve.hasShapes(), g); // all of those are one
     parallelFor(parts.size(), [&](std::size_t i) {
         Geometry& part = parts[i];
         if (i < regions) return plotRegion(curve.regions[i], part, bounds, detail);
@@ -1150,6 +1224,7 @@ Geometry plot(const Curve& curve, const View& view, double detail, CurveParts* k
                 if (b.strict && s.kind != kFilled) s.kind = kDashed;
         } else if (i == lines) {
             plotPolygons(curve.polygons, part, bounds);
+            plotAngles(curve.angles, part, bounds);
         } else {
             plotParametric(curve.parametric[i - regions - boundaries], part, view, bounds, detail, known);
         }

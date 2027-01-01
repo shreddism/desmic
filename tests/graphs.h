@@ -183,6 +183,14 @@ inline const std::vector<Graph> kGraphs = {
       "E(t) = T(t) cross (0, 0, 1)", "F(t) = E(t)/|E(t)|", "K(t)", "K(u) + a(F(u)cos(v) + (F(u) cross T(u))sin(v))/2",
       "vector(K(a), K(a) + 2T(a))", "vector(K(a), K(a) + 2F(a))", "int_0^{2pi} |K'(t)| dt"},
      "K(t) + a F(t)", Graph::Space, {{5, "0", "2pi"}, {6, "0", "2pi", "0", "2pi"}}},
+    {"a construction with circles and angles", 3, 2,
+     {"A = (-5, -3)", "B = (1, 5)", "C = (6, -2)", "T = polygon(A, B, C)", "angles(T)", "s = T.segments",
+      "b = [perpendicular(k, k.midpoint) for k = s]", "O = intersection(b[1], b[2])", "c = circle(O, A)",
+      "h(P, Q, R) = perpendicular(line(Q, R), P)", "H = intersection(h(A, B, C), h(B, C, A))", "[h(A, B, C), h(B, C, A), h(C, A, B)]",
+      "I = intersection(anglebisector(A, B, C), anglebisector(B, C, A))", "circle(I, 2T.area/T.perimeter)",
+      "n = circle(midpoint(O, H), c.radius/2)", "N = [intersection(n, k) for k = s]", "P = glider(c, 0.6)", "angle(A, P, B)",
+      "arc(A, P, B)", "vector(O, H)", "reflect(T, line(A, B))", "rotate(T, O, 90°)", "dilate(c, H, 1/2)", "directedangles(rotate(T, P, 30°))"},
+     "[circle(P, distance(P, Q)) for Q = T.vertices]"},
 };
 
 // The same with the first line at another position, where `phase` is in radians: a slider goes back

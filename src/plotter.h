@@ -17,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include "parallel.h"
 #include "curve_parts.h"
 #include "intersections.h"
 #include "plot.h"
@@ -87,7 +88,6 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
     using Seconds = std::chrono::duration<double>;
-    using Stop = std::shared_ptr<std::atomic<bool>>; // see Stoppable
     static constexpr int kDrafts = 2; // each has half the detail of the one before
     struct Slot {
         std::shared_ptr<const Curve> curve;
@@ -104,13 +104,19 @@ private:
         Seconds expected{};          // for what was requested last
         bool draft = false;          // the result is one, and has to be replaced
         Clock::time_point refineTime; // but not before this
-        Stop refining;                // set while that happens
+        // Set while that happens, and while there's a plot of what was requested
+        std::shared_ptr<Stop> refining, plotting;
         std::shared_ptr<const Geometry> result;
         std::shared_ptr<const Curve> resultCurve; // what that shows
         View resultView;
         double resultDetail = 1;
         std::uint64_t resultRequest = 0;
         Clock::time_point resultTime;
+
+        void stop() const { // as nobody needs it anymore
+            for (const auto& s : {refining, plotting})
+                if (s) s->now();
+        }
     };
     void show(Slot& slot, std::shared_ptr<const Geometry> geometry,
               std::shared_ptr<const Curve> curve, const View& view, double detail,
@@ -149,7 +155,7 @@ private:
     std::vector<bool> begun_; // which of those
     struct Preparing {
         Upcoming what;
-        Stop stop;
+        std::shared_ptr<Stop> stop;
     };
     std::list<Preparing> preparing_; // one for each thread that does so
     std::size_t aroundUpcoming_ = 0, upcomingBytes_ = 0;

@@ -19,12 +19,15 @@ using Ghosts = std::vector<int>;
 //
 // Types one character. ^ and _ open a script, which takes in what follows until the caret
 // leaves it, or until something that can't belong to it, such as + at the end of a power.
-// The last letter of sqrt, cbrt or root opens a radical. Brackets come in pairs: the other one
+// Anything can only have one of each: another one joins the first. Without anything that it could
+// belong to, it isn't typed at all. The last letter of sqrt, cbrt or root opens a radical. Brackets come in pairs: the other one
 // is a ghost at the far end of what the caret is in.
 void typeCharacter(std::string& text, Caret& caret, Ghosts& ghosts, std::string_view character);
 // Puts brackets around a range, if `character` is one. Otherwise returns false.
 bool wrapRange(std::string& text, Caret& caret, Ghosts& ghosts, int from, int to,
                std::string_view character);
+// Makes a range the top of a new fraction, with the caret at its bottom. Returns false if it can't.
+bool divideRange(std::string& text, Caret& caret, Ghosts& ghosts, int from, int to);
 // Inserts text as it is.
 void insertText(std::string& text, Caret& caret, Ghosts& ghosts, std::string_view inserted);
 // Backspace if `direction` is -1, Delete if it's 1. Returns false, and does nothing, if
@@ -41,9 +44,10 @@ Caret moveSideways(const Formula& formula, Caret caret, int direction);
 // Up and Down: between the parts of a fraction, and in and out of scripts. Returns nothing if
 // there's nowhere to go.
 std::optional<Caret> moveVertically(const Formula& formula, Caret caret, bool up);
-// Up at the start of a radical without an index that can be edited: makes it root(3, x), or
-// root(, x) for a square root. Returns false, and does nothing, if the caret isn't there.
-bool openIndex(std::string& text, Caret& caret, Ghosts& ghosts);
+// Up and Down where there could be something that isn't there yet: the index of a radical, which
+// makes it root(3, x), or root(, x) for a square root, and the limits of an integral, sum or product.
+// Returns false, and does nothing, if the caret isn't there.
+bool openScript(std::string& text, Caret& caret, Ghosts& ghosts, bool up);
 // After everything that ends at a position, and before everything that starts there
 Caret outermost(const Formula& formula, int position);
 Caret inFront(const Formula& formula, int position);

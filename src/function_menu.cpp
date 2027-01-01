@@ -35,7 +35,7 @@ int rank(const CatalogEntry& e, std::string_view search) {
 void App::drawFunctionMenu() {
     if (ImGui::Button("f(x)")) ImGui::OpenPopup("functions");
     ImGui::SetItemTooltip("All functions");
-    const ImVec2 below{ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y + 4};
+    const ImVec2 below = belowItem();
     const float height = std::min(520.f, ImGui::GetMainViewport()->Size.y - below.y - 10);
     ImGui::SetNextWindowPos(below);
     ImGui::SetNextWindowSize({460, height});
@@ -95,7 +95,7 @@ void App::typeFromMenu(const CatalogEntry& entry) {
     Caret caret = known ? cached.caret : outermost(structureOf(text), int(text.size()));
     Ghosts ghosts = known ? cached.ghosts : Ghosts{};
     const std::string typed = entry.typed;
-    if (typed.find_first_of(")]}") != typed.npos) {
+    if (typed.find_first_of(")]}") != typed.npos || (typed[0] & 0x80)) {
         insertText(text, caret, ghosts, typed); // complete as it is
     } else {
         // As if on the keyboard, so brackets come in pairs and roots open.

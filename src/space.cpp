@@ -183,6 +183,7 @@ void App::handleSpaceMouse(bool hovered) {
     }
     for (Finger& f : fingers_) f.before = f.at;
     if (ImGui::IsItemDeactivated() && isClick()) {
+        if (sameView(savedSpace_, history_.present().space)) savedSpace_ = space_; // as in amendView
         history_.amendView(space_);
         clickGraph(io.MouseClickedPos[0]);
     }
@@ -226,19 +227,9 @@ void App::handleSpaceMouse(bool hovered) {
 
 // Two fingers move and zoom.
 void App::pinchSpace() {
-    const float n = float(fingers_.size());
-    ImVec2 before{0, 0}, now{0, 0};
-    for (const Finger& f : fingers_) {
-        before = {before.x + f.before.x / n, before.y + f.before.y / n};
-        now = {now.x + f.at.x / n, now.y + f.at.y / n};
-    }
-    float spreadBefore = 0, spreadNow = 0;
-    for (const Finger& f : fingers_) {
-        spreadBefore += std::hypot(f.before.x - before.x, f.before.y - before.y) / n;
-        spreadNow += std::hypot(f.at.x - now.x, f.at.y - now.y) / n;
-    }
+    const auto [before, now, factor] = measurePinch(true, true);
     panSpace(now.x - before.x, now.y - before.y);
-    zoomSpace(std::max(spreadBefore, 10.f) / std::max(spreadNow, 10.f));
+    zoomSpace(factor);
 }
 
 // With both on an edge with numbers, only that axis. The same values stay under the fingers.
@@ -283,11 +274,13 @@ std::optional<App::SpacePlace> App::spaceCurveNear(ImVec2 at) const {
         const Row& r = rows_[i];
         if (!r.shown || !r.analysis.curve) continue;
         const auto g = plotter_.result(r.id);
-        const View& v = space_.view;
-        // While it's still for another view, it's drawn in the right place, but not worth finding.
-        if (!g || !g->space || g->unitsX != v.unitsX || g->unitsY != v.unitsY || g->unitsZ != v.unitsZ ||
-            g->originX != v.cx || g->originY != v.cy || g->originZ != v.cz)
-            continue;
+        if (!g || !g->space) continue;
+        // While it's still for another view, it's drawn in the right place, but not worth finding. By the
+        // same rule as for a new plot, or else there may never be one that fits.
+        View plotted = space_.view;
+        plotted.cx = g->originX, plotted.cy = g->originY, plotted.cz = g->originZ;
+        plotted.unitsX = g->unitsX, plotted.unitsY = g->unitsY, plotted.unitsZ = g->unitsZ;
+        if (!covers(plotted, space_.view)) continue;
         const auto found = trace(g->mesh, projection_, at.x, at.y, touch ? 24 : 8);
         if (found && (!best || found->depth < best->trace.depth)) best = SpacePlace{i, *found};
     }
@@ -329,12 +322,7 @@ void App::drawSpace(ImDrawList* dl, bool hovered) {
         marks_.push_back({x, y, z, x, y, z, withOpacity(baseColor(rows_[place->row].style), 1), 4.5f,
                           SceneRenderer::Mark::Ball, kReach});
     }
-    dl->AddCallback(
-        [](const ImDrawList*, const ImDrawCmd* cmd) {
-            static_cast<App*>(cmd->UserCallbackData)->renderCurves();
-        },
-        this);
-    dl->AddCallback(ImGui::GetPlatformIO().DrawCallback_ResetRenderState, nullptr);
+    addCurves(dl);
     drawSpaceNumbers(dl);
 
     for (int i = 0; i < int(rows_.size()); ++i) {
@@ -480,10 +468,10 @@ void App::addSpacePoints(const std::optional<PointRef>& marked) {
 // too short for numbers, or if the axis isn't shown.
 std::optional<App::NumberedEdge> App::numberedEdge(int axis) const {
     if (!spaceAxis(axis).show) return std::nullopt;
-    const double viewer = projection_.distance();
+    const double nearness = projection_.nearness();
     // Whether the side of the cube at that end of the axis faces the viewer
     auto isFacing = [&](std::size_t axis, int end) {
-        return projection_.toViewer()[axis] * end * viewer > (settings_.perspective ? kHalf : 0);
+        return projection_.toViewer()[axis] * end > kHalf * nearness;
     };
     const std::size_t a = std::size_t(axis), b = (a + 1) % 3, c = (a + 2) % 3;
     std::optional<Position> edge; // the lower one, or the one on the left for z
@@ -514,7 +502,7 @@ std::optional<App::NumberedEdge> App::numberedEdge(int axis) const {
     if (isAxis ? axis == 2 ? nx > 0 : ny < 0
                : nx * ((p.x + q.x) / 2 - middle.x) + ny * ((p.y + q.y) / 2 - middle.y) < 0)
         nx = -nx, ny = -ny;
-    const auto distance = [&](double depth) { return settings_.perspective ? viewer + depth : 1; };
+    const auto distance = [&](double depth) { return 1 + depth * nearness; };
     return NumberedEdge{*edge, {float(p.x), float(p.y)}, {float(q.x), float(q.y)}, distance(p.depth),
                         distance(q.depth), {float(nx), float(ny)}, isAxis};
 }

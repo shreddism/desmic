@@ -90,8 +90,21 @@ work as in Desmos: Up and Down go into the superscript or subscript next to the 
 out of it, and between the top and bottom of a fraction. Backspace after a superscript goes
 into it.
 
+There's only one superscript and one subscript for anything, and the subscript comes first. In which order
+you type them makes no difference: `x^2`, Right, `_1` is `x_1^2`. Another one continues the first, and
+without anything that it could belong to, `^` or `_` does nothing. Up and Down go between the limits of an
+integral, sum or product, and from its symbol to either. If one isn't there yet, they make room for it, so
+you can type `int_0`, Up, `1`, Right, `x dx`.
+
+`+`, `-`, `*` and `/` stay in the part of a fraction that you're in: `1/x+2` is typed as 1/(x+2), and
+for 1/x+2, press Right before the `+`. A `/` there makes a fraction of what's to its left, up to the
+operator before it, and one to the right of a whole fraction puts that at the top of a new one. With
+nothing to its left, you begin at the top, and with something selected, that becomes the top. `=`, a
+comma, or the closing bracket of something around a fraction leaves its bottom by itself.
+
 Left and Right leave a fraction from either of its parts, so there's no need to go through the
-bottom to get past it, and they enter it at the top. Up and Down go between the two. What you
+bottom to get past it, and they enter it at the top. Up and Down go between the two. In the same way, Right
+at the end of a subscript goes past a superscript above it, and Left at the start of that goes past both. What you
 type next to a fraction stays out of it. If that multiplies it, a `*` appears in between: type
 `1/2`, Right, `x` for `1/2*x`, since `1/2x` is `1/(2x)`.
 
@@ -153,11 +166,51 @@ numbers always stay the same.
 
 ### Shapes and colors
 
-`polygon((0, 0), (3, 0), (1, 2))` is a filled shape, and also takes a list of points. `triangle(A, B, C)`
-is one too, and `segment(A, B)` a line between two points. `rgb(200, 80, 0)`,
+`polygon((0, 0), (3, 0), (1, 2))` is a filled shape, and also takes a list of points. `rgb(200, 80, 0)`,
 `hsv(30, 1, 0.8)`, `oklab(0.7, 0.1, 0.1)` and `oklch(0.7, 0.15, 60)` are colors. Give one a name, as in
 `C = rgb(200, 80, 0)`, to choose it in the menu of a row's dot. For points, it can be a list with a
 color for each.
+
+### Geometry
+
+These do the same as the tools in Desmos's geometry tool. Like points, they can have names, be in lists
+and be what functions take and give, as in `T(P) = rotate(P, A, 90°)`.
+
+| | |
+|---|---|
+| `segment(A, B)`, `line(A, B)`, `ray(A, B)`, `vector(A, B)` | straight lines; a ray begins at A |
+| `circle(A, 2)`, `circle(A, B)` | circle around A with that radius, or through B |
+| `arc(A, B, C)` | part of a circle, from A through B to C |
+| `polygon(A, B, C)`, `triangle(A, B, C)` | filled |
+| `parallel(s, P)`, `perpendicular(s, P)` | line through P, where s is a line, segment, ray or vector |
+| `anglebisector(A, B, C)` | ray from B that divides the angle there in half; also takes an angle |
+| `midpoint(A, B)`, `midpoint(s)` | the middle |
+| `intersection(s, c)` | where two lines, circles or arcs meet, or would if they were longer |
+| `strictintersection(s, c)` | only where they really do |
+| `glider(c, 0.25)` | point at that part of the way, which you can drag along c |
+| `angle(A, B, C)`, `directedangle(A, B, C)` | angle at B, drawn with a mark; a directed one is negative if it's clockwise |
+| `angles(p)`, `directedangles(p)` | all those inside a polygon, as a list |
+| `coterminal(a)`, `supplement(a)` | the same angle the other way around, and what's left up to a straight line |
+| `p.area`, `p.perimeter`, `p.vertices`, `p.segments` | of a polygon; a circle has the first two |
+| `c.center`, `c.radius`, `s.length`, `s.start`, `s.end` | of a circle, arc, segment or vector |
+| `translate(p, A, B)`, `translate(p, v)` | moves p as far as from A to B, or along a vector |
+| `rotate(p, A, 90°)` | turns p around A, counterclockwise |
+| `dilate(p, A, 2)` | makes p larger, with A staying in place |
+| `reflect(p, s)` | mirrors p at a line |
+
+`area(p)` is the same as `p.area`, and so on. An angle is a number too, so `sin(angle(A, B, C))` works. It's in
+radians or degrees, as in the settings, while `30°` always means degrees.
+
+Two circles, or a line and a circle, can meet twice. `intersection(a, b)` is one of the places, and
+`intersection(b, a)` or `intersection(a, b, 2)` the other. `intersection(a, b, [1, 2])` is both. With a line, the
+first is where it enters the circle, going from its first point to the second.
+
+With a glider's number you can also use a slider, as in `glider(c, a)`, which then moves when you drag the point.
+On a line, 0 and 1 are the points it was made with. On a circle, it starts on the right.
+
+Most of this also works in [3D](#3d): all but circles and directed angles can have points with three coordinates.
+There, `rotate(p, line(A, B), 90°)` turns around a line, `reflect` also takes a triangle for the plane it's in,
+and `intersection` finds where lines meet each other, a triangle's plane or a sphere.
 
 ### Actions
 
@@ -207,8 +260,14 @@ needs the third coordinate, "Graph in 3D mode" below it adds the line to the 3D 
 | `(cos(u), sin(u), v)` | surface with two parameters, whose ranges are below it |
 | `r = 2 + sin(z)`, `z = r cos(theta)` | cylindrical coordinates: the distance from the z axis, the angle around it, and z |
 | `rho = 1 + cos(phi)` | spherical coordinates: the distance from the origin, `theta` around the z axis, and `phi` down from it |
-| `sphere((0, 0, 1), 2)`, `vector(A, B)`, `segment(A, B)`, `triangle(A, B, C)` | shapes |
+| `sphere((0, 0, 1), 2)`, `vector(A, B)`, `triangle(A, B, C)` | shapes, and most others from [Geometry](#geometry) |
+| `polyhedron(A, B, C, D, A, B)` | triangles between each point and the two before it |
 | `A * B`, `A cross B` or `A × B` | dot and cross product |
+
+`polygon` connects its last point to the first, while `polyhedron` only goes on from the last two. So
+`polyhedron(A, B, C, D, A, B)` looks the same as `polygon(A, B, C)`, `polygon(B, C, D)`, `polygon(C, D, A)` and
+`polygon(D, A, B)`, which is a closed shape. It also takes a list of points, and gives a list of triangles: with a
+name, as in `P = polyhedron(...)`, `P[1]` is the first and `total(P.area)` the area of the surface.
 
 What has no z in it is in the plane where z is 0, such as `y = x^2` or `(1, 2)`. To have it for every z,
 turn on "Extend to 3D" in the menu of the row's dot, or add `+ 0z`. `r = 2` still defines a variable, so
@@ -245,6 +304,9 @@ The session it continues with is kept in `~/.local/share/desmic` on Linux
 and `%APPDATA%\desmic` on Windows.
 Started with a file or expressions, it leaves the session alone and asks about
 unsaved changes when you quit.
+
+An asterisk after the name of the file says that there's something to save. Moving, zooming or
+rotating the graph counts as a change too, until you go back to the view in the file.
 
 ## Controls
 
@@ -285,7 +347,7 @@ speed goes from 0.1x to 10x, where 1x takes four seconds from one bound to the o
 | Shift+drag on an axis | zoom that axis, with the origin staying in place, or the edge closest to it if it's out of view |
 | Shift+drag elsewhere | zoom both axes like that, with the same proportions, by dragging away from the origin or toward it |
 | Alt+drag | zoom like with Shift, but each axis as far as you drag along it |
-| Drag a point | moves it, if its coordinates are numbers or slider variables; those have a ring |
+| Drag a point | moves it, if its coordinates are numbers or slider variables, or along something if it's a glider; those have a ring |
 | Click a curve | shows where it meets the others, as gray dots |
 | Click a dot | keeps its coordinates visible, or hides them again |
 | Hover over a curve, point or dot | shows coordinates, as `(t, (x, y))` on parametric curves |
@@ -339,7 +401,8 @@ text and the six graph colors for the whole app, starting from the light or dark
 
 "3D mode" switches to [3D](#3d). There, the grid is the plane where z is 0, or the bottom or top
 of the box if that's out of view. The axes stay in the box in the same way. "Box" is the edges around
-the graph, and "Perspective" shows what's closer larger.
+the graph, and "Perspective" is how much larger to show what's closer. At 0%, parallel lines stay
+parallel.
 
 "Advanced" has "Expression simplification", which is on unless you turn it off. It calculates
 integrals, sums and powers in faster ways where there are any, for example with
@@ -371,6 +434,7 @@ they're always on the axes. This is for the whole app.
   derivatives and simplification happen there
 - `objects` is the part of `compiler` for what isn't a number, point or list: distributions, tests,
   colors, shapes and actions; `statistics` has the functions behind them
+- `geometry` is the part of `compiler` for constructions, such as circles through points and where they meet
 - `complex` is the part of `compiler` for complex numbers
 - `catalog` lists everything that can be typed, for the menu
 - `integrals` finds formulas for integrals, such as `(e^(x y)-1)/(x y)` for
@@ -393,7 +457,7 @@ they're always on the axes. This is for the whole app.
 - `document` reads and writes files; `history` keeps the steps for undo;
   `folders` finds and moves what's in a folder
 - `curve_renderer` draws the results with OpenGL, and `scene_renderer` those in 3D;
-  `gl` loads its functions, and `sender` sends large plots in pieces
+  `gl` loads its functions, and `sender` keeps the plots on the graphics card
 - `app.h` is the interface: `panel` has the expression list, `table` tables,
   `function_menu` the menu of functions, `formula_input` the text fields, `graph` the graph, `space` the graph in 3D, `settings` the settings and theme,
   and `files` saving, loading and the session

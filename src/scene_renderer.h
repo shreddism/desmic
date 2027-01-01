@@ -2,8 +2,8 @@
 #pragma once
 #include <array>
 #include <chrono>
-#include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "camera.h"
@@ -26,6 +26,7 @@ public:
         bool operator==(const Mark&) const = default;
     };
 
+    SceneRenderer();
     bool init(); // after Gl::load
     void shutdown();
 
@@ -37,33 +38,24 @@ public:
     bool unfinished() const { return unfinished_; }
 
 private:
-    struct Buffer {
-        unsigned meshVao = 0, lineVao = 0;
-        Sender::Buffers buffers; // for vertices, triangles and lines
-        std::shared_ptr<const Geometry> geometry;
-        std::size_t sent = 0; // bytes of it
-    };
-    struct Buffers {
-        Buffer shown, next;
-    };
     struct Placement; // of an item in the view
-    void upload(const Item& item);
-    static void release(Buffer& buffer);
     void releaseTargets();
     void resize(int width, int height, bool translucent);
-    void drawScene();
+    void drawScene(const PixelBox& part);
     void drawImage(int x, int y); // of the scene
     enum class Part { Surfaces, Lines };
-    void drawItems(Part part, bool translucent);
-    bool hasFill(const Item& item);
-    void drawMesh(const Item& item, const Buffer& buffer, const Placement& at, bool translucent);
-    void drawLines(const Item& item, const Buffer& buffer, const Placement& at, bool translucent);
+    void drawItems(Part part, bool translucent, const PixelBox& area);
+    bool hasFill(const Item& item) const;
+    void drawMesh(const Item& item, const Sender::Buffer& buffer, const Placement& at, bool translucent, const PixelBox& area);
+    void drawLines(const Item& item, const Sender::Buffer& buffer, const Placement& at, bool translucent);
 
     struct MeshUniforms {
-        int matrix = -1, scale = -1, offset = -1, color = -1, fillOpacity = -1, light = -1, viewer = -1, translucent = -1;
+        int matrix = -1, scale = -1, offset = -1, color = -1, fillOpacity = -1, light = -1, viewer = -1, translucent = -1,
+            nearness = -1;
     } mesh_;
     struct LineUniforms {
-        int matrix = -1, scale = -1, offset = -1, viewport = -1, dashes = -1, pixels = -1, translucent = -1;
+        int matrix = -1, scale = -1, offset = -1, viewport = -1, dashes = -1, pixels = -1, translucent = -1,
+            nearness = -1;
     } line_;
     struct BlendUniforms {
         int origin = -1, translucent = -1;
@@ -86,10 +78,16 @@ private:
         int width = 0, height = 0;
         float pixelScale = 1;
         bool operator==(const Scene&) const = default;
+        bool isTranslucent(const SceneRenderer& r) const; // any of it
+        // Where these places are, with so many view pixels around them
+        PixelBox around(const std::vector<std::array<double, 3>>& places, double radius) const;
+        PixelBox aroundCube() const;
     };
+    // Where the images have to be drawn again to show that one, if it's not all of them
+    std::optional<PixelBox> changesFor(const Scene& next) const;
     Scene scene_;
+    PixelBox box_; // the part of the images with something in it
     bool isDrawn_ = false;
-    std::map<int, Buffers> buffers_;
     bool unfinished_ = false;
     Sender sender_;
 };

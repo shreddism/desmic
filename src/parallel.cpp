@@ -18,18 +18,18 @@ constexpr auto kWorthIt = std::chrono::microseconds(30);
 
 thread_local bool inBackground = false;
 std::atomic<int> urgent = 0;
-thread_local const std::atomic<bool>* stopWhen = nullptr;
+thread_local Stop* stopWhen = nullptr;
 
 struct Job {
     const std::function<void(std::size_t)>& f;
     std::size_t n;
     std::atomic<std::size_t> next;
-    const std::atomic<bool>* stop; // may be null
+    Stop* stop; // may be null
     int helpers = 0;
 
     void work() {
         for (std::size_t i; (i = next++) < n;)
-            if (!stop || !*stop) f(i);
+            if (!stop || !stop->isDue()) f(i);
     }
 };
 
@@ -128,12 +128,12 @@ Urgent::~Urgent() {
     if (--urgent == 0) urgent.notify_all();
 }
 
-Stoppable::Stoppable(const std::atomic<bool>& stop) { stopWhen = &stop; }
+Stoppable::Stoppable(Stop& stop) { stopWhen = &stop; }
 Stoppable::~Stoppable() { stopWhen = nullptr; }
 bool stopped() {
     if (inBackground)
         while (const int others = urgent) urgent.wait(others);
-    return stopWhen && *stopWhen;
+    return stopWhen && stopWhen->isDue();
 }
 
 } // namespace desmic

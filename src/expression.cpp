@@ -529,7 +529,7 @@ private:
             if (r.text[0] != relations[0].text[0])
                 fail("Chained inequalities must point the same way");
         std::vector<Val> sides;
-        for (const NodePtr& side : sides_) sides.push_back(c_.lower(*side, {}));
+        for (const NodePtr& side : sides_) sides.push_back(c_.withoutAngles(c_.lower(*side, {})));
         std::vector<Val> all = sides;
         all.push_back(restriction({}));
         const std::size_t size = familySize(all);
@@ -775,7 +775,8 @@ private:
             return points(list, parameter);
         }
         try {
-            const Val v = c_.lower(*list[0], parameter);
+            Val v = c_.lower(*list[0], parameter);
+            if (!c_.isConstant(v)) v = c_.withoutAngles(v); // as a function
             if (c_.holdsObjects(v)) {
                 const Val holds = restriction({});
                 if (!c_.isConstant(holds) || holds.isList()) fail("This condition can't depend on x or y");
@@ -787,7 +788,7 @@ private:
         } catch (const Failure& f) {
             if (f.missing != "t" && f.missing != "u" && f.missing != "v") throw;
         }
-        const Val v = c_.lower(*list[0], {});
+        const Val v = c_.withoutAngles(c_.lower(*list[0], {}));
         for (const Val& i : c_.items(v))
             if (isNeverReal(i)) fail("This isn't a real number. To draw a curve of complex numbers, use t instead of x");
         // In 3D, a value for each x and y is a height. With just x, it's a y that can be for each z.
@@ -866,15 +867,17 @@ private:
             }
             return;
         }
-        if (first.isDistribution() || first.kind == Object::Polygon || first.kind == Object::Histogram ||
-            first.kind == Object::Sphere || first.kind == Object::Arrow ||
+        if (first.isDistribution() || first.isShape() || first.kind == Object::Histogram ||
             first.kind == Object::DotPlot || first.kind == Object::BoxPlot) {
-            if (first.kind != Object::Polygon && items.size() > kMaxCurves) fail("At most 500 curves fit on one line");
+            // All polygons are plotted at once.
+            const bool isPolygon = first.kind == Object::Polygon || first.kind == Object::Segment || first.isAngle() ||
+                                   (first.kind == Object::Arrow && !context_.space);
+            if (!isPolygon && items.size() > kMaxCurves) fail("At most 500 curves fit on one line");
             Curve curve;
             for (const Val& v : items) {
                 if (!shown) break;
                 const Object& o = c_.object(v);
-                if (o.kind == Object::Polygon || o.kind == Object::Sphere || o.kind == Object::Arrow) addShape(o, curve);
+                if (o.isShape()) addShape(o, curve);
                 else if (o.kind == Object::Histogram) addHistogram(o, curve);
                 else if (o.kind == Object::DotPlot) addDots(o);
                 else if (o.kind == Object::BoxPlot) addBox(o, curve);
@@ -882,6 +885,10 @@ private:
                 else addDensity(o, curve);
             }
             result_.hasBins = first.kind == Object::Histogram;
+            if (first.isAngle()) {
+                result_.isAngle = true;
+                setValue(c_.withoutAngles(value));
+            }
             const bool points = first.isDiscrete() || first.kind == Object::DotPlot;
             if (!points || !curve.polygons.empty()) setCurve(std::move(curve));
             if (points) result_.kind = Kind::Points;
@@ -931,36 +938,106 @@ private:
         return valueText(constant(v));
     }
 
-    static void addPolygon(std::vector<std::pair<double, double>> points, Curve& curve) {
+    static void addPolygon(std::vector<std::pair<double, double>> points, Curve& curve, bool isArrow = false) {
         std::erase_if(points, [](const auto& p) { return !std::isfinite(p.first) || !std::isfinite(p.second); });
-        if (points.size() > 1) curve.polygons.push_back({std::move(points)});
+        if (points.size() > 1) curve.polygons.push_back({std::move(points), isArrow});
     }
+    std::pair<double, double> flatPoint(Val p) { return {constant(p.x), constant(p.y)}; }
+
     void addShape(const Compiler::Object& o, Curve& curve) {
         using Object = Compiler::Object;
-        if (o.kind == Object::Polygon && (o.parts.empty() || !o.parts[0].isSpatial())) return addPolygon(o, curve);
+        if (o.kind == Object::Arc) return addArc(o, curve);
+        const bool isSpatial = !o.parts.empty() && o.parts[0].isSpatial();
+        // An arrow in 3D has the same kind of head everywhere.
+        if (isSpatial || o.kind == Object::Sphere || (o.kind == Object::Arrow && context_.space))
+            return addSpaceShape(o, curve);
+        std::vector<std::pair<double, double>> points;
+        for (const Val& p : o.parts)
+            if (p.isPoint()) points.push_back(flatPoint(p));
+        if (o.kind == Object::Line || o.kind == Object::Ray) return addLine(points[0], points[1], o.kind == Object::Ray, curve);
+        if (o.kind == Object::Circle) {
+            const Val radius = c_.constant(std::fabs(constant(o.parts[1])));
+            const int none = c_.constant(0);
+            return addRound({o.parts[0], {radius.x, none}, {none, radius.x}, c_.constant(2 * std::numbers::pi)}, curve);
+        }
+        if (o.isAngle()) {
+            const double sweep = constant(o.parts[3]);
+            const auto [x, y] = points[1];
+            const double from = std::atan2(points[0].second - y, points[0].first - x);
+            if (std::isfinite(x + y + from + sweep))
+                curve.angles.push_back({x, y, from, sweep, o.kind == Object::DirectedAngle});
+            return;
+        }
+        addPolygon(std::move(points), curve, o.kind == Object::Arrow);
+    }
+
+    void addSpaceShape(const Compiler::Object& o, Curve& curve) {
+        using Object = Compiler::Object;
         Shape shape{o.kind == Object::Sphere  ? Shape::Sphere
                     : o.kind == Object::Arrow ? Shape::Arrow
+                    : o.kind == Object::Line  ? Shape::Line
+                    : o.kind == Object::Ray   ? Shape::Ray
+                    : o.isAngle()             ? Shape::Angle
                                               : Shape::Polygon,
                     {}};
         for (const Val& p : o.parts) {
             if (!p.isPoint()) {
-                shape.radius = std::fabs(constant(p));
+                shape.size = constant(p);
+                if (shape.type == Shape::Sphere) shape.size = std::fabs(shape.size);
                 continue;
             }
             shape.points.push_back({constant(p.x), constant(p.y), p.isSpatial() ? constant(p.z) : 0});
             for (const double v : shape.points.back())
                 if (!std::isfinite(v)) return;
         }
-        if (std::isfinite(shape.radius)) curve.space.shapes.push_back(std::move(shape));
+        if (std::isfinite(shape.size)) curve.space.shapes.push_back(std::move(shape));
     }
-    void addPolygon(const Compiler::Object& o, Curve& curve) {
-        std::vector<std::pair<double, double>> points;
-        for (const Val& p : o.parts) points.emplace_back(constant(p.x), constant(p.y));
-        addPolygon(std::move(points), curve);
+
+    // As a function of x or y, so that it has exact coordinates and doesn't end.
+    void addLine(std::pair<double, double> a, std::pair<double, double> b, bool isRay, Curve& curve) {
+        double dx = b.first - a.first, dy = b.second - a.second;
+        if (!std::isfinite(dx) || !std::isfinite(dy) || (dx == 0 && dy == 0)) return;
+        const bool isSteep = std::fabs(dy) > std::fabs(dx);
+        if (isSteep) std::swap(dx, dy), std::swap(a.first, a.second);
+        const int input = isSteep ? c_.y() : c_.x();
+        const int from = c_.constant(a.first), way = c_.binary(Op::Sub, input, from);
+        int value = c_.binary(Op::Add, c_.constant(a.second), c_.binary(Op::Mul, c_.constant(dy / dx), way));
+        if (isRay) value = restricted(c_.compare(dx > 0 ? ">=" : "<=", input, from), value);
+        curve.boundaries.push_back({isSteep ? Boundary::XofY : Boundary::YofX, c_.emit(value)});
+    }
+
+    void addArc(const Compiler::Object& o, Curve& curve) {
+        const Compiler::ArcPath path = c_.pathOf(o);
+        if (std::isfinite(constant(path.sweep)) && std::isfinite(constant(path.center.x))) return addRound(path, curve);
+        // Three points on a line
+        const auto place = [&](const Val& p) { return SpacePoint{constant(p.x), constant(p.y), p.isSpatial() ? constant(p.z) : 0}; };
+        const SpacePoint a = place(o.parts[0]), b = place(o.parts[1]), c = place(o.parts[2]);
+        double product = 0;
+        for (std::size_t i = 0; i < 3; ++i) product += (a[i] - b[i]) * (c[i] - b[i]);
+        if (product < 0) addShape({Compiler::Object::Segment, {o.parts[0], o.parts[2]}}, curve);
+    }
+
+    void addRound(const Compiler::ArcPath& path, Curve& curve) {
+        const double sweep = constant(path.sweep);
+        if (!(sweep > 0)) return;
+        const int t = c_.x(), cosine = c_.unary(Op::Cos, t), sine = c_.unary(Op::Sin, t);
+        auto coordinate = [&](int center, int u, int v) {
+            if (!std::isfinite(constant(center) + constant(u) + constant(v))) return Program{};
+            const int across = c_.binary(Op::Mul, u, cosine), up = c_.binary(Op::Mul, v, sine);
+            return c_.emit(c_.binary(Op::Add, center, c_.binary(Op::Add, across, up)));
+        };
+        Program x = coordinate(path.center.x, path.u.x, path.v.x), y = coordinate(path.center.y, path.u.y, path.v.y);
+        if (x.code.empty() || y.code.empty()) return;
+        if (!path.center.isSpatial())
+            return void(curve.parametric.push_back({std::move(x), std::move(y), 0, sweep, std::numbers::pi}));
+        Program z = coordinate(path.center.z, path.u.z, path.v.z);
+        if (!z.code.empty()) curve.space.curves.push_back({std::move(x), std::move(y), std::move(z), 0, sweep});
     }
 
     void addDensity(const Compiler::Object& o, Curve& curve) {
         const int f = c_.density(o, c_.x());
+        if (c_.uses(f, c_.y())) fail("A distribution can't depend on y");
+        if (context_.space && c_.uses(f, c_.z())) fail("A distribution can't depend on z");
         curve.boundaries.push_back({Boundary::YofX, c_.emit(f), {}, false, {}});
     }
 
@@ -1023,18 +1100,18 @@ private:
     void drawFunctions(Val functions, const char* errorIfY) {
         familySize({functions});
         Curve curve;
+        const int y = c_.y();
         for (const Val& v : c_.items(functions)) {
             const int f = c_.number(v);
-            Program p = c_.emit(f);
-            if (p.usesY) fail(errorIfY);
-            curve.boundaries.push_back({Boundary::YofX, std::move(p), {}, false, c_.waves(f)});
+            if (c_.uses(f, y)) fail(errorIfY);
+            curve.boundaries.push_back({Boundary::YofX, c_.emit(f), {}, false, c_.waves(f)});
         }
         setCurve(std::move(curve));
     }
 
     // `n` is the expression that gave the value. If it's written as (a, b), the
     // coordinates can be changed there.
-    Point pointFrom(const Node* n, Val value) const {
+    Point pointFrom(const Node* n, Val value) {
         auto coordinate = [&](std::size_t i, int v) {
             Coordinate c{c_.constantValue(v)};
             if (!n || n->type != Node::Tuple) return c;
@@ -1047,10 +1124,38 @@ private:
         Point p{coordinate(0, value.x), coordinate(1, value.y)};
         p.isSpatial = value.isSpatial();
         if (p.isSpatial) p.z = coordinate(2, value.z);
+        else if (n && n->type == Node::ListFunction && n->name == "glider") p.glide = glideOf(*n);
         return p;
     }
 
-    void addPoints(const Node& n, Val value, std::vector<Point>& points) const {
+    // What moves it is the number in glider(circle(A, 2), 0.1), or a variable in its place.
+    std::shared_ptr<const Glide> glideOf(const Node& n) {
+        using Object = Compiler::Object;
+        Glide glide;
+        setSource(glide.at, *n.kids[1]);
+        if (!glide.at.isLiteral() && glide.at.variable.empty()) return nullptr;
+        const Object& o = c_.object(c_.lower(*n.kids[0], {}));
+        if (o.kind == Object::Arc || o.kind == Object::Circle) {
+            if (o.kind == Object::Arc) {
+                const Compiler::ArcPath path = c_.pathOf(o);
+                glide.round = {flatPoint(path.center), flatPoint(path.u), flatPoint(path.v)};
+                glide.sweep = constant(path.sweep);
+            } else {
+                const double radius = std::fabs(constant(o.parts[1]));
+                glide.round = {flatPoint(o.parts[0]), {radius, 0}, {0, radius}};
+                glide.sweep = 2 * std::numbers::pi;
+            }
+            return glide.sweep > 0 ? std::make_shared<const Glide>(std::move(glide)) : nullptr;
+        }
+        for (const Val& p : o.parts) glide.corners.push_back(flatPoint(p));
+        if (o.kind == Object::Polygon) glide.corners.push_back(glide.corners[0]);
+        constexpr double kEndless = std::numeric_limits<double>::infinity();
+        if (o.kind == Object::Line) glide.least = -kEndless;
+        if (o.kind == Object::Line || o.kind == Object::Ray) glide.most = kEndless;
+        return std::make_shared<const Glide>(std::move(glide));
+    }
+
+    void addPoints(const Node& n, Val value, std::vector<Point>& points) {
         if (!value.isList()) return points.push_back(pointFrom(&n, value));
         const std::size_t size = c_.length(value);
         const bool written = n.type == Node::List && n.kids.size() == size;
@@ -1217,6 +1322,7 @@ private:
         } catch (const Failure&) {
             return;
         }
+        v = c_.withoutAngles(*v);
         if (c_.holdsObjects(*v)) return;
         auto shown = [&](std::size_t i) {
             return s_.params[i] == "theta" ? "θ" : s_.params[i] == "phi" ? "φ" : s_.params[i];
@@ -1276,29 +1382,93 @@ private:
         result_.slider = body->type == Node::Number;
     }
 
-    // Reports errors in a function's body. Parameters can stand for numbers, points or
+    // Reports errors in a function's body. Parameters can stand for numbers, points, shapes or
     // lists, so it's fine if any combination works.
     void checkArguments(const Definition& def) const {
         const std::size_t count = def.params.size();
-        const bool every = count <= 3; // otherwise, only the same kind for all of them
-        const std::size_t kKinds = context_.space ? 6 : 5;
-        std::size_t combinations = kKinds;
-        for (std::size_t i = 1; every && i < count; ++i) combinations *= kKinds;
-        for (std::size_t k = 0; k < combinations; ++k) {
+        std::vector<std::size_t> kinds(count, 0);
+        std::vector<std::size_t> needed; // the arguments that were, in that order, until it failed
+        std::set<std::size_t> blamed;    // those that could be why
+        std::optional<Failure> first;
+        auto works = [&] {
             Compiler c = context_.compiler();
-            const Val one = c.constant(1), point{one.x, one.x};
-            const Val numbers = c.makeList({one, c.constant(2), c.constant(3)});
-            const Val examples[] = {one, point, numbers, c.makeList({point, point, point}),
-                                    distribution(c), {one.x, one.x, one.x}};
             std::vector<Val> args;
-            for (std::size_t i = 0, rest = k; i < count; ++i, rest /= every ? kKinds : 1)
-                args.push_back(examples[rest % kKinds]);
+            for (const std::size_t kind : kinds) args.push_back(example(c, kind));
+            Compiler::Watch watch;
+            c.watch(&watch);
             try {
                 c.expand(s_.defines, def, args);
-                return;
+                return true;
             } catch (const Failure& f) {
-                if (!f.wrongType || k + 1 == combinations) throw;
+                if (!f.wrongType) throw;
+                if (!first) first = f;
             }
+            needed.clear(), blamed.clear();
+            for (std::size_t k = 0; k < watch.names.size(); ++k) {
+                const auto i = std::size_t(std::find(def.params.begin(), def.params.end(), watch.names[k]) - def.params.begin());
+                if (i == count) continue;
+                if (std::find(needed.begin(), needed.end(), i) == needed.end()) needed.push_back(i);
+                if (k >= watch.failed) blamed.insert(i);
+            }
+            return false;
+        };
+        if (works()) return;
+        const std::size_t examples = context_.space ? kExamples : kExamples - 1;
+        if (count > 1) {
+            // Most take points, or those and one other thing.
+            kinds.assign(count, kPointExample);
+            if (works()) return;
+            const auto others = blamed;
+            for (std::size_t kind = 0; kind < examples; ++kind) {
+                for (const std::size_t i : others) {
+                    if (kind == kPointExample) continue;
+                    kinds[i] = kind;
+                    if (works()) return;
+                    kinds[i] = kPointExample;
+                }
+            }
+            kinds.assign(count, 0);
+            if (works()) return;
+        }
+        // All combinations, beginning with the argument that was needed last. Once one was everything, only
+        // those matter that were to blame for any of its failures, so the ones between can be skipped.
+        // There can still be too many. It's shown where the function is used then.
+        std::vector<std::set<std::size_t>> reasons(count);
+        for (int attempts = 0; attempts < 300; ++attempts) {
+            while (true) {
+                if (blamed.empty()) throw *first;
+                for (; !blamed.contains(needed.back()); needed.pop_back()) kinds[needed.back()] = 0, reasons[needed.back()].clear();
+                const std::size_t last = needed.back();
+                blamed.erase(last);
+                reasons[last].merge(blamed);
+                if (++kinds[last] < examples) break;
+                kinds[last] = 0, needed.pop_back();
+                blamed = std::exchange(reasons[last], {});
+            }
+            if (works()) return;
+        }
+    }
+
+    static constexpr std::size_t kPointExample = 1, kExamples = 14; // the last one only in 3D
+    static Val example(Compiler& c, std::size_t kind) {
+        const Val one = c.constant(1), point{one.x, one.x};
+        auto shape = [&](const char* name, const std::vector<Val>& args) { return *c.makeShape(name, args); };
+        const Val a{c.constant(0), one.x}, b{one.x, c.constant(0)};
+        switch (kind) {
+        case 0: return one;
+        case 1: return point;
+        case 2: return c.makeList({one, c.constant(2), c.constant(3)});
+        case 3: return c.makeList({point, point, point});
+        case 4: return distribution(c);
+        case 5: return shape("triangle", {point, a, b});
+        case 6: return shape("segment", {point, a});
+        case 7: return shape("circle", {point, a});
+        case 8: return shape("angle", {point, a, b});
+        case 9: return shape("arc", {point, a, b});
+        case 10: return c.makeList({shape("triangle", {point, a, b})});
+        case 11: return c.makeList({shape("segment", {point, a})});
+        case 12: return c.makeList({shape("circle", {point, a})});
+        default: return {one.x, one.x, one.x};
         }
     }
 
@@ -1665,18 +1835,20 @@ void Analyzer::Memory::update(std::span<const Input> all, const Settings& with) 
     for (std::size_t i = 0; i < count; ++i)
         for (const std::string& name : defined[i])
             for (const std::string& needed : names[i]) users[needed].push_back(name);
-    std::set<std::string, std::less<>> affected;
-    auto affect = [&](std::string_view first) {
+    using Names = std::set<std::string, std::less<>>;
+    auto forget = [&](std::string_view first, Names& done) {
         std::vector<std::string_view> next{first};
         while (!next.empty()) {
             const std::string_view name = next.back();
             next.pop_back();
-            if (!affected.emplace(name).second) continue;
+            if (!done.emplace(name).second) continue;
             if (const auto def = list.defs.find(std::string(name)); def != list.defs.end()) def->second.forget();
             if (const auto found = users.find(name); found != users.end())
                 next.insert(next.end(), found->second.begin(), found->second.end());
         }
     };
+    Names affected;
+    auto affect = [&](std::string_view name) { forget(name, affected); };
     if (everything) {
         for (const auto& [name, def] : list.defs) def.forget();
     } else {
@@ -1699,7 +1871,16 @@ void Analyzer::Memory::update(std::span<const Input> all, const Settings& with) 
     };
 
     const Context context{list.defs, list.functions, with.degrees, with.simplify, with.seed, with.complex, with.space};
-    // Regressions go first, because what they find can be used everywhere.
+    // Regressions go first, because what they find can be used everywhere. But only after them, so what
+    // needs that is different for the ones before.
+    auto forgetFitted = [&](const Analysis& a) {
+        Names done;
+        for (const auto& [name, value] : a.fitted) forget(name, done);
+    };
+    bool refits = false;
+    for (std::size_t i = 0; i < count; ++i) refits |= isRegression(list.statements[i]) && !isSame(i);
+    for (std::size_t i = 0; refits && i < count; ++i)
+        if (from[i] != kNew) forgetFitted(before.results[from[i]]);
     for (std::size_t i = 0; i < count; ++i) {
         const Statement& s = list.statements[i];
         if (!isRegression(s)) continue;
@@ -1717,6 +1898,7 @@ void Analyzer::Memory::update(std::span<const Input> all, const Settings& with) 
         }
         for (const auto& [name, value] : results[i].fitted)
             list.defs.insert_or_assign(name, constantDefinition(value));
+        if (refits) forgetFitted(results[i]);
     }
     for (std::size_t i = 0; i < count; ++i) {
         const Statement& s = list.statements[i];

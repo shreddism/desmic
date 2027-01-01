@@ -13,6 +13,7 @@ README.md has the expression syntax, the controls and what each source file is f
 - Make it without a branch: `git worktree add --detach
   .claude/worktrees/<name>`, then enter it by its path. It starts from the last commit, so
   copy over any uncommitted changes the work depends on.
+- You can make temporary files and folders to test single changes.
 - When it's unclear how something should behave, do what Desmos does.
 - Responsiveness is the point of the project. Compare `--bench` before and after changes
   to evaluation or plotting.
@@ -31,7 +32,7 @@ README.md has the expression syntax, the controls and what each source file is f
     cmake --build build
     ./build/desmic_tests            # with AVX2, then again without; about seven seconds
     ./build/desmic_tests --bench    # plot times; --no-avx2 works with both
-    tests/ui/run.py                 # clicks, typing and touch; about a minute
+    tests/ui/run.py --gpu undo zoom # clicks, typing and touch, for what the change affects
 
 - If a build fails, the old test program is still there and still passes. Check that the
   build succeeded before trusting the tests.
@@ -55,11 +56,22 @@ easy to set up.
 data directories. Run it after changes to the interface.
 
     tests/ui/run.py undo tables     # just these; --list shows all
+    tests/ui/run.py --gpu           # draws with the graphics card; all of them take about a minute
     tests/ui/run.py --keep out      # with screenshots, sessions and the app's output
     tests/ui/run.py --app asan/desmic
 
+- `bench.py` measures how long frames take for the interface's thread and the graphics card. After changes to a
+  renderer, compare with the program from before: `tests/ui/bench.py --app old/desmic --app build/desmic`. Also
+  compare pictures from `--screenshot`, which should be the same to the last bit unless the change is meant to show.
+- Run only the scenarios that a change affects, and all of them once at the end if it's to the interface in
+  general. Use `--gpu` where there's a graphics card: drawing without one is most of the work, and keeps several
+  processors busy. Don't run them together with builds or other tests. Save the output to a file, so that
+  there's no need to run them again to see it.
+- They must never touch the user's desktop. An X server that's left to pick its own number takes that of the
+  desktop and deletes its socket, and then programs like Steam can't open. So `XServer.start` always gives one.
 - `scenarios.py` has the tests, and `driver.py` what they can do. To try something out, write
   a scenario with `app.shot()` in it and look at the pictures.
+- `memory` mostly fails with the address sanitizer, which keeps freed memory.
 - Touch and pasting only work with a shared SDL. In standalone builds, such as those in
   `builds/`, the five scenarios that need them fail.
 - They click at fixed positions in a 1280x800 window, with a text size of 17 rather than the
@@ -75,6 +87,14 @@ data directories. Run it after changes to the interface.
 - `desmic_core` is everything except the interface, and must not depend on ImGui or SDL.
 - Distributions, tests, colors, polygons and actions are a `Compiler::Object` (`objects.cpp`), which
   `Val::object` refers to. `Compiler::number` rejects them, so use it instead of `Val::x`.
+- `Compiler::Geometer` (`geometry.cpp`) has what Desmos's geometry tool can do. Everything in it is calculated with
+  nodes, so that `y = area(polygon(A, B, (x, x)))` is a curve like any other. A new function needs a line in `kForms`.
+  Angles are objects that act as numbers: what takes a number has to call `withoutAngles` or `number` first.
+- `checkArguments` tries a function with examples of arguments until some fit, which happens as it's typed. Each
+  attempt that fails costs an exception, so it skips those where nothing changes that `Compiler::Watch` blames for
+  the failure. What's worked out from other things than the arguments themselves must not narrow that down.
+- `Glide` is the path of a `glider`, for dragging it. Its `closest` has to agree with `Geometer::glider`.
+- Angle marks and arrowheads have a fixed size on the screen, so the plotter makes them (`plotAngles`).
 - A complex number is a `Val` with two nodes, its real and imaginary part, so that a `Program` doesn't
   know about them (`complex.cpp`). In complex mode, functions like `sqrt(x)` give one as well, marked
   `Maybe` as it's meant to be real. `Compiler::knownReal` remembers the usual formula for these, which
@@ -99,6 +119,11 @@ data directories. Run it after changes to the interface.
 - `SceneRenderer` draws surfaces with an opacity below 1 separately, without sorting them. Its images for
   those take a lot of memory, so they're only there when needed.
   While nothing in `Scene` changes, it shows the finished image again. What a drawing depends on has to be in there.
+  If only marks changed, like the dot under the mouse, it just draws what's around them again (`changesFor`), and
+  leaves out the triangles elsewhere. Some graphics cards then round a pixel or two in another way.
+  `CurveRenderer` does the same with the layers of up to eight, before they're blended.
+- Most of the time for drawing goes to whole images: clearing, blending, and making one sample of several. So both
+  renderers only do that in the `PixelBox` with something in it, which has to include everything they draw.
 - `App::numberedEdge` says where the numbers of an axis are in 3D: on the axis, or on an edge of the box
   (`Preferences::numbersOnBox`). What Shift, Ctrl and pinching do there goes by it too, so they always agree.
 - Points can't be dragged in 3D. In 2D, `App::dragsAlong` says along which axes, going by `Style::drag` too.
@@ -114,7 +139,8 @@ data directories. Run it after changes to the interface.
 - `Compiler::emit` first replaces integrals that have a formula (`integrals.cpp`). Not
   earlier, since `derivative` needs the original integral and doesn't know the operations
   that stand for solved ones, like `ExpMoment`. A formula has to be as accurate as the
-  quadrature everywhere: near 0/0, with limits close together, and undefined across a pole.
+  quadrature everywhere: near 0/0, with limits close together, and undefined across a pole or where a
+  limit is. If the result is a whole number, `floor` shows even the smallest error (`aroundMiddle`).
 - The other integrals and sums are evaluated in `runLoops`. If only a limit varies within a
   block, as in `int_0^x f(t) dt`, each value continues from the previous one.
 - `writeDerivatives` replaces f'(x) in the text of a line with a formula. `Compiler::keep` makes the
@@ -179,11 +205,14 @@ data directories. Run it after changes to the interface.
   appear together with what caused them, and slow ones still don't hold anything up.
 - Curves that took longer than that the last time are first plotted as a draft, with 1/2 or 1/4 of
   the detail. `Plotter` replaces it by itself once there was no request for a moment. A new request
-  stops a plot that does so (`Stoppable`). Drafts aren't remembered.
+  stops a plot that does so. Drafts aren't remembered.
+- Any other plot that's not up to date anymore goes on while something moves, or nothing would be shown until
+  then, and is stopped afterwards (`Stop::at`). Loops that can take long have to ask `stopped()`, and whatever
+  they've calculated must not be kept if it says so.
 - No fixed times for what happens in a frame: displays have 60 to 240 Hz and more, so go by
   `App::frameTime`. A steady rate matters more than any single plot. Nothing in the interface's
   thread may take a noticeable part of 4 ms, which includes going through all segments.
-- `CurveRenderer` sends large plots over several frames, in small pieces. In a single piece, some
+- `Sender` sends large plots over several frames, in small pieces, for both renderers. In a single piece, some
   drivers take 50 ms for what otherwise takes 2. Until then, it shows the one before.
 - Where a sine goes through a whole period between two samples, `drawBands` draws rectangles instead
   of a line (`kFilled`). `Compiler::waves` finds the sines, and gives up if there may be a jump that
@@ -209,7 +238,9 @@ data directories. Run it after changes to the interface.
 - **Any function:** an entry in `catalog.cpp` for the menu. `testCatalog` finds those without one,
   and tries the examples.
 - **A function of lists, or that makes something else:** `kListFunctions` in `parser.cpp`, and
-  `Compiler::listFunction` or `specialFunction`.
+  `Compiler::listFunction`, `specialFunction` or `Geometer::makeOne`. If it makes a new kind of object, functions
+  also need an example of one (`example` in `expression.cpp`).
+- **A menu that opens from a button:** `beginMenu` with a place, or else it's wherever the mouse was.
 - **A math function that works with complex numbers:** `ComplexMath` in `complex.cpp`, and
   `leavesReals` if the result can be complex for real numbers.
 - **Syntax:** `parser.cpp`, and also `formula.cpp`. The latter has its own tolerant version of
@@ -221,6 +252,8 @@ data directories. Run it after changes to the interface.
 - **Something undoable:** it must be in `RowData`, and compared in `sameRows()` in `history.cpp`.
   The view is part of undo as well, but graph settings and the theme aren't. If the view changes
   without the user moving it, call `History::amendView`, or it becomes a step.
+- **Unsaved changes:** `App::isModified` compares the document with `savedContent_`, and the view with
+  `savedView_` or `savedSpace_`, by the same rules as undo. Use `App::amendView` for what shouldn't count there either.
 
 ### Easy to get wrong
 
@@ -244,6 +277,12 @@ In the interface:
 - The same goes for fractions: `1/2` starts and ends where its parts do. `Caret::outside` counts
   the scripts and then the fractions that the caret has left there, and is negative in front of
   a fraction. `prepareNextTo` adds the `*` or parentheses that keep typed text out of it.
+- Nothing has more than one superscript and subscript, in the order that the parser needs. After each change,
+  `joinScripts` puts those together that follow each other, also because what was between them is gone. Files may
+  have others. They're `Script`s too, but not `attached`, and are an error.
+- What's typed in a part of a fraction stays there, as in Desmos, so `1/2+` becomes `1/(2+)` (`encloseFor`).
+  Those parentheses don't show, so they mustn't make a difference to what's typed after them (`leavesBottom`).
+  `/*` separates an empty bottom from what follows. `divideRange` is for a `/` typed over a selection.
 - The parts of a radical are `Formula::Script`s too, with parentheses for braces, because the
   caret treats them alike. In `sqrt x`, from a file, the parentheses are added when needed.
   `formula_edit` turns `cbrt` into `root(3, ...)` as it's typed; the parser takes either.

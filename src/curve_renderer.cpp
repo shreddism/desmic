@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <tuple>
 #include <utility>
 
 #include "gl.h"
@@ -80,12 +79,6 @@ uniform vec4 channel;
 out vec4 color;
 void main() { color = channel; }
 )";
-constexpr const char* kBlendVertex = R"(#version 330 core
-void main() {
-    vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0;
-    gl_Position = vec4(p, 0.0, 1.0);
-}
-)";
 constexpr const char* kBlendFragment = R"(#version 330 core
 uniform sampler2D coverage;
 uniform ivec2 origin;
@@ -103,11 +96,37 @@ void main() {
 }
 )";
 
+enum { kLines, kFills };
+
+void setUp(const Sender::Buffer& b) {
+    gl.BindVertexArray(b.arrays[kLines]);
+    gl.BindBuffer(GL_ARRAY_BUFFER, b.ids[kLines]);
+    gl.EnableVertexAttribArray(0);
+    gl.VertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(Segment), nullptr);
+    gl.VertexAttribDivisor(0, 1);
+    gl.EnableVertexAttribArray(1);
+    gl.VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Segment),
+                           reinterpret_cast<const void*>(offsetof(Segment, start)));
+    gl.VertexAttribDivisor(1, 1);
+    gl.BindVertexArray(b.arrays[kFills]);
+    gl.BindBuffer(GL_ARRAY_BUFFER, b.ids[kFills]);
+    gl.EnableVertexAttribArray(0);
+    gl.VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), nullptr);
+}
+
+Sender::Parts partsOf(const Geometry& g) {
+    return {{{g.segments.data(), g.segments.size() * sizeof g.segments[0]},
+             {g.triangles.data(), g.triangles.size() * sizeof g.triangles[0]},
+             {}}};
+}
+
 } // namespace
+
+CurveRenderer::CurveRenderer() : sender_(setUp, partsOf) {}
 
 bool CurveRenderer::init() {
     lineProgram_ = buildProgram(kLineVertex, kLineFragment);
-    blendProgram_ = buildProgram(kBlendVertex, kBlendFragment);
+    blendProgram_ = buildProgram(kCoveringVertex, kBlendFragment);
     fillProgram_ = buildProgram(kFillVertex, kFillFragment);
     if (!lineProgram_ || !fillProgram_ || !blendProgram_) return false;
     uFillTransform_ = gl.GetUniformLocation(fillProgram_, "transform");
@@ -121,158 +140,144 @@ bool CurveRenderer::init() {
     uColors_ = gl.GetUniformLocation(blendProgram_, "colors");
     uOrigin_ = gl.GetUniformLocation(blendProgram_, "origin");
     gl.GenVertexArrays(1, &emptyVao_);
-    gl.GenFramebuffers(1, &coverageBuffer_);
     return true;
 }
 
 void CurveRenderer::shutdown() {
-    for (auto& [id, b] : buffers_) release(b.shown), release(b.next);
-    buffers_.clear();
-    gl.DeleteTextures(1, &coverageTexture_);
-    gl.DeleteFramebuffers(1, &coverageBuffer_);
+    sender_.clear();
+    releaseTargets();
     gl.DeleteVertexArrays(1, &emptyVao_);
     gl.DeleteProgram(lineProgram_);
     gl.DeleteProgram(fillProgram_);
     gl.DeleteProgram(blendProgram_);
 }
 
-void CurveRenderer::release(Buffer& b) {
-    gl.DeleteBuffers(2, b.buffers.ids.data());
-    for (unsigned* array : {&b.lineVao, &b.fillVao}) gl.DeleteVertexArrays(1, array);
-    b = {};
+void CurveRenderer::releaseTargets() {
+    for (const Target& t : targets_) gl.DeleteTextures(1, &t.texture), gl.DeleteFramebuffers(1, &t.buffer);
+    targets_.clear();
 }
 
-bool CurveRenderer::send(Buffer& b) {
-    const auto& [segments, triangles] = std::tie(b.geometry->segments, b.geometry->triangles);
-    return sender_.send(b.buffers,
-                        {{{segments.data(), segments.size() * sizeof segments[0]},
-                          {triangles.data(), triangles.size() * sizeof triangles[0]},
-                          {}}},
-                        b.sent);
-}
-
-void CurveRenderer::upload(const Item& item) {
-    auto& [shown, next] = buffers_[item.id];
-    if (!shown.lineVao) {
-        for (Buffer* b : {&shown, &next}) {
-            gl.GenVertexArrays(1, &b->lineVao);
-            gl.GenVertexArrays(1, &b->fillVao);
-            gl.GenBuffers(2, b->buffers.ids.data());
-            gl.BindVertexArray(b->lineVao);
-            gl.BindBuffer(GL_ARRAY_BUFFER, b->buffers.ids[0]);
-            gl.EnableVertexAttribArray(0);
-            gl.VertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(Segment), nullptr);
-            gl.VertexAttribDivisor(0, 1);
-            gl.EnableVertexAttribArray(1);
-            gl.VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Segment),
-                                   reinterpret_cast<const void*>(offsetof(Segment, start)));
-            gl.VertexAttribDivisor(1, 1);
-            gl.BindVertexArray(b->fillVao);
-            gl.BindBuffer(GL_ARRAY_BUFFER, b->buffers.ids[1]);
-            gl.EnableVertexAttribArray(0);
-            gl.VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), nullptr);
-        }
+void CurveRenderer::resize(int width, int height, std::size_t passes) {
+    const std::size_t count = passes > kMostTargets ? 1 : std::max<std::size_t>(passes, 1);
+    if (width == width_ && height == height_ && count == targets_.size()) return;
+    releaseTargets();
+    for (std::size_t i = 0; i < count; ++i) {
+        Target t;
+        gl.GenTextures(1, &t.texture);
+        gl.BindTexture(GL_TEXTURE_2D, t.texture);
+        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        gl.GenFramebuffers(1, &t.buffer);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, t.buffer);
+        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0);
+        if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            SDL_Log("The curve framebuffer is incomplete");
+        targets_.push_back(t);
     }
-    // What has begun gets finished, even if there's something newer. Otherwise nothing would
-    // change for as long as something moves.
-    while (next.geometry || shown.geometry != item.geometry) {
-        if (!next.geometry) next.geometry = item.geometry, next.sent = 0;
-        if (!send(next)) {
-            unfinished_ = true;
-            return;
-        }
-        std::swap(shown, next);
-        next.geometry = nullptr;
-    }
-}
-
-void CurveRenderer::resize(int width, int height) {
-    if (width == width_ && height == height_) return;
-    if (!coverageTexture_) gl.GenTextures(1, &coverageTexture_);
-    gl.BindTexture(GL_TEXTURE_2D, coverageTexture_);
-    gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
-                  nullptr);
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    gl.BindFramebuffer(GL_FRAMEBUFFER, coverageBuffer_);
-    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-                            coverageTexture_, 0);
-    if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
-        SDL_Log("The curve framebuffer is incomplete");
     width_ = width;
     height_ = height;
+    isDrawn_ = false;
 }
 
 void CurveRenderer::draw(const std::vector<Item>& items, const View& view, int x, int y,
                          int width, int height, int framebufferHeight, float pixelScale,
                          std::chrono::duration<double> frameTime) {
     unfinished_ = false;
-    // Free the buffers of curves that are no longer shown.
-    std::erase_if(buffers_, [&](auto& entry) {
-        if (std::any_of(items.begin(), items.end(),
-                        [&](const Item& i) { return i.id == entry.first; }))
-            return false;
-        release(entry.second.shown);
-        release(entry.second.next);
-        return true;
-    });
-    if (items.empty() || width <= 0 || height <= 0) return;
+    sender_.keepOnly(items);
+    if (items.empty() || width <= 0 || height <= 0) {
+        scene_ = {}, isDrawn_ = false; // it would keep the plots
+        return;
+    }
 
     GLint target = 0;
     gl.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &target);
     gl.ActiveTexture(GL_TEXTURE0);
     gl.Disable(GL_SCISSOR_TEST);
-    resize(width, height);
-    sender_.begin(frameTime);
-    for (const Item& item : items) upload(item);
+    Scene scene{items, view, width, height, pixelScale};
+    if (!(scene == scene_)) scene_ = std::move(scene), isDrawn_ = false;
+    if (!isDrawn_) unfinished_ = !sender_.send(items, frameTime);
 
     // A region and its edges have different opacities, so they're separate layers.
     struct Layer {
         const Item* item;
         bool fill;
+        float transform[4];
+        PixelBox box;
     };
     std::vector<Layer> layers;
     for (const Item& item : items) {
-        const auto& shown = buffers_[item.id].shown.geometry;
+        const auto& shown = sender_.shown(item.id).geometry;
         // One from before an axis became logarithmic would end up somewhere else.
         if (!shown || shown->space || shown->logX != view.logX || shown->logY != view.logY) continue;
-        if (!shown->triangles.empty() && item.fillOpacity > 0)
-            layers.push_back({&item, true});
-        layers.push_back({&item, false});
+        const Geometry& g = *shown;
+        const double toPixelsX = pixelScale / view.unitsX, toPixelsY = pixelScale / view.unitsY;
+        Layer layer{&item, false,
+                    {float(g.unitsX * toPixelsX), float(g.unitsY * toPixelsY),
+                     float((g.originX - view.cx) * toPixelsX + width / 2.0),
+                     float((g.originY - view.cy) * toPixelsY + height / 2.0)},
+                    {0, 0, width, height}};
+        if (!g.triangles.empty()) {
+            if (item.fillOpacity > 0) {
+                layer.fill = true;
+                layers.push_back(layer);
+                layer.fill = false;
+            }
+        } else if (g.extents.empty()) {
+            continue;
+        } else {
+            Geometry::Extent all = g.extents[0];
+            for (const Geometry::Extent& e : g.extents) {
+                all.x0 = std::min(all.x0, e.x0), all.y0 = std::min(all.y0, e.y0);
+                all.x1 = std::max(all.x1, e.x1), all.y1 = std::max(all.y1, e.y1);
+            }
+            const float* t = layer.transform;
+            const float more = item.width * pixelScale / 2 + 2;
+            layer.box = PixelBox::around(all.x0 * t[0] + t[2] - more, all.y0 * t[1] + t[3] - more,
+                                         all.x1 * t[0] + t[2] + more, all.y1 * t[1] + t[3] + more, width, height);
+            if (layer.box.isEmpty()) continue;
+        }
+        layers.push_back(layer);
     }
 
     // Overlapping antialiased segments would darken each other's edges if they were
     // blended directly. Instead, keep the maximum coverage per layer in one channel
     // of a texture, four layers at a time, and then blend each layer once.
+    if (layers.empty()) return;
+    const std::size_t passes = (layers.size() + 3) / 4;
+    resize(width, height, passes);
     const int bottom = framebufferHeight - y - height;
-    for (std::size_t first = 0; first < layers.size(); first += 4) {
-        const std::size_t count = std::min<std::size_t>(4, layers.size() - first);
-        gl.BindFramebuffer(GL_FRAMEBUFFER, coverageBuffer_);
-        gl.Viewport(0, 0, width, height);
-        gl.ClearColor(0, 0, 0, 0);
-        gl.Clear(GL_COLOR_BUFFER_BIT);
-        gl.Enable(GL_BLEND);
-        gl.BlendEquation(GL_MAX);
+    for (std::size_t pass = 0; pass < passes; ++pass) {
+        const std::size_t first = 4 * pass, count = std::min<std::size_t>(4, layers.size() - first);
+        const Target& own = targets_[pass % targets_.size()];
+        if (!isDrawn_) {
+            gl.BindFramebuffer(GL_FRAMEBUFFER, own.buffer);
+            gl.Viewport(0, 0, width, height);
+            gl.ClearColor(0, 0, 0, 0);
+            gl.Clear(GL_COLOR_BUFFER_BIT);
+            gl.Enable(GL_BLEND);
+            gl.BlendEquation(GL_MAX);
+        }
         float colors[16] = {};
+        PixelBox box{width, height, 0, 0};
         for (std::size_t i = 0; i < count; ++i) {
-            const Item& item = *layers[first + i].item;
-            const bool fill = layers[first + i].fill;
+            const auto& [layerItem, fill, transform, covered] = layers[first + i];
+            const Item& item = *layerItem;
             std::copy(item.color.begin(), item.color.end(), colors + 4 * i);
             if (fill) colors[4 * i + 3] *= item.fillOpacity;
+            box = {std::min(box.x0, covered.x0), std::min(box.y0, covered.y0), std::max(box.x1, covered.x1),
+                   std::max(box.y1, covered.y1)};
+            if (isDrawn_) continue;
 
-            const Buffer& buffer = buffers_[item.id].shown;
+            const Sender::Buffer& buffer = sender_.shown(item.id);
             const Geometry& g = *buffer.geometry;
-            const double toPixelsX = pixelScale / view.unitsX, toPixelsY = pixelScale / view.unitsY;
-            const float transform[4] = {float(g.unitsX * toPixelsX), float(g.unitsY * toPixelsY),
-                                        float((g.originX - view.cx) * toPixelsX + width / 2.0),
-                                        float((g.originY - view.cy) * toPixelsY + height / 2.0)};
             const float channel[4] = {float(i == 0), float(i == 1), float(i == 2), float(i == 3)};
             if (fill) {
                 gl.UseProgram(fillProgram_);
                 gl.Uniform4fv(uFillTransform_, 1, transform);
                 gl.Uniform2f(uFillViewport_, float(width), float(height));
                 gl.Uniform4fv(uFillChannel_, 1, channel);
-                gl.BindVertexArray(buffer.fillVao);
+                gl.BindVertexArray(buffer.arrays[kFills]);
                 gl.DrawArrays(GL_TRIANGLES, 0, GLsizei(g.triangles.size()));
             }
 
@@ -292,7 +297,7 @@ void CurveRenderer::draw(const std::vector<Item>& items, const View& view, int x
             gl.Uniform4fv(uChannel_, 1, channel);
             gl.Uniform1f(uRadius_, lineWidth / 2);
             gl.Uniform2fv(uDash_, 2, dashes);
-            gl.BindVertexArray(buffer.lineVao);
+            gl.BindVertexArray(buffer.arrays[kLines]);
             gl.DrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, GLsizei(g.segments.size()));
         }
 
@@ -303,10 +308,13 @@ void CurveRenderer::draw(const std::vector<Item>& items, const View& view, int x
         gl.UseProgram(blendProgram_);
         gl.Uniform2i(uOrigin_, x, bottom);
         gl.Uniform4fv(uColors_, 4, colors);
-        gl.BindTexture(GL_TEXTURE_2D, coverageTexture_);
+        gl.BindTexture(GL_TEXTURE_2D, own.texture);
         gl.BindVertexArray(emptyVao_);
+        box.scissor(x, bottom); // blending empty pixels takes time, too
         gl.DrawArrays(GL_TRIANGLES, 0, 3);
+        gl.Disable(GL_SCISSOR_TEST);
     }
+    isDrawn_ = !unfinished_ && passes <= kMostTargets;
 }
 
 } // namespace desmic

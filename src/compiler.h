@@ -78,9 +78,13 @@ public:
             ChiSquaredTest, // statistic, degrees of freedom
             Interval,       // lower and upper end
             Summary,        // minimum, quartiles and maximum
-            Polygon,        // points
-            Sphere,         // center, radius
-            Arrow,          // from one point to another
+            // Shapes (geometry.cpp). Their parts are points, unless it says something else.
+            Polygon,
+            Segment, Line, Ray, Arrow, // two of what they go through
+            Circle, Sphere, // center, radius
+            Arc,            // from one point through another to a third
+            Angle, DirectedAngle, // one side, the corner, the other side, and how far it is from the first
+                            // to the other in radians. Counterclockwise is positive.
             Histogram, DotPlot, // list, width of the bins
             BoxPlot,        // list, height of its middle, breadth
             Color,          // three numbers, and the function that makes a color of them
@@ -93,6 +97,9 @@ public:
         bool isDistribution() const { return kind <= Geometric; }
         bool isDiscrete() const { return kind >= Binomial && kind <= Geometric; }
         bool isTest() const { return kind >= ZTest && kind <= ChiSquaredTest; }
+        bool isShape() const { return kind >= Polygon && kind <= DirectedAngle; }
+        bool isStraight() const { return kind >= Segment && kind <= Arrow; }
+        bool isAngle() const { return kind == Angle || kind == DirectedAngle; }
     };
     using Env = std::map<std::string, Val>;
 
@@ -151,6 +158,17 @@ public:
         return v.isList() ? length(v) > 0 && lists_[v.list][0].isObject() : v.isObject();
     }
     bool isAction(Val v) const { return v.isObject() && object(v).kind == Object::Action; }
+    bool holdsAngles(Val v) const { return holdsObjects(v) && object(item(v, 0)).isAngle(); }
+    // Angles can be calculated with. This makes them the numbers that they stand for.
+    Val withoutAngles(Val v);
+    // An arc is center + u cos(s) + v sin(s) for s from 0 to `sweep`.
+    struct ArcPath {
+        Val center, u, v;
+        int sweep;
+    };
+    ArcPath pathOf(const Object& arc);
+    // Or what can be measured about one. Nothing if that isn't the name of a function for it.
+    std::optional<Val> makeShape(const std::string& name, const std::vector<Val>& args);
     Val joinActions(const std::vector<Val>& actions); // into one that does all of them
     int density(const Object& distribution, int at);  // or the probability of a whole number
     int inverseCdf(const Object& distribution, int probability);
@@ -194,12 +212,19 @@ public:
     // used already.
     void forbidCoordinates(std::string message);
     bool usedCoordinates() const { return usedCoordinates_; }
+    // What a function needs its arguments for, until it fails
+    struct Watch {
+        const Env* env = nullptr;       // the arguments of the first one that's expanded
+        std::vector<std::string> names; // that were looked up, in that order, also local ones
+        std::size_t failed = 0;         // the first of those that matter for the part that failed
+    };
+    void watch(Watch* w) { watch_ = w; }
 
     bool isConstant(int v) const { return nodes_[v].op == Op::Const; }
     bool isConstant(Val v) const;
     double constantValue(int v) const { return nodes_[v].imm; }
 
-    bool uses(int root, int input); // whether a program for it would
+    bool uses(int root, int input) const; // as it's written, even if the input makes no difference
 
     Program emit(int root) { return emit(simplify(root), {}); }
     // The same with z as the third input.
@@ -234,8 +259,13 @@ private:
         double imm;
         bool operator==(const Value& v) const;
     };
+    // Where a node is. With a part of its hash, others that are in the way can be skipped without a look at them.
+    struct Shared {
+        int node = -1; // or nothing
+        std::uint32_t hash = 0;
+    };
     static std::size_t hash(const Value& v);
-    int& placeOf(const Value& v); // in shared_
+    Shared& placeOf(const Value& v, std::size_t hash); // in shared_
     struct Loop {
         int body, parameter;
         std::vector<int> free; // inputs that the body uses, apart from its own parameter
@@ -245,6 +275,7 @@ private:
     class IntegralSolver; // in integrals.cpp
     class Writer;         // in writer.cpp
     class ComplexMath;    // in complex.cpp
+    class Geometer;       // in geometry.cpp
 
     int add(Op op, int a = -1, int b = -1, double imm = 0, int c = -1);
     // These leave out zeros and ones, which keeps results small, and defined wherever they
@@ -357,7 +388,7 @@ private:
     std::uint64_t seed_, place_;
     std::uint64_t drawn_ = 0; // how often there was something random so far
     std::vector<Value> nodes_;
-    std::vector<int> shared_; // where each node is, by hash; -1 for nothing
+    std::vector<Shared> shared_; // by hash
     mutable std::vector<int> seen_; // by nodesFor: the last time that it came across each node
     mutable int time_ = 0;
     std::vector<std::vector<Val>> lists_;
@@ -381,6 +412,7 @@ private:
     std::set<const Definition*> active_;
     std::string forbidden_;
     bool usedCoordinates_ = false; // while that was allowed
+    Watch* watch_ = nullptr;
     int depth_ = 0;
     int nextParameter_ = 0;
     int z_ = -1;
@@ -392,6 +424,31 @@ private:
     std::set<int> maybeLists_;             // symbols
     std::set<int> complexSymbols_;         // names that stand for complex numbers
     int keptLists_ = 0;
+};
+
+// For formulas that are written the way they're in a textbook
+struct Compiler::Term {
+    Compiler* c;
+    int node;
+
+    Term with(double v) const { return {c, c->constant(v)}; }
+    Term apply(Op op) const { return {c, c->add(op, node)}; }
+    Term apply(Op op, Term b) const { return {c, c->binary(op, node, b.node)}; }
+
+    friend Term operator+(Term a, Term b) { return a.apply(Op::Add, b); }
+    friend Term operator-(Term a, Term b) { return a.apply(Op::Sub, b); }
+    friend Term operator*(Term a, Term b) { return a.apply(Op::Mul, b); }
+    friend Term operator/(Term a, Term b) { return a.apply(Op::Div, b); }
+    friend Term operator+(Term a, double b) { return a + a.with(b); }
+    friend Term operator-(Term a, double b) { return a - a.with(b); }
+    friend Term operator*(Term a, double b) { return a * a.with(b); }
+    friend Term operator/(Term a, double b) { return a / a.with(b); }
+    friend Term operator-(double a, Term b) { return b.with(a) - b; }
+    friend Term operator/(double a, Term b) { return b.with(a) / b; }
+    Term operator-() const { return apply(Op::Neg); }
+    Term squared() const { return *this * *this; }
+    // This where the condition holds, and undefined elsewhere
+    Term where(int condition) const { return {c, c->select(condition, node, c->undefined())}; }
 };
 
 template <class F> void Compiler::eachKid(const Value& v, bool intoLoops, F f) const {

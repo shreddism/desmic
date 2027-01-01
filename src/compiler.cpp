@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <numbers>
@@ -24,6 +25,7 @@ constexpr std::size_t kMaxNodes = 400000, kMaxItems = 10000;
 int Compiler::number(Val v) {
     if (v.isList()) failType("This needs a number, not a list");
     if (v.isPoint()) failType("This needs a number, not a point");
+    if (holdsAngles(v)) return withoutAngles(v).x;
     if (v.isObject()) failType("This needs a number");
     return v.isComplex() ? realOf(v) : v.x;
 }
@@ -106,8 +108,9 @@ int Compiler::select(int condition, int a, int b) {
 }
 Compiler::Val Compiler::select(int condition, Val a, Val b) {
     if (a.isObject() || b.isObject()) {
-        if (!isConstant(condition)) fail("This condition can't depend on x or y");
-        return constantValue(condition) != 0 ? a : b;
+        if (isConstant(condition)) return constantValue(condition) != 0 ? a : b;
+        a = withoutAngles(a), b = withoutAngles(b);
+        if (a.isObject() || b.isObject()) fail("This condition can't depend on x or y");
     }
     if (a.isPoint() != b.isPoint()) failType("Can't mix points and numbers in one {...}");
     if (a.isSpatial() != b.isSpatial())
@@ -164,10 +167,10 @@ std::size_t Compiler::hash(const Value& v) {
     return h;
 }
 
-int& Compiler::placeOf(const Value& v) {
+Compiler::Shared& Compiler::placeOf(const Value& v, std::size_t hash) {
     const std::size_t mask = shared_.size() - 1;
-    std::size_t i = hash(v) & mask;
-    while (shared_[i] >= 0 && !(nodes_[shared_[i]] == v)) i = (i + 1) & mask;
+    std::size_t i = hash & mask;
+    while (shared_[i].node >= 0 && !(shared_[i].hash == std::uint32_t(hash >> 32) && nodes_[shared_[i].node] == v)) i = (i + 1) & mask;
     return shared_[i];
 }
 
@@ -182,14 +185,18 @@ int Compiler::add(Op op, int a, int b, double imm, int c) {
     }
     const Value v{op, a, b, c, imm};
     if (2 * nodes_.size() >= shared_.size()) {
-        shared_.assign(std::max<std::size_t>(256, 4 * nodes_.size()), -1); // a power of two
-        for (std::size_t i = 0; i < nodes_.size(); ++i) placeOf(nodes_[i]) = int(i);
+        std::vector<Shared> smaller(std::max<std::size_t>(256, 4 * nodes_.size())); // a power of two
+        std::swap(shared_, smaller);
+        for (const Shared& s : smaller)
+            if (s.node >= 0) placeOf(nodes_[s.node], hash(nodes_[s.node])) = s;
     }
-    int& place = placeOf(v);
-    if (place >= 0) return place;
+    const std::size_t h = hash(v);
+    Shared& place = placeOf(v, h);
+    if (place.node >= 0) return place.node;
     if (nodes_.size() >= kMaxNodes) fail("Too complex");
+    place = {int(nodes_.size()), std::uint32_t(h >> 32)};
     nodes_.push_back(v);
-    return place = int(nodes_.size()) - 1;
+    return place.node;
 }
 
 int Compiler::power(int a, int b) {
@@ -250,8 +257,8 @@ std::vector<int> Compiler::nodesFor(int root, bool intoLoops, int first) const {
     return found;
 }
 
-bool Compiler::uses(int root, int input) {
-    const auto used = nodesFor(simplify(root), false);
+bool Compiler::uses(int root, int input) const {
+    const auto used = nodesFor(root, false);
     return std::binary_search(used.begin(), used.end(), input);
 }
 
@@ -481,6 +488,8 @@ Compiler::Val Compiler::pointOperation(Op op, Val a, Val b) {
 }
 
 Compiler::Val Compiler::operation(Op op, Val a, std::optional<Val> b) {
+    a = withoutAngles(a);
+    if (b) b = withoutAngles(*b);
     if (holdsObjects(a) || (b && holdsObjects(*b))) failType("Can't calculate with this");
     if (!b) {
         return broadcast({a}, [&](const std::vector<Val>& v) -> Val {
@@ -517,6 +526,15 @@ Compiler::Val Compiler::lower(const Node& n, const Env& env) {
         }
         ~Depth() { --d; }
     } guard(depth_);
+    // Only for the arguments themselves, as others can depend on what was looked up before.
+    struct Blame {
+        Watch* w;
+        std::size_t outer;
+        explicit Blame(Watch* watch) : w(watch), outer(w ? std::exchange(w->failed, w->names.size()) : 0) {}
+        ~Blame() {
+            if (w && !std::uncaught_exceptions()) w->failed = outer;
+        }
+    } blame(watch_ && watch_->env == &env ? watch_ : nullptr);
     switch (n.type) {
     case Node::Number: return constant(n.number);
     case Node::Name: return lowerName(n.name, env);
@@ -599,7 +617,10 @@ Compiler::Val Compiler::lowerPiecewise(const Node& n, const Env& env) {
 }
 
 Compiler::Val Compiler::lowerName(const std::string& name, const Env& env) {
-    if (const auto it = env.find(name); it != env.end()) return it->second;
+    if (const auto it = env.find(name); it != env.end()) {
+        if (watch_) watch_->names.push_back(name);
+        return it->second;
+    }
     // Locals are in `env`, except within the definitions of something else, where a name that
     // they have as well is a different thing.
     auto checkName = [&] {
@@ -638,6 +659,7 @@ Compiler::Val Compiler::lowerName(const std::string& name, const Env& env) {
     }
     Val v = expand(name, def->second, {});
     if (v.field == Val::Maybe && isConstant(v)) v.field = Val::Complex; // has a value of its own
+    if (holdsObjects(v) && !holdsAngles(v)) return v; // though what it's made of has names
     if (keep_ < (v.isList() ? Keep::Lists : Keep::Variables)) return v;
     checkName();
     // Two lists are combined up to the end of the shorter, even if just one of them is left in
@@ -713,6 +735,7 @@ Compiler::Val Compiler::expandHere(const std::string& name, const Definition& de
     if (!active_.insert(&def).second) fail("'" + name + "' is defined in terms of itself");
     Env env;
     for (std::size_t i = 0; i < args.size(); ++i) env.insert_or_assign(def.params[i], args[i]);
+    if (watch_ && !watch_->env) watch_->env = &env;
     // Something random in a variable is the same wherever it's used, but not in a function.
     const bool isVariable = args.empty();
     const std::uint64_t drawn = isVariable ? std::exchange(drawn_, 0) : drawn_;
@@ -780,7 +803,7 @@ Compiler::Val Compiler::lowerDerivative(const Node& n, const Env& env) {
 }
 
 Compiler::Val Compiler::derivatives(Val of, int p, int count) {
-    return broadcast({of}, [&](const std::vector<Val>& v) -> Val {
+    return broadcast({withoutAngles(of)}, [&](const std::vector<Val>& v) -> Val {
         auto derived = [&](int node) {
             for (int i = 0; i < count; ++i) node = derivative(node, p);
             return node;
@@ -995,8 +1018,11 @@ Compiler::Val Compiler::listFunction(const std::string& name, std::vector<Val> a
         return makeList(repeated);
     }
 
-    if (std::any_of(args.begin(), args.end(), [&](Val v) { return holdsObjects(v); }))
-        failType("'" + name + "' needs a list of numbers");
+    if ((name == "length" || name == "count") && args[0].isList()) return wants(1), constant(double(length(args[0])));
+    for (Val& v : args) {
+        v = withoutAngles(v);
+        if (holdsObjects(v)) failType("'" + name + "' needs a list of numbers");
+    }
     const bool pairs = name == "cov" || name == "covp" || name == "corr";
     // mean(1, 2, 3) works like mean([1, 2, 3]).
     if (!args[0].isList() && !pairs && name != "sort" && name != "quantile") args = {makeList(args)};

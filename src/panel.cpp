@@ -30,7 +30,7 @@ double automaticStep(const Slider& s) {
 
 std::string shortNumber(double v, int digits) {
     char buffer[32];
-    std::snprintf(buffer, sizeof buffer, "%.*g", digits, v);
+    std::snprintf(buffer, sizeof buffer, "%.*g", digits, v + 0.0); // which makes -0 a 0
     return buffer;
 }
 
@@ -58,6 +58,25 @@ bool beginMenu(const char* id) {
     if (ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
     return true;
 }
+
+bool beginMenu(const char* id, ImVec2 at, bool isLeft) {
+    // ImGui only keeps menus in the window if they open at the mouse. Until it knows the size of a new
+    // one, that's hidden.
+    char name[20];
+    std::snprintf(name, sizeof name, "##Popup_%08x", ImGui::GetID(id)); // as in BeginPopup
+    if (ImGuiWindow* menu = ImGui::FindWindowByName(name)) {
+        const ImVec2 size = ImGui::CalcWindowNextAutoFitSize(menu);
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        const ImVec2 margin = ImGui::GetStyle().DisplaySafeAreaPadding;
+        if (isLeft) at.x -= size.x;
+        at.x = std::max(vp->Pos.x + margin.x, std::min(at.x, vp->Pos.x + vp->Size.x - margin.x - size.x));
+        at.y = std::max(vp->Pos.y + margin.y, std::min(at.y, vp->Pos.y + vp->Size.y - margin.y - size.y));
+    }
+    ImGui::SetNextWindowPos(at);
+    return beginMenu(id);
+}
+
+ImVec2 belowItem() { return {ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y + 4}; }
 
 double roundTo(double value, double step) {
     const double rounded = std::round(value / step) * step;
@@ -295,7 +314,7 @@ void App::recordHistory() {
     if (std::exchange(newHistory_, false)) return history_.reset(std::move(now));
 
     // It isn't a step yet while it may still become a click.
-    if ((drag_ == Drag::Pan || drag_ == Drag::Rotate) && isClick()) {
+    if (mayBecomeClick()) {
         now.view = history_.present().view;
         now.space = history_.present().space;
     }
@@ -427,9 +446,8 @@ App::Item App::drawAddMenu() {
     const float size = ImGui::GetFrameHeight();
     if (ImGui::Button("+", {size, size})) ImGui::OpenPopup("add");
     ImGui::SetItemTooltip("Add an expression, note, table or folder");
-    ImGui::SetNextWindowPos({ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y + 4});
     Item item = Item::None;
-    if (!beginMenu("add")) return item;
+    if (!beginMenu("add", belowItem())) return item;
     if (ImGui::MenuItem("Expression")) item = Item::Expression;
     if (ImGui::MenuItem("Note", "\"")) item = Item::Note;
     if (ImGui::MenuItem("Table")) item = Item::Table;
@@ -761,7 +779,7 @@ void App::drawRowDetails(int i, RowChanges& changes) {
                 changes.insertText = a.missing + " = (1, 1)";
             }
         }
-    } else if (a.kind == Kind::Value || (a.kind == Kind::Variable && !a.slider)) {
+    } else if (a.kind == Kind::Value || (a.kind == Kind::Variable && !a.slider) || a.isAngle) {
         drawValues(a);
     } else if (a.isComplex) {
         // Like 1 + 2i, which there's nothing to add to
@@ -779,9 +797,10 @@ void App::drawRowDetails(int i, RowChanges& changes) {
         if (!std::isfinite(x.value) || !std::isfinite(y.value) || !std::isfinite(z.value))
             ImGui::TextDisabled("undefined");
         else if (isSpatial && (!x.isLiteral() || !y.isLiteral() || !z.isLiteral()))
-            ImGui::TextDisabled("= (%.10g, %.10g, %.10g)", x.value, y.value, z.value);
+            ImGui::TextDisabled("= (%s, %s, %s)", shortNumber(x.value, 10).c_str(), shortNumber(y.value, 10).c_str(),
+                                shortNumber(z.value, 10).c_str());
         else if (!isSpatial && (!x.isLiteral() || !y.isLiteral()))
-            ImGui::TextDisabled("= (%.10g, %.10g)", x.value, y.value);
+            ImGui::TextDisabled("= (%s, %s)", shortNumber(x.value, 10).c_str(), shortNumber(y.value, 10).c_str());
     }
     if (a.kind == Kind::Color) {
         const float size = ImGui::GetFontSize();
@@ -1126,7 +1145,7 @@ void App::drawDragSettings(const Row& r, Style& s) const {
     bool canX = false, canY = false;
     for (const Point& p : r.analysis.points) {
         if (&r.columnStyle(p.column) != &s) continue; // from another column of a table
-        canX = canX || isMovable(p.x), canY = canY || isMovable(p.y);
+        canX = canX || isMovable(p.glide ? p.glide->at : p.x), canY = canY || (!p.glide && isMovable(p.y));
         if (canX && canY) break;
     }
     if (!canX && !canY) return;
@@ -1212,7 +1231,7 @@ void App::drawStyleMenu(Row& r, Style& s, RowChanges* changes) {
             if (ImGui::Checkbox("Extend to 3D", &r.input.extended)) changed_ = true;
             ImGui::SetItemTooltip("Draw it for every z, instead of only where z is 0");
         }
-        if (curve && (!curve->regions.empty() || !curve->polygons.empty() || !curve->space.solids.empty()))
+        if (curve && (!curve->regions.empty() || curve->hasShapes() || !curve->space.solids.empty()))
             percentage("Fill", s.fillOpacity, 0);
         slider("Width", s.lineWidth, 1, 12, "%.1f px");
         choice(s.line, {"Solid", "Dashed", "Dotted"});

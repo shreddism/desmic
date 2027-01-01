@@ -23,10 +23,10 @@ UNDO, REDO = (111, 23), (147, 23)
 ADD = (22, 23)
 ADD_EXPRESSION, ADD_NOTE, ADD_TABLE = (50, 62), (50, 85), (50, 108)  # in its menu
 RESET, SETTINGS = (1230, 107), (1230, 150)
-ADVANCED, SIMPLIFICATION = (1003, 720), (1029, 701)  # from the settings
-DETAIL_MIN, DETAIL_MAX = (1095, 736), (1235, 736)  # the ends of the slider below that
-REMEMBER = (1029, 771)
-MODE = (1152, 720)  # in the settings, to 3D
+ADVANCED, SIMPLIFICATION = (914, 699), (894, 701)  # from the settings
+DETAIL_MIN, DETAIL_MAX = (960, 736), (1099, 736)  # the ends of the slider below that
+REMEMBER = (894, 771)
+MODE = (1063, 699)  # in the settings, to 3D
 
 
 ADD_FOLDER = (50, 131)
@@ -57,16 +57,20 @@ class _XImage(ctypes.Structure):
 
 
 class XServer:
-    """An Xvfb with functions to press keys, move the mouse and take pictures."""
+    """An Xvfb with functions to press keys, move the mouse and take pictures.
 
-    def __init__(self):
-        read, write = os.pipe()
-        self.process = subprocess.Popen(
-            ["Xvfb", "-displayfd", str(write), "-screen", "0", f"{WIDTH}x{HEIGHT}x24"],
-            pass_fds=[write], stderr=subprocess.DEVNULL)
-        os.close(write)
-        with os.fdopen(read) as f:
-            self.name = ":" + f.readline().strip()  # it picks a free number
+    That draws without a graphics card. To use it, there's an Xwayland instead, in a KWin that isn't
+    shown anywhere. Each has one of its own, or they would take the keyboard from each other.
+    """
+
+    def __init__(self, folder, gpu=False):
+        self.compositor = None
+        command, environment = ["Xvfb", "-screen", "0", f"{WIDTH}x{HEIGHT}x24"], None
+        if gpu:
+            environment = self.start_compositor(folder)
+            # If the window covered all of it, its frames wouldn't be in the pictures taken of the screen.
+            command = ["Xwayland", "-geometry", f"{WIDTH + 1}x{HEIGHT}"]
+        self.start(command, environment)
         self.x = ctypes.CDLL("libX11.so.6")
         self.test = ctypes.CDLL("libXtst.so.6")
         self.x.XSetErrorHandler(_ignore_error)
@@ -78,6 +82,7 @@ class XServer:
                 (self.x, "XkbKeycodeToKeysym", number,
                  [pointer, ctypes.c_ubyte, integer, integer]),
                 (self.x, "XStringToKeysym", number, [ctypes.c_char_p]),
+                (self.x, "XkbLockModifiers", integer, [pointer, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]),
                 (self.x, "XSync", integer, [pointer, integer]),
                 (self.x, "XQueryTree", integer, [pointer, number] + [pointer] * 4),
                 (self.x, "XMoveResizeWindow", integer,
@@ -86,6 +91,7 @@ class XServer:
                 (self.x, "XGetImage", ctypes.POINTER(_XImage),
                  [pointer, number, integer, integer, ctypes.c_uint, ctypes.c_uint, number, integer]),
                 (self.x, "XDestroyImage", integer, [ctypes.POINTER(_XImage)]),
+                (self.x, "XFetchName", integer, [pointer, number, ctypes.POINTER(ctypes.c_char_p)]),
                 (self.x, "XCloseDisplay", integer, [pointer]),
                 (self.test, "XTestFakeKeyEvent", integer, [pointer, ctypes.c_uint, integer, number]),
                 (self.test, "XTestFakeButtonEvent", integer,
@@ -96,12 +102,54 @@ class XServer:
             function.restype, function.argtypes = result, arguments
         self.display = self.x.XOpenDisplay(self.name.encode())
         if not self.display:
-            raise Failed("Couldn't connect to Xvfb")
+            raise Failed("Couldn't connect to the X server")
+
+    def start(self, command, environment):
+        # If it's left to pick a number, it may take that of the user's desktop and delete its socket.
+        first = 100 + os.getpid() % 10000
+        for number in range(first, first + 50):
+            if os.path.lexists(f"/tmp/.X11-unix/X{number}") or os.path.lexists(f"/tmp/.X{number}-lock"):
+                continue
+            read, write = os.pipe()
+            self.process = subprocess.Popen([*command, f":{number}", "-displayfd", str(write)], env=environment,
+                                            pass_fds=[write], stderr=subprocess.DEVNULL)
+            os.close(write)
+            with os.fdopen(read) as f:
+                if f.readline():  # it's ready
+                    self.name = f":{number}"
+                    return
+            self.process.wait()  # something else has that number
+        self.stop_compositor()
+        raise Failed("The X server didn't start")
+
+    def start_compositor(self, folder):
+        """Returns the environment for what runs in it."""
+        os.makedirs(folder, mode=0o700)
+        # Nothing of the user's own desktop: not its display, settings or message bus
+        environment = {"PATH": os.environ["PATH"], "HOME": folder, "XDG_RUNTIME_DIR": folder,
+                       "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent"}
+        with open(os.path.join(folder, "output.txt"), "w") as log:
+            self.compositor = subprocess.Popen(
+                ["kwin_wayland", "--virtual", "--no-lockscreen", "--no-global-shortcuts", "--socket", "test",
+                 "--width", str(WIDTH), "--height", str(HEIGHT)], env=environment, stdout=log, stderr=log)
+        end = time.time() + 10
+        while not os.path.exists(os.path.join(folder, "test")):
+            if self.compositor.poll() is not None or time.time() > end:
+                self.stop_compositor()
+                raise Failed(f"KWin didn't start, see {log.name}")
+            time.sleep(0.02)
+        return environment | {"WAYLAND_DISPLAY": "test"}
+
+    def stop_compositor(self):
+        if self.compositor:
+            self.compositor.kill()
+            self.compositor.wait()
 
     def close(self):
         self.x.XCloseDisplay(self.display)
         self.process.terminate()
         self.process.wait()
+        self.stop_compositor()
 
     def windows(self):
         root, parent = ctypes.c_ulong(), ctypes.c_ulong()
@@ -110,14 +158,28 @@ class XServer:
                           *map(ctypes.byref, (root, parent, children, count)))
         return [children[i] for i in range(count.value)]
 
+    def title(self, window):
+        name = ctypes.c_char_p()
+        self.x.XFetchName(self.display, window, ctypes.byref(name))
+        return (name.value or b"").decode()
+
+    def resize(self, window, width, height):
+        self.x.XMoveResizeWindow(self.display, window, 0, 0, width, height)
+        self.x.XSync(self.display, 0)
+
     def focus(self, window):
         """There's no window manager to do this."""
-        self.x.XMoveResizeWindow(self.display, window, 0, 0, WIDTH, HEIGHT)
+        self.resize(window, WIDTH, HEIGHT)
         self.x.XSetInputFocus(self.display, window, 2, 0)
         self.x.XSync(self.display, 0)
 
     def send(self, kind, *arguments):
         getattr(self.test, f"XTestFake{kind}Event")(self.display, *arguments, 0)
+        self.x.XSync(self.display, 0)
+
+    def modify(self, mask, down):
+        """Says that Shift or Ctrl is held. KWin's keyboard layout has these keys, but not what they do."""
+        self.x.XkbLockModifiers(self.display, 0x100, mask, mask if down else 0)  # of the usual keyboard
         self.x.XSync(self.display, 0)
 
     def keycode(self, symbol):
@@ -155,7 +217,7 @@ def write_png(path, pixels):
 class App:
     """A running desmic. `document` is what it finds as its last session."""
 
-    def __init__(self, binary, folder, document="", inject=None, preferences=""):
+    def __init__(self, binary, folder, document="", inject=None, preferences="", gpu=False):
         self.binary, self.folder, self.inject = os.path.abspath(binary), folder, inject
         self.data = os.path.join(folder, "data", "desmic")
         os.makedirs(self.data)
@@ -168,8 +230,17 @@ class App:
         if document:
             with open(self.path("session.desmic3d" if space else "session.desmic"), "w") as f:
                 f.write("desmic 1\n" + document)
-        self.server = XServer()
-        self.start()
+        # Every now and then, KWin or Xwayland doesn't show anything of a new window, whatever it draws.
+        # That's tried again. Without them it's never the reason, so it counts.
+        for attempts in range(2 if gpu else 0, -1, -1):
+            self.server = XServer(os.path.join(folder, f"server-{attempts}"), gpu)
+            try:
+                self.start()
+                break
+            except BaseException as e:
+                self.close()
+                if not attempts or not isinstance(e, Failed):
+                    raise
 
     # ------------------------------------------------------------ running it
 
@@ -202,7 +273,7 @@ class App:
         self.wait(lambda: self.pixel(WIDTH // 2, HEIGHT // 2) != (0, 0, 0), "the window")
         self.server.focus(self.server.windows()[-1])
         self.wait(lambda: self.pixel(5, HEIGHT - 5) != (0, 0, 0) and
-                  self.pixel(WIDTH - 5, HEIGHT - 5) != (0, 0, 0), "the first frame")
+                  self.pixel(WIDTH - 5, HEIGHT - 5) != (0, 0, 0), "the first frame", 4 if self.server.compositor else 12)
         if self.inject:
             self.pipe = open(fifo, "w", buffering=1)
         time.sleep(0.3)
@@ -251,12 +322,21 @@ class App:
         time.sleep(seconds)
         return used() - before
 
+    def resize(self, width, height):
+        self.server.resize(self.server.windows()[-1], width, height)
+
     # ------------------------------------------------------------ input
 
     def press(self, name, down):
         special = {"Shift": "Shift_L", "Ctrl": "Control_L"}.get(name, name)
         symbol = ord(name) if len(name) == 1 else self.server.x.XStringToKeysym(special.encode())
+        mask = {"Shift_L": 1, "Control_L": 4}.get(special) if self.server.compositor else None
+        # Not after the key is up, or it would seem to be locked.
+        if mask and not down:
+            self.server.modify(mask, False)
         self.server.send("Key", self.server.keycode(symbol), down)
+        if mask and down:
+            self.server.modify(mask, True)
 
     @contextlib.contextmanager
     def holding(self, name):
@@ -355,6 +435,13 @@ class App:
     def pixel(self, x, y):
         blue, green, red = self.server.pixels()[(round(y) * WIDTH + round(x)) * 4:][:3]
         return red, green, blue
+
+    def title(self):
+        """The name of the file, with an asterisk if there's something to save."""
+        return self.server.title(self.server.windows()[-1]).removesuffix(" - desmic")
+
+    def expect_title(self, expected):
+        self.expect("the title", self.title, expected)
 
     def in_3d(self):
         """Whether that's the present mode, which the app keeps in its preferences."""

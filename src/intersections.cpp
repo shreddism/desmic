@@ -317,13 +317,14 @@ Closeness closeness(const Line& a, const Line& b) {
     };
     Closeness best{std::numeric_limits<double>::infinity()};
     auto consider = [&](double t, double s) {
-        const double distance = (a.a + t * da - (b.a + s * db)).length();
-        if (distance < best.distance) best = {distance, t, s};
+        const Vec gap = a.a + t * da - (b.a + s * db);
+        if (const double square = dot(gap, gap); square < best.distance) best = {square, t, s};
     };
     consider(0, fraction(a.a, b));
     consider(1, fraction(a.b, b));
     consider(fraction(b.a, a), 0);
     consider(fraction(b.b, a), 1);
+    best.distance = std::sqrt(best.distance);
     return best;
 }
 
@@ -340,7 +341,7 @@ struct Reference {
     auto operator<=>(const Reference&) const = default;
 };
 
-// Knows which segments are close to a place.
+// Knows which segments are close to a place. Parts have to be added in their order.
 class Grid {
 public:
     explicit Grid(const Box& box)
@@ -350,19 +351,28 @@ public:
     // False once there's too much in it.
     bool add(const Line& l, Reference r) {
         eachCell(l, [&](int& head) {
-            entries_.push_back({r, head});
+            entries_.push_back({r, head, float(std::min(l.a.x, l.b.x)), float(std::min(l.a.y, l.b.y)),
+                                float(std::max(l.a.x, l.b.x)), float(std::max(l.a.y, l.b.y))});
             head = int(entries_.size()) - 1;
         });
         return entries_.size() < kMaxEntries;
     }
-    // Everything near a segment, once each. Returns how much there was to look at.
-    std::size_t find(const Line& l, std::vector<Reference>& out) {
+    // What may touch a segment, once each, but only from parts after that one. Returns how much there was
+    // to look at.
+    std::size_t find(const Line& l, std::uint32_t part, std::vector<Reference>& out) {
         out.clear();
+        constexpr double kReach = kTouching + 0.01; // the boxes are rounded
+        const float x0 = float(std::min(l.a.x, l.b.x) - kReach), x1 = float(std::max(l.a.x, l.b.x) + kReach);
+        const float y0 = float(std::min(l.a.y, l.b.y) - kReach), y1 = float(std::max(l.a.y, l.b.y) + kReach);
         std::size_t visits = 0;
         eachCell(l, [&](int& head) {
             ++visits;
-            for (int i = head; i >= 0; i = entries_[std::size_t(i)].next, ++visits)
-                out.push_back(entries_[std::size_t(i)].reference);
+            for (int i = head; i >= 0; ++visits) {
+                const Entry& e = entries_[std::size_t(i)];
+                if (e.reference.part <= part) break; // and so are the rest
+                if (e.x0 <= x1 && e.x1 >= x0 && e.y0 <= y1 && e.y1 >= y0) out.push_back(e.reference);
+                i = e.next;
+            }
         });
         std::sort(out.begin(), out.end());
         out.erase(std::unique(out.begin(), out.end()), out.end());
@@ -372,7 +382,8 @@ public:
 private:
     struct Entry {
         Reference reference;
-        int next;
+        int next; // added before this one
+        float x0, y0, x1, y1;
     };
     template <class F> void eachCell(const Line& l, F f) {
         const double x0 = std::min(l.a.x, l.b.x) - kTouching, x1 = std::max(l.a.x, l.b.x) + kTouching;
@@ -450,10 +461,9 @@ std::vector<Intersection> intersections(const PlottedCurve& curve, std::span<con
         for (std::size_t i = a.first; i < a.last; ++i) {
             if (a.isBand(i)) continue;
             const Line line = a.segment(i);
-            visits += grid.find(line, nearby);
+            visits += grid.find(line, std::uint32_t(p), nearby); // those before are done already
             if (visits > kMaxVisits) return {};
             for (const Reference& r : nearby) {
-                if (r.part <= p) continue; // itself, or done already
                 const Closeness c = closeness(line, parts[r.part].segment(r.segment));
                 if (c.distance < kTouching) hits.push_back({r.part, std::uint32_t(i), r.segment, c});
             }

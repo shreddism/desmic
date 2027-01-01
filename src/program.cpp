@@ -1,4 +1,5 @@
 #include "program.h"
+#include "parallel.h"
 #include "statistics.h"
 #include "vector_math.h"
 
@@ -8,6 +9,7 @@
 #include <deque>
 #include <numbers>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -313,7 +315,8 @@ public:
         for (int i = 0; i < start; ++i)
             todo.emplace_back(a + (b - a) * i / start, a + (b - a) * (i + 1) / start);
         for (int pass = 0;; ++pass) {
-            if (!add(todo, done)) return kNaN;
+            if ((pass > 0 && stopped()) || !add(todo, done)) return kNaN;
+            if (pass == 0 && flat_) return *flat_ * (b - a); // not rounded more than necessary
             double sum = 0, size = 0, error = 0;
             for (const Interval& i : done) sum += i.value, size += i.size, error += i.error;
             if (error <= 1e-10 * size) return sum;
@@ -396,6 +399,7 @@ private:
             values(&beside, &v[i], 1);
             if (!std::isfinite(v[i])) return false;
         }
+        if (done.empty() && std::all_of(v, v + n, [&](double other) { return other == v[0]; })) flat_ = v[0];
         for (std::size_t j = 0; j < todo.size(); ++j) {
             const double* f = v + 15 * j;
             const double half = 0.5 * (todo[j].second - todo[j].first);
@@ -419,6 +423,7 @@ private:
 
     LoopBody& f_;
     double from_, to_;
+    std::optional<double> flat_; // the value, if it was the same everywhere at first
 };
 
 constexpr double kMostTerms = 1e6;
@@ -435,7 +440,8 @@ double termCount(double from, double to) {
 // Adds or multiplies the terms from number `at` up to `count` to the result so far.
 double addTerms(Op op, LoopBody& f, double from, double at, double count, double result) {
     double t[kBlock], v[kBlock];
-    for (; at < count; at += double(kBlock)) {
+    for (const double first = at; at < count; at += double(kBlock)) {
+        if (at > first && stopped()) return kNaN;
         const std::size_t n = std::size_t(std::min(double(kBlock), count - at));
         for (std::size_t i = 0; i < n; ++i) t[i] = from + at + double(i);
         f(t, v, n);

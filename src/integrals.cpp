@@ -58,6 +58,7 @@ public:
 
     std::optional<int> run(int body) {
         if (op_ == Op::Product || (op_ == Op::Sum && !constantLimits_)) return {};
+        if (op_ == Op::Integral && from_ == to_) return nothing();
         isNumber_ = constantLimits_ && !hasInputs(body);
         // Without a formula for all of it, a single number is best left in one piece.
         if (isNumber_ && op_ == Op::Sum) return {};
@@ -108,6 +109,11 @@ private:
         });
     }
     int width() { return c_.minus(to_, from_); }
+    // 0, but only where there are limits: ∫ 0 dt up to ln(x) is undefined for a negative x.
+    int nothing() {
+        auto isDefined = [&](int limit) { return c_.add(Op::Equal, limit, limit); };
+        return c_.select(c_.both(isDefined(from_), isDefined(to_)), c_.constant(0), c_.undefined());
+    }
 
     std::optional<int> solve(int body) {
         // Sums and products of sums could otherwise go on for very long.
@@ -127,7 +133,11 @@ private:
 
     std::optional<int> ofConstant(int body) {
         if (op_ == Op::Integral) {
-            if (openStart_ || openEnd_) return {};
+            if (c_.isValue(body, 0)) return nothing();
+            if (c_.isConstant(body) && std::isinf(c_.constantValue(body))) return {};
+            // Anything else than 0 is too much for an infinite range.
+            if (openStart_ || openEnd_)
+                return c_.select(c_.add(Op::Equal, body, c_.constant(0)), nothing(), c_.undefined());
             return c_.times(body, width());
         }
         const double count = std::floor(c_.constantValue(to_) - c_.constantValue(from_) + 1e-9) + 1;
@@ -138,14 +148,34 @@ private:
     // A weighted sum of a few values is exact, and unlike the antiderivative doesn't need
     // the coefficients, nor lose precision when the limits are close together.
     std::optional<int> ofPolynomial(int body) {
+        if (openStart_ || openEnd_) return {};
+        if (isNumber_ && degree(body) <= kMaxMomentDegree) return aroundMiddle(body);
         const int count = degree(body) / 2 + 1;
-        if (openStart_ || openEnd_ || count * (body - t_ + 1) > kMaxCopies) return {};
+        if (count * (body - t_ + 1) > kMaxCopies) return {};
         int sum = c_.constant(0);
         for (const auto& [position, weight] : gaussRule(count).points) {
             const int t = c_.plus(from_, c_.times(width(), c_.constant(position)));
             sum = c_.plus(sum, c_.times(at(body, t), c_.constant(weight)));
         }
         return c_.times(sum, width());
+    }
+
+    // The positions above are rounded, so that ∫ t^2 dt from 0 to 3 would be slightly less than 9, and
+    // floor of it 8. With the derivatives in the middle, there's nothing to round in numbers like these.
+    int aroundMiddle(int polynomial) {
+        const int half = c_.times(width(), c_.constant(0.5)), middle = c_.plus(from_, half);
+        const int last = degree(polynomial);
+        int sum = c_.constant(0), power = half;
+        double divisor = 0.5;
+        for (int j = 0; j <= last; j += 2) { // the others cancel out
+            if (j > 0) {
+                polynomial = c_.derivative(c_.derivative(polynomial, t_), t_);
+                power = c_.times(power, c_.times(half, half));
+                divisor *= j * (j + 1);
+            }
+            sum = c_.plus(sum, c_.over(c_.times(at(polynomial, middle), power), c_.constant(divisor)));
+        }
+        return sum;
     }
 
     // Part of a larger expression that is just a number, like the integral in
@@ -383,7 +413,10 @@ std::optional<int> Compiler::solve(Op op, int from, int to, int body, int parame
     // With a new variable, everything that depends on it is at the end of the graph. That
     // saves going through all of it for every step.
     const int t = this->parameter();
-    return IntegralSolver(*this, op, from, to, t).run(substitute(body, parameter, t));
+    const auto solved = IntegralSolver(*this, op, from, to, t).run(substitute(body, parameter, t));
+    // Too large for a number, or not an integral at all, which is for the quadrature to say
+    if (op == Op::Integral && solved && isConstant(*solved) && std::isinf(constantValue(*solved))) return {};
+    return solved;
 }
 
 } // namespace desmic

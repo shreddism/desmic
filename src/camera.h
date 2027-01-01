@@ -9,6 +9,8 @@
 
 namespace desmic {
 
+constexpr int kUsualPerspective = 40; // percent
+
 // What the graph is looked at from, and what's in its cube.
 struct SpaceView {
     // From 5 below 0 to 5 above it
@@ -36,7 +38,8 @@ public:
 
     Projection() = default;
     // Into a rectangle whose upper left corner is at (x, y).
-    Projection(const SpaceView& view, bool perspective, double x, double y, double width, double height);
+    // `perspective` is in percent of the strongest.
+    Projection(const SpaceView& view, int perspective, double x, double y, double width, double height);
 
     OnScreen toScreen(const Point& p) const;
     // How far from there on the screen anything can be that's within `radius` of p.
@@ -47,14 +50,15 @@ public:
     const Point& right() const { return right_; }
     const Point& up() const { return up_; }
     const Point& toViewer() const { return toViewer_; }
-    double distance() const; // of the viewer from the center, in pixels of a Mesh
+    // 1 / distance of the viewer from the center, in pixels of a Mesh, or 0 without perspective
+    double nearness() const { return nearness_; }
     // For OpenGL, by columns
     std::array<float, 16> matrix() const;
     bool operator==(const Projection&) const = default;
 
 private:
     Point right_{}, up_{}, toViewer_{};
-    double scale_ = 1, nearness_ = 0; // 1 / distance of the viewer, or 0 without perspective
+    double scale_ = 1, nearness_ = 0;
     double centerX_ = 0, centerY_ = 0, width_ = 1, height_ = 1;
 };
 

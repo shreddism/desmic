@@ -62,6 +62,7 @@ struct Formula {
         int begin = 0, end = 0; // of what's inside, without its braces
         int close = 0;          // after everything
         bool braces = false, closed = true;
+        bool attached = true; // or else there's nothing that it could belong to
         Stop after; // just outside; not reachable if another script follows
 
         bool inRadical() const { return kind == Index || kind == Radicand; }

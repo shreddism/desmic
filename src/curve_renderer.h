@@ -2,7 +2,6 @@
 #pragma once
 #include <array>
 #include <chrono>
-#include <map>
 #include <memory>
 #include <vector>
 
@@ -24,6 +23,7 @@ public:
         bool operator==(const Item&) const = default;
     };
 
+    CurveRenderer();
     bool init(); // after Gl::load
     void shutdown();
 
@@ -37,27 +37,30 @@ public:
     bool unfinished() const { return unfinished_; } // call draw again for the rest
 
 private:
-    struct Buffer {
-        unsigned lineVao = 0, fillVao = 0;
-        Sender::Buffers buffers; // for lines and fills
-        std::shared_ptr<const Geometry> geometry;
-        std::size_t sent = 0; // bytes of it
-    };
-    struct Buffers {
-        Buffer shown, next;
-    };
-    bool send(Buffer& buffer); // whether that's all
-    void upload(const Item& item);
-    static void release(Buffer& buffer);
-    void resize(int width, int height);
+    void resize(int width, int height, std::size_t passes);
+    void releaseTargets();
 
     unsigned lineProgram_ = 0, fillProgram_ = 0, blendProgram_ = 0, emptyVao_ = 0;
-    unsigned coverageTexture_ = 0, coverageBuffer_ = 0;
+    // Four layers are drawn into each of these. If there are enough of them for everything, they
+    // don't have to be drawn again as long as the scene stays the same.
+    static constexpr std::size_t kMostTargets = 2;
+    struct Target {
+        unsigned texture = 0, buffer = 0;
+    };
+    std::vector<Target> targets_;
     int width_ = 0, height_ = 0;
     int uTransform_ = -1, uViewport_ = -1, uRadius_ = -1, uChannel_ = -1, uDash_ = -1;
     int uFillTransform_ = -1, uFillViewport_ = -1, uFillChannel_ = -1;
     int uColors_ = -1, uOrigin_ = -1;
-    std::map<int, Buffers> buffers_;
+    struct Scene {
+        std::vector<Item> items;
+        View view;
+        int width = 0, height = 0;
+        float pixelScale = 1;
+        bool operator==(const Scene&) const = default;
+    };
+    Scene scene_;
+    bool isDrawn_ = false; // and the targets have all of it
     bool unfinished_ = false;
     Sender sender_;
 };

@@ -115,6 +115,7 @@ Document App::document(bool complete) const {
         d.settings.seed = 0;
     if (complete) {
         d.file = path_;
+        d.isFileView = !isViewModified();
         if (settings_.space) d.spaceView = space_;
         else if (!reset_) d.view = Document::View{view_.cx, view_.cy, view_.unitsX, view_.unitsY};
     }
@@ -133,7 +134,7 @@ void App::load(const Document& d) {
         rows_.push_back(std::move(row));
     }
     nextColor_ = rows_.size();
-    keepBlankLine();
+    addRow(rows_.size()); // the blank line isn't in files, so one at the end of them is another
     selected_ = -1;
     settings_ = d.settings;
     if (settings_.seed == 0 && std::none_of(d.rows.begin(), d.rows.end(), [](const RowData& r) {
@@ -158,7 +159,21 @@ bool App::isModified() const {
     const bool blank = std::all_of(rows_.begin(), rows_.end(),
                                    [](const Row& r) { return r.input == Input{}; });
     if (blank && path_.empty()) return false;
-    return writeDocument(document(false)) != savedContent_;
+    return isViewModified() || writeDocument(document(false)) != savedContent_;
+}
+
+// Goes by the same rules as undo, so that moving back makes it unmodified again.
+bool App::isViewModified() const {
+    const bool clicking = mayBecomeClick();
+    if (settings_.space) return !sameView(clicking ? history_.present().space : space_, savedSpace_);
+    return savedView_ && !sameView(clicking ? history_.present().view : view_, *savedView_);
+}
+
+void App::markSaved() {
+    if (changed_) analyzeRows(); // only that tells whether the seed is part of the document
+    savedContent_ = writeDocument(document(false));
+    savedView_ = reset_ ? std::nullopt : std::optional(view_);
+    savedSpace_ = space_;
 }
 
 // Begins with nothing in either mode.
@@ -191,6 +206,8 @@ void App::switchMode() {
     std::swap(newHistory_, other_.newHistory);
     std::swap(path_, other_.path);
     std::swap(savedContent_, other_.savedContent);
+    std::swap(savedView_, other_.savedView);
+    std::swap(savedSpace_, other_.savedSpace);
     other_.modified = modified;
     view_.width = width, view_.height = height; // the window's
     if (session_) preferences_.space = settings_.space;
@@ -270,9 +287,15 @@ void App::loadSession() {
         // Loading the file first gives the content to compare with for changes.
         const auto saved = readGraph(d->file, error);
         const bool same = saved && saved->settings.space == settings_.space;
-        if (same) load(*saved);
+        if (same) {
+            load(*saved);
+            markSaved();
+            // Clicks may have moved it a little, which doesn't count.
+            if (d->isFileView) d->view = saved->view, d->spaceView = saved->spaceView;
+        } else {
+            savedContent_.clear();
+        }
         path_ = d->file;
-        savedContent_ = same ? writeDocument(document(false)) : "";
     }
     load(*d);
 }

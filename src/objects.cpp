@@ -26,31 +26,6 @@ std::string listOf(std::initializer_list<const char*> examples) {
 
 } // namespace
 
-// For formulas that are written the way they're in a textbook
-struct Compiler::Term {
-    Compiler* c;
-    int node;
-
-    Term with(double v) const { return {c, c->constant(v)}; }
-    Term apply(Op op) const { return {c, c->add(op, node)}; }
-    Term apply(Op op, Term b) const { return {c, c->binary(op, node, b.node)}; }
-
-    friend Term operator+(Term a, Term b) { return a.apply(Op::Add, b); }
-    friend Term operator-(Term a, Term b) { return a.apply(Op::Sub, b); }
-    friend Term operator*(Term a, Term b) { return a.apply(Op::Mul, b); }
-    friend Term operator/(Term a, Term b) { return a.apply(Op::Div, b); }
-    friend Term operator+(Term a, double b) { return a + a.with(b); }
-    friend Term operator-(Term a, double b) { return a - a.with(b); }
-    friend Term operator*(Term a, double b) { return a * a.with(b); }
-    friend Term operator/(Term a, double b) { return a / a.with(b); }
-    friend Term operator-(double a, Term b) { return b.with(a) - b; }
-    friend Term operator/(double a, Term b) { return b.with(a) / b; }
-    Term operator-() const { return apply(Op::Neg); }
-    Term squared() const { return *this * *this; }
-    // This where the condition holds, and undefined elsewhere
-    Term where(int condition) const { return {c, c->select(condition, node, c->undefined())}; }
-};
-
 // ---------------------------------------------------------------- basics
 
 std::uint64_t mixed(std::uint64_t a, std::uint64_t b) {
@@ -568,21 +543,6 @@ std::optional<Compiler::Val> Compiler::makePicture(const std::string& name,
         if (args.size() == 1 && args[0].isList()) return make(items(args[0]));
         return broadcast(args, make);
     }
-    if (name == "segment" || name == "triangle" || name == "vector" || name == "sphere") {
-        const bool needsSpace = name == "vector" || name == "sphere";
-        if (needsSpace && !space_) failWithoutSpace("'" + name + "' needs 3D mode, which is in the settings");
-        checkCount(name, args.size(), name == "triangle" ? 3 : 2);
-        return broadcast(args, [&](const std::vector<Val>& v) -> Val {
-            if (name == "sphere") {
-                if (!v[0].isPoint()) failType("Write it like sphere((0, 0, 0), 1), with a center and a radius");
-                return makeObject({Object::Sphere, {v[0], number(v[1])}});
-            }
-            for (const Val& p : v)
-                if (!p.isPoint() || p.isSpatial() != v[0].isSpatial())
-                    failType("'" + name + "' needs points, all with as many coordinates");
-            return makeObject({name == "vector" ? Object::Arrow : Object::Polygon, v});
-        });
-    }
     if (name == "histogram" || name == "dotplot" || name == "boxplot") {
         const bool isBox = name == "boxplot";
         if (args.size() > (isBox ? 3u : 2u))
@@ -618,7 +578,7 @@ Compiler::Val Compiler::lowerAssign(const Node& n, const Env& env) {
         fail("'" + n.name + "' is a function, so an action can't change it");
     if (def->second.isColumn)
         fail("An action can't change '" + n.name + "', as it isn't on a line of its own");
-    const Val value = lower(*n.kids[0], env);
+    const Val value = withoutAngles(lower(*n.kids[0], env));
     if (holdsObjects(value))
         failType("An action can only give a variable numbers, points or lists");
     return makeObject({Object::Action, {value}, {n.name}});
@@ -647,6 +607,8 @@ std::optional<Compiler::Val> Compiler::specialFunction(const Node& n, std::vecto
     if (auto v = makeDistribution(name, args)) return v;
     if (auto v = makeTest(name, args)) return v;
     if (auto v = makePicture(name, args)) return v;
+    if (auto v = makeShape(name, args)) return v;
+    if (name == "°") return Val(degrees_ ? constant(1) : degree());
     auto wants = [&](std::size_t count) { checkCount(name, args.size(), count); };
 
     if (name == "pdf" || name == "cdf" || name == "inversecdf") {

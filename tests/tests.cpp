@@ -627,6 +627,36 @@ static void testCalculus() {
         return std::isnan(x) ? kNaN : n * n * (n + 1) * (n + 1) / 4;
     });
 
+    // Undefined limits, and nothing to add up
+    graph("int_0^{ln(x)} 0 dt", -1, 0, kNaN);
+    graph("int_1^infty x dt", 2, 0, kNaN);
+    graph("int_1^infty x dt", 0, 0, 0);
+    graph("int_0^infty (x+e^(-t)) dt", 0, 0, 1);
+    graph("int_{-infty}^infty (x-x e^(-t^2)+y e^(-t^2)) dt=0", 0, 1, std::sqrt(pi));
+    graph("int_0^{ln(x)} 0 dt", 2, 0, 0);
+    graph("int_{ln(x)}^{ln(x)} t dt", -1, 0, kNaN);
+    graph("int_x^x infty dt", 2, 0, 0);
+    graph("int_x^x ln(t) dt", -1, 0, 0);
+    graph("sum_{n=1}^0 1/x", 0, 0, 0);
+    graph("prod_{n=1}^0 x", 3, 0, 1);
+    for (const auto way : {&one, &unsimplified}) {
+        for (const char* s : {"int_0^{ln(-1)} 0 dt", "int_{ln(-1)}^{ln(-1)} 2 dt", "int_0^2 infty dt", "int_0^2 (t+infty) dt", "int_0^1000 e^t dt"})
+            CHECK(way(s).kind == Kind::Value && std::isnan(way(s).value), "%s = %g", s, way(s).value);
+        CHECK(way("normaldist(y,1)").error == "A distribution can't depend on y", "a distribution with y");
+        for (const char* s : {"sum_{n=1}^0 y", "prod_{n=1}^0 y", "int_0^{cos(y)} 0 dt", "int_3^3 y dt", "0y"})
+            CHECK(way(s).error == "Add '=' to make this an equation", "%s: '%s'", s, way(s).error.c_str());
+        CHECK(way("floor(int_10^1.5 10 dt)").value == -85 && way("floor(int_{-3}^4 7 dt)").value == 49, "integral of a constant");
+    }
+    // With whole numbers, floor shows any error.
+    for (int n = 0; n <= 8; ++n)
+        for (int from = -4; from <= 4; ++from)
+            for (int to = -4; to <= 6; ++to) {
+                const std::string s = "int_{" + std::to_string(from) + "}^{" + std::to_string(to) + "} " + std::to_string(n + 1) + (n ? "t^" + std::to_string(n) : "") + " dt";
+                const double expected = std::pow(to, n + 1) - std::pow(from, n + 1);
+                CHECK(one(s).value == expected, "%s = %.17g, expected %g", s.c_str(), one(s).value, expected);
+            }
+    CHECK(analyze({"f(x)=int_0^x t^2 dt", "floor(f(3))"})[1].value == 9, "floor of an integral in a function");
+
     // Turning simplification off really does, and is noticed by the plotter.
     auto uses = [](const Analysis& a, Op op) {
         const Program* p = programOf(a);
@@ -838,7 +868,7 @@ static std::string typed(std::string_view keys, std::string text = {}) {
         if (key == '<' || key == '>') {
             caret = moveSideways(f, caret, key == '<' ? -1 : 1);
         } else if (key == '^' || key == 'v') {
-            if (key == 'v' || !openIndex(text, caret, ghosts))
+            if (!openScript(text, caret, ghosts, key == '^'))
                 caret = moveVertically(f, caret, key == '^').value_or(caret);
         } else if (key == 'h') {
             caret = inFront(f, 0);
@@ -869,10 +899,22 @@ static void testFormulaEditing() {
         // Subscripts
         {"", "a_12=3", "a_{12}=3"}, {"", "x_1^2", "x_{1}^{2}"}, {"", "f_1(x)", "f_{1}(x)"}, {"", "a_1\\>b", "a_{1}b"},
         {"", "a_1\\^b", "a_{1}b"}, {"", "log_2(x)", "log_{2}(x)"}, {"", "x^a_1+2", "x^{a_{1}+2}"},
-        {"", "\"x^2", "\"x^2"}, {"", "^2", "^{2}"}, {"x^{2}", "\\<\\<\\<\\by", "y^{2}"},
+        {"", "\"x^2", "\"x^2"}, {"x^{2}", "\\<\\<\\<\\by", "y^{2}"},
+        // There's only one of each, and the subscript comes first.
+        {"", "x^2\\>_1", "x_{1}^{2}"}, {"", "x^2_1", "x_{1}^{2}"}, {"", "x^2_1+1", "x_{1}^{2}+1"}, {"", "x_1^2\\>_3", "x_{13}^{2}"}, {"", "x_1^2\\>^3", "x_{1}^{23}"}, {"", "x_1\\>_2", "x_{12}"},
+        {"x_{1}", "\\h\\>^2", "x_{1}^{2}"}, {"x^{2}", "\\h\\>_1", "x_{1}^{2}"}, {"", "int^1_0\\>t dt", "int_{0}^{1}t dt"}, {"", "int^a_b", "int_{b}^{a}"}, {"", "sum^5_n=1\\>n", "sum_{n=1}^{5}n"},
+        {"", "log^2\\>_3\\>(x)", "log_{3}^{2}(x)"}, {"", "x^a_1+2", "x^{a_{1}+2}"}, {"", "x^2^3", "x^{2^{3}}"},
+        {"x^{2}a^{3}", "\\<\\<\\<\\b", "x^{23}"}, {"x^{2}a^{3}", "\\<\\<\\<\\b4", "x^{243}"}, {"x^{2}a_{3}", "\\<\\<\\<\\b4", "x_{3}^{2}4"}, {"x^{1/2}a^{3}", "\\<\\<\\<\\b", "x^{1/2*3}"}, {"x^{a^2}a^{3}", "\\<\\<\\<\\b", "x^{a^{2}3}"},
+        // Without anything to belong to, there's none.
+        {"", "^2", "2"}, {"", "_1", "1"}, {"", "x^^2", "x^{2}"}, {"", "x__2", "x_{2}"}, {"", "x+^2", "x+2"}, {"", "2_3", "23"}, {"", "(^2", "(2)"}, {"", "1/^2", "1/2"}, {"", "x^_2", "x^{2}"}, {"", "log_2_3", "log_{23}"},
+        // Up and Down go between limits, also to one that isn't there yet.
+        {"", "int_0\\^1", "int_{0}^{1}"}, {"", "int_0\\^1\\v2\\^3", "int_{02}^{13}"}, {"", "int\\v0\\^1\\>t", "int_{0}^{1}t"}, {"", "int\\^1\\v0", "int_{0}^{1}"}, {"", "sum\\vn=1\\^5", "sum_{n=1}^{5}"},
+        {"int_{0}^{1}t dt", "\\h\\^2", "int_{0}^{21}t dt"}, {"int_{0}^{1}t dt", "\\h\\v2", "int_{20}^{1}t dt"}, {"int_{0}^{1}", "\\v2", "int_{02}^{1}"}, {"int_{0}^{1}", "\\^2", "int_{0}^{12}"},
+        {"int_{1/2}", "\\v\\^3", "int_{13/2}"}, {"int_{1/2}", "\\v\\^\\^3", "int_{1/2}^{3}"}, {"prod^{5}n", "\\h\\vn", "prod_{n}^{5}n"}, {"2int_{0}t", "\\h\\>\\^1", "2int_{0}^{1}t"}, {"x_{1}", "\\v\\^2", "x_{1}2"},
         // Up and Down
         {"x^{2}", "\\^3", "x^{23}"}, {"x^{2}", "\\<\\<\\<\\^3", "x^{32}"}, {"x^{23}", "\\<\\<\\va", "xa^{23}"},
-        {"x_{1}^{2}", "\\v3", "x_{13}^{2}"}, {"x_{1}^{2}", "\\v\\^3", "x_{1}^{23}"}, {"x_{1}^{2}", "\\v\\>3", "x_{1}^{32}"},
+        {"x_{1}^{2}", "\\v3", "x_{13}^{2}"}, {"x_{1}^{2}", "\\v\\^3", "x_{1}^{23}"}, {"x_{1}^{2}", "\\v\\>3", "x_{1}^{2}3"}, {"x_1^2", "\\v\\>3", "x_1^{2}3"}, {"x_{1}^{2}", "\\<\\<\\<y", "xy_{1}^{2}"}, {"x_{1}^{2}", "\\h\\>\\>2", "x_{21}^{2}"},
+        {"int_{0}^{1}t", "\\h\\>\\>\\>\\>2", "int_{0}^{1}2t"}, {"int_{1/2}^{1}t", "\\h\\v\\>\\>\\>2", "int_{1/2}^{1}2t"},
         {"x_1^2", "\\v3", "x_13^2"}, {"x_1^2", "\\va+", "x_1a^2+"}, {"x_1+1", "\\<\\<\\v2", "x_12+1"},
         {"(1)/(2)", "\\^3", "(13)/(2)"}, {"(1)/(2)", "\\v3", "(1)/(23)"}, {"1/2", "\\^", "1/2"},
         {"sum_{n=1}^{5}", "\\v2", "sum_{n=12}^{5}"},
@@ -909,7 +951,7 @@ static void testFormulaEditing() {
         // Brackets come in pairs. Typing the other one, or something after it, puts it in place.
         {"", "f(x", "f(x)"}, {"", "f(x)+1", "f(x)+1"}, {"", "f(x\\>+1", "f(x)+1"}, {"", "[1,(2,3", "[1,(2,3)]"}, {"", "[1,(2,3)]", "[1,(2,3)]"},
         {"", "((x+1)(x-1))/2", "((x+1)(x-1))/2"}, {"", "|x|+1", "|x|+1"}, {"", "|f(x)|", "|f(x)|"}, {"", "y=x{x>0}+1", "y=x{x>0}+1"},
-        {"", "{x<0:(x),2}", "{x<0:(x),2}"}, {"", "x^(2)3", "x^{(2)3}"}, {"", "(x^2|", "(x^{2||})"}, {"", "1/(x+1)+2", "1/(x+1)+2"},
+        {"", "{x<0:(x),2}", "{x<0:(x),2}"}, {"", "x^(2)3", "x^{(2)3}"}, {"", "(x^2|", "(x^{2||})"}, {"", "1/(x+1)+2", "1/((x+1)+2)"},
         {"", "\"(x", "\"(x"}, {"", "((((", "(((())))"}, {"", "()", "()"}, {"", "(x\\>)+1", "(x)+1"},
         // They take in what follows, up to the end of what they're in.
         {"x+1", "\\<\\<\\<(", "(x+1)"}, {"x+1", "\\<\\<\\<(\\>)", "(x)+1"}, {"x+1", "\\<\\<\\<(\\>)y", "(x)y+1"},
@@ -942,7 +984,25 @@ static void testFormulaEditing() {
         {"1/2", "\\hsin", "sin(1/2)"}, {"1/2", "\\hsinh(3", "sinh(3*1/2)"}, {"1/2", "\\hsqrt3", "sqrt(3)*1/2"}, {"1/2", "\\hf(", "f(1/2)"}, {"1/2", "\\hx^2", "x^{2}*1/2"},
         {"n/2", "\\hsum_n=1\\>^5\\>3", "sum_{n=1}^{5}3*n/2"}, {"1/2", "\\hd/dx", "d/dx1/2"}, {"1/2", "\\h3/4", "3/4*1/2"},
         // Typed out as text, they still mean the same.
-        {"", "1/2x", "1/2x"}, {"", "1/(x+1)y", "1/(x+1)y"}, {"", "1/2 x", "1/2 x"}, {"", "(x+1)/(x-1)+2", "(x+1)/(x-1)+2"},
+        {"", "1/2x", "1/2x"}, {"", "1/(x+1)y", "1/(x+1)y"}, {"", "1/2 x", "1/2 x"}, {"", "(x+1)/(x-1)\\>+2", "(x+1)/(x-1)+2"},
+        // + - * and / stay in the part of a fraction that the caret is in.
+        {"", "1/2+3", "1/(2+3)"}, {"", "1/2-3*x", "1/(2-3*x)"}, {"", "1/2*3\\>+4", "1/(2*3)+4"}, {"", "(x+1)/(x-1)+2", "(x+1)/((x-1)+2)"},
+        {"(1)/(2)", "\\^+3", "(1+3)/(2)"}, {"1/2", "\\<+3", "(1+3)/2"}, {"1/2", "\\h\\>-", "(-1)/2"}, {"1/2", "\\h\\>x*", "(x*1)/2"}, {"23/4", "\\h\\>\\>+", "(2+3)/4"}, {"1/2", "\\h-", "-1/2"},
+        {"", "1/-2", "1/-2"}, {"", "1/-2+3", "1/(-2+3)"}, {"1/2", "\\h\\vx-", "1/(x-2)"}, {"", "1/x^2+3", "1/(x^{2}+3)"}, {"1/x^2", "\\v\\^\\>+3", "1/(x^2+3)"},
+        {"", "x^1/2+3", "x^{1/(2+3)}"}, {"", "x^1/2\\>\\>+3", "x^{1/2}+3"}, {"", "sqrt1/2+3", "sqrt(1/(2+3))"}, {"", "1/sqrtx\\>+2", "1/(sqrt(x)+2)"}, {"", "1/2(x+1)-3", "1/(2(x+1)-3)"},
+        // A fraction in a part of another one takes what's to the left, up to an operator.
+        {"", "1/2/3", "1/(2/3)"}, {"", "1/2+3/4", "1/(2+3/4)"}, {"", "1/2+3x/4+5", "1/(2+3x/(4+5))"}, {"1/2", "\\</3", "(1/3)/2"}, {"", "a+b/2\\^/3", "a+(b/3)/2"},
+        {"(a+b)/2", "\\</3", "(a+b/3)/2"}, {"(1/3)/2", "\\h\\>\\>\\>\\>/4", "(1/3/4)/2"}, {"", "1/2/3\\>/4", "1/(2/3/4)"}, {"", "1/2/3\\>\\>/4", "1/(2/3)/4"}, {"", "1/2\\>/3+4", "1/2/(3+4)"},
+        // What's to the right stays there.
+        {"1/23", "\\h\\v\\>/5", "1/(2/5*3)"}, {"ab/2", "\\h\\>\\>/5", "(a/5*b)/2"}, {"(a+b)/2", "\\h\\>\\>/5", "(a/5+b)/2"}, {"(a*1/2)/3", "\\h\\>\\>/5", "(a/5*1/2)/3"},
+        // Without anything to the left, its top is next.
+        {"", "1//2", "1/(2/)"}, {"", "/1\\v2", "1/2"}, {"", "y=/1\\v2", "y=1/2"}, {"", "2+/x+1\\v3", "2+(x+1)/3"}, {"", "(/1\\v2)", "(1/2)"}, {"", "x^/1\\v2", "x^{1/2}"}, {"", "1/2+/3\\v4", "1/(2+3/4)"}, {"b/2", "\\h\\>/5", "(5/*b)/2"}, {"1/2", "\\h/5\\v6", "5/6*1/2"}, {"(1/2)^2", "\\h\\>/5", "(5/*1/2)^2"},
+        // What can't be in a fraction still leaves it, and brackets close around it.
+        {"", "y=1/x+2=3", "y=1/(x+2)=3"}, {"", "(1/x+2,3)", "(1/(x+2),3)"}, {"", "(1/x+2)+3", "(1/(x+2))+3"}, {"", "[1/x+2,1/2/3]", "[1/(x+2),1/(2/3)]"}, {"", "|1/x+2|+3", "|1/(x+2)|+3"},
+        {"", "{x>0:1/x+2,3}", "{x>0:1/(x+2),3}"}, {"", "y=1/x+2{x>0}", "y=1/(x+2){x>0}"}, {"", "x^{1/x+2}+3", "x^{1/(x+2)}+3"}, {"", "sqrt1/x+2)+3", "sqrt(1/(x+2))+3"}, {"", "x^1/x+2=3", "x^{1/(x+2)}=3"},
+        {"", "1/(a,2)", "1/(a,2)"}, {"", "f(1/(x+1))+2", "f(1/(x+1))+2"}, {"", "1/2+(x+3)+4", "1/(2+(x+3)+4)"},
+        // Erasing what was typed
+        {"", "1/2+\\b\\b", "1/"}, {"1/2", "\\<+\\b\\b", "/2"}, {"", "1/2+\\b\\b\\b", "1"}, {"", "1/2+\\b\\b3", "1/3"},
         // Erasing beside a fraction goes into it.
         {"1/2", "\\b3", "1/23"}, {"1/2", "\\h\\d3", "31/2"}, {"y=1/2", "\\<\\<\\b\\b", "y*1/2"}, {"1/2+3", "\\b\\b*4", "1/2*4"},
         // Without what was in between, things still stay outside.
@@ -988,7 +1048,39 @@ static void testFormulaEditing() {
         }
     }
 
+    // Wherever the caret is in a fraction, arithmetic stays there, and / goes one deeper.
+    for (const char* s : {"1/2", "(x+1)/(x-1)+3", "1/2/3", "(a)/b/c", "1/(2/3)", "x^{1/2}/y^2", "1/x^2", "sqrt(1/2)/(1+1/(1+x))", "1/", "/2", "y=[1/2,3/4]",
+                          "(1/2)^2", "a/-b", "(1/(a+b/c),x/y)", "|a/b|/c", "sin(x/2)/3", "2x/(3y)", "x_1/x_2^2", "{x>0:1/x,(a+b)/2}"}) {
+        const Formula f = structureOf(s);
+        const Caret last = outermost(f, int(f.stops.size()) - 1);
+        // Which parts a w is in after typing that: b for the bottom and t for the top, from the inside out
+        auto placeOf = [&](Caret caret, std::string_view keys) {
+            std::string text = s, parts;
+            Ghosts ghosts;
+            for (const char& c : keys) typeCharacter(text, caret, ghosts, {&c, 1});
+            const int at = int(text.find('w'));
+            for (const auto& p : structureOf(text).fractions)
+                if (p.start <= at && at < p.end) parts += at >= p.bottomBegin ? 'b' : 't';
+            return parts;
+        };
+        Caret caret = inFront(f, 0);
+        for (int moves = 0; moves < 60; ++moves) {
+            const std::string before = placeOf(caret, "w");
+            for (const char* keys : {"+w", "-w", "*w"}) {
+                const std::string place = placeOf(caret, keys);
+                CHECK(before.empty() || place == before, "'%s' at %d, %d in '%s' ends up in '%s', not '%s'", keys, caret.position, caret.outside, s, place.c_str(), before.c_str());
+            }
+            const std::string place = placeOf(caret, "/w");
+            CHECK(before.empty() || place == "b" + before || place == "t" + before, "/ at %d, %d in '%s' ends up in '%s', not in '%s'", caret.position, caret.outside, s, place.c_str(), before.c_str());
+            if (caret.position == last.position && caret.outside == last.outside) break;
+            caret = moveSideways(f, caret, 1);
+        }
+    }
+
+    for (const char* s : {"x^{2}^{3}", "x^{2}_{1}", "x_{1}_{2}", "x_1_2", "x_{1}^{2}_{3}", "sin^{2}^{3}(x)", "int^{1}_{0} t dt", "int_{0}^{1}^{2} t dt", "(x^{2}^{3})", "^2", "2_1"})
+        CHECK(!one(s).error.empty() && one(s).error.find("Unexpected") == std::string::npos && one(s).error.find("Missing") == std::string::npos, "the error of '%s': %s", s, one(s).error.c_str());
     CHECK(one("x^{}").error == "Expression is incomplete" && one("x^{2+}").error == "Expression is incomplete", "unfinished powers");
+    CHECK(one("/").error == "Expression is incomplete" && one("y=(/2)+1").error == "Expression is incomplete", "unfinished fractions");
     Formula f = structureOf("x^{2}+a_{12}^{3}");
     CHECK(wholeScripts(f, 4, 6) == std::pair(1, 6) && wholeScripts(f, 3, 4) == std::pair(3, 4), "selecting whole scripts");
     CHECK(wholeScripts(f, 0, 5) == std::pair(0, 5) && wholeScripts(f, 10, 14) == std::pair(7, 16), "selecting whole scripts");
@@ -1014,6 +1106,25 @@ static void testFormulaEditing() {
     };
     CHECK(wrapped("x+1", 0, 3, "(") == "(x+1) 1" && wrapped("x+1", 0, 3, ")") == "(x+1) 5" && wrapped("x+1", 2, 3, "|") == "x+|1| 3" &&
           wrapped("|x|+1", 0, 5, "|") == "|(|x|+1)| 2" && wrapped("x+1", 0, 3, "2").empty() && wrapped("\"x", 0, 2, "(").empty(), "putting brackets around a selection");
+    // The range is what's between the brackets < and >. A 7 is typed afterwards.
+    for (const auto& [selected, expected] : std::initializer_list<std::pair<std::string, const char*>>{
+             {"<x>", "x/7"}, {"<x+1>", "(x+1)/7"}, {"<-x>", "(-x)/7"}, {"<2x>", "2x/7"}, {"<(x+1)>", "(x+1)/7"}, {"<1/2>", "1/2/7"}, {"y=<x+1>", "y=(x+1)/7"},
+             {"<x>+1", "x/7+1"}, {"1+<x>", "1+x/7"}, {"a<b>", "a*b/7"}, {"<a>b", "a/7*b"}, {"a<b+c>d", "a*(b+c)/7*d"}, {"2<3>4", "2*3/7*4"}, {"<1/2+x>", "(1/2+x)/7"},
+             {"<x>^2", "(x/7)^2"}, {"<x^2>", "x^2/7"}, {"x^<2>", "x^{2/7}"}, {"x^{<2>}", "x^{2/7}"}, {"x^{2n+<1>}", "x^{2n+1/7}"}, {"<x>_1", "x_1/7"}, {"sqrt(<x>)+1", "sqrt(x/7)+1"},
+             {"1/<2>", "1/(2/7)"}, {"<1>/2", "(1/7)/2"}, {"1/(<x+1>)", "1/((x+1)/7)"}, {"1/(<x>+1)", "1/(x/7+1)"}, {"<1/2>/3", "(1/2/7)/3"}, {"1/x^<2>", "1/x^{2/7}"}, {"1/<2+3>", "(1/2+3)/7"},
+             {"sin(<x>)", "sin(x/7)"}, {"sin <x>", "sin (x/7)"}, {"<sin(x)>", "sin(x)/7"}, {"sum_{n=1}^{5}<n>", "sum_{n=1}^{5}(n/7)"}, {"(<1>,2)", "(1/7,2)"}, {"[1,<a+b>]", "[1,(a+b)/7]"},
+             {"|<x>|", "|x/7|"}, {"<x >+1", "x/7 +1"}, {"<d/dx x^2>", "(d/dx x^2)/7"}, {"y=<x>{x>0}", "y=x/7{x>0}"}}) {
+        std::string s = selected;
+        const int from = int(s.find('<'));
+        s.erase(std::size_t(from), 1);
+        const int to = int(s.find('>'));
+        s.erase(std::size_t(to), 1);
+        Caret at{to};
+        Ghosts none;
+        CHECK(divideRange(s, at, none, from, to), "dividing in '%s'", selected.c_str());
+        typeCharacter(s, at, none, "7");
+        CHECK(s == expected, "dividing what's selected in '%s' gives '%s' instead of '%s'", selected.c_str(), s.c_str(), expected);
+    }
     text.clear(), caret = {}, ghosts.clear();
     for (const char* c : {"2", "(", "x"}) typeCharacter(text, caret, ghosts, c);
     CHECK(text == "2(x)" && caret.position == 3 && ghosts == Ghosts{3}, "the added bracket is a ghost");
@@ -1029,11 +1140,15 @@ static void testFormulaEditing() {
         std::string s = round % 3 == 0 ? "" : round % 3 == 1 ? "x_1^2/a^b^c+int_0^1 t^2 dt" : "(x^{2n})/(y_{1}^{3})", keys;
         for (int i = 0; i < 40; ++i) {
             random = random * 1103515245 + 12345;
-            constexpr std::string_view kKeys[] = {"\\<", "\\>", "\\^", "\\v", "\\b", "\\d", "^", "_", "^", "_", "x", "2", "+", "(", ")", "/", " ", "sum", "|", ",", "sqrt", "cbrt", "root", "[", "]"};
+            constexpr std::string_view kKeys[] = {"\\<", "\\>", "\\^", "\\v", "\\b", "\\d", "^", "_", "^", "_", "x", "2", "+", "(", ")", "/", " ", "sum", "|", ",", "sqrt", "cbrt", "root", "[", "]", "*", "-", "=", "/"};
             keys += kKeys[(random >> 16) % std::size(kKeys)];
         }
         s = typed(keys, s);
         CHECK(std::count(s.begin(), s.end(), '{') == std::count(s.begin(), s.end(), '}'), "'%s' gives '%s'", keys.c_str(), s.c_str());
+        const Formula made = structureOf(s);
+        for (const auto& a : made.scripts)
+            for (const auto& b : made.scripts)
+                CHECK(a.inRadical() || b.inRadical() || a.close != b.mark || (s[std::size_t(a.mark)] == '_' && s[std::size_t(b.mark)] == '^'), "'%s' gives an extra script: '%s'", keys.c_str(), s.c_str());
         CHECK(std::count(s.begin(), s.end(), '(') == std::count(s.begin(), s.end(), ')'), "'%s' gives '%s'", keys.c_str(), s.c_str());
         CHECK(std::count(s.begin(), s.end(), '[') == std::count(s.begin(), s.end(), ']'), "'%s' gives '%s'", keys.c_str(), s.c_str());
     }
@@ -1716,7 +1831,8 @@ static void testParallel() {
     plotter.waitForPlots(std::chrono::seconds(20));
     CHECK(plotter.idle() && plotter.result(1), "waiting for a plot");
 
-    std::atomic<bool> stop = true;
+    Stop stop;
+    stop.now();
     std::atomic<int> count = 0;
     {
         const Stoppable stoppable(stop);
@@ -1781,6 +1897,50 @@ static void testDrafts() {
     plotter.waitForPlots(std::chrono::seconds(20));
     plotter.remove(1); // while it may be getting the rest of the detail
     CHECK(wait() && !plotter.result(1), "removing a draft");
+}
+
+// What's not needed anymore doesn't hold up what is.
+static void testStopping() {
+    using Clock = std::chrono::steady_clock;
+    const View v{0, 0, 0.02, 0.02, 700, 500};
+    std::atomic<int> results = 0;
+    Plotter plotter([&] { ++results; });
+    auto wait = [&] {
+        const auto start = Clock::now();
+        while (!plotter.idle() && Clock::now() - start < std::chrono::seconds(20))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return Clock::now() - start;
+    };
+    auto sum = [](int terms) { return one("sum_{n=1}^{" + std::to_string(terms) + "}sin(n x y)=1").curve; };
+    plotter.request(1, sum(1000000), v); // takes a minute
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    plotter.request(1, one("x^2").curve, v);
+    CHECK(wait() < std::chrono::seconds(5) && sameBits(*plotter.result(1), plot(*one("x^2").curve, v)), "the next one waits");
+    plotter.request(1, sum(1000000), v);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    plotter.remove(1); // or the end of this function would wait for it
+
+    // Nothing incomplete is shown or remembered.
+    const auto slow = sum(3000);
+    for (int i = 0; i < 4; ++i) {
+        plotter.request(2, slow, v);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5 + 10 * i));
+        plotter.request(2, one("x+" + std::to_string(i)).curve, v);
+        if (i % 2) wait();
+    }
+    plotter.request(2, slow, v);
+    wait();
+    CHECK(plotter.result(2) && sameBits(*plotter.result(2), plot(*slow, v)), "a plot has gaps after stopping");
+
+    // While something moves, older ones are still shown.
+    results = 0;
+    const auto start = Clock::now();
+    for (int i = 0; results < 2 && Clock::now() - start < std::chrono::seconds(20); ++i) {
+        plotter.request(3, one("sum_{n=1}^{300}sin(n x y)=1+" + std::to_string(i) + "/10000").curve, v);
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+    }
+    CHECK(results >= 2, "nothing is shown until it stops moving");
+    plotter.remove(3);
 }
 
 static void testPlotCache() {
@@ -2148,6 +2308,10 @@ static void testDocuments() {
     CHECK(back->rows[2].slider.max == 2 * std::numbers::pi && back->rows[2].slider.custom, "saved slider");
     CHECK(back->rows[2].slider.playback == Playback::Once && back->rows[2].slider.speed == 0.25f, "saved playback");
     CHECK(text.find("slider-playback once\n") != std::string::npos && text.find("slider-speed 0.25\n") != std::string::npos, "playback in the file");
+    d.isFileView = true;
+    CHECK(!back->isFileView && readDocument(writeDocument(d), error)->isFileView, "whether the view is the file's");
+    d.file.clear();
+    CHECK(writeDocument(d).find("file") == std::string::npos, "only the session says so");
     Document plain;
     plain.rows.emplace_back();
     CHECK(writeDocument(plain).find("slider") == std::string::npos, "normal playback isn't written");
@@ -2557,6 +2721,252 @@ static void testCatalog() {
     const std::set<std::string> others{"asin", "acos", "atan", "asinh", "acosh", "atanh", "acsc", "asec", "acot", "sgn", "mcm", "mcd"};
     for (const std::string& name : functionNames())
         CHECK(names.count(name) || others.count(name), "%s isn't in the menu", name.c_str());
+}
+
+// ---------------------------------------------------------------- constructions
+
+// The last line, after some points
+static Analysis constructed(const std::vector<std::string>& lines, bool degrees = false, bool space = false) {
+    std::vector<Input> in;
+    for (const char* s : {"A=(0,0)", "B=(4,0)", "C=(4,3)", "U=(1,0,0)", "V=(0,2,0)", "W=(0,0,2)"})
+        if (space || std::strlen(s) < 8) in.emplace_back().text = s;
+    for (const std::string& line : lines) in.emplace_back().text = line;
+    return analyze(in, degrees, true, 0, false, space).back();
+}
+
+static void testConstructions() {
+    const double pi = std::numbers::pi, inf = std::numeric_limits<double>::infinity();
+    auto value = [](const std::vector<std::string>& lines, double expected, bool degrees = false, bool space = false) {
+        const Analysis a = constructed(lines, degrees, space);
+        const double v = a.values.size() == 1 ? a.values[0] : std::numeric_limits<double>::quiet_NaN();
+        CHECK(near(v, expected) || (std::isnan(v) && std::isnan(expected) && a.error.empty()), "%s = %.15g, expected %.15g %s",
+              lines.back().c_str(), v, expected, a.error.c_str());
+    };
+    auto point = [](const std::vector<std::string>& lines, std::array<double, 3> expected, bool space = false) {
+        const Analysis a = constructed(lines, false, space);
+        CHECK(a.points.size() == 1, "%s: %s", lines.back().c_str(), a.error.c_str());
+        if (a.points.size() != 1) return;
+        const Point& p = a.points[0];
+        const double got[] = {p.x.value, p.y.value, p.z.value};
+        for (std::size_t i = 0; i < 3; ++i)
+            CHECK(std::fabs(got[i] - expected[i]) < 1e-9 || (std::isnan(got[i]) && std::isnan(expected[i])),
+                  "%s is (%g, %g, %g)", lines.back().c_str(), got[0], got[1], got[2]);
+    };
+    auto wrong = [](const std::string& line, bool space = false) {
+        const Analysis a = constructed({line}, false, space);
+        CHECK(a.kind == Kind::Error && !a.error.empty(), "%s should be an error", line.c_str());
+    };
+
+    // The triangle with sides 3, 4 and 5
+    const std::string t = "T=polygon(A,B,C)";
+    value({t, "area(T)"}, 6);
+    value({t, "T.area"}, 6);
+    value({"area(polygon(C,B,A))"}, 6);
+    value({t, "perimeter(T)"}, 12);
+    value({t, "length(segment(A,C))"}, 5);
+    value({t, "total([length(s) for s=segments(T)])"}, 12);
+    value({t, "length(segments(T))"}, 3); // of a list
+    value({t, "total(angles(T))"}, pi);
+    value({t, "total(angles(T))"}, 180, true);
+    value({t, "angles(T)[1]"}, std::atan(0.75));
+    value({t, "total(directedangles(T))"}, -pi);
+    value({"total(directedangles(polygon(C,B,A)))"}, pi);
+    value({"total(angles(polygon((0,0),(4,0),(1,1),(0,4))))"}, 2 * pi);
+    value({"max(angles(polygon((0,0),(4,0),(1,1),(0,4))))"}, 2 * pi - std::acos(-0.6)); // the one that points inward
+    value({"angle(C,A,B)"}, std::atan(0.75));
+    value({"directedangle(C,A,B)"}, -std::atan(0.75));
+    value({"directedangle(B,A,(-1,0))"}, pi);
+    value({"angle(A,A,B)"}, kNaN);
+    value({"coterminal(directedangle(B,A,(0,1)))"}, -1.5 * pi);
+    value({"coterminal(angle(B,A,(0,1)))"}, 1.5 * pi);
+    value({"coterminal(coterminal(directedangle(B,A,C)))"}, std::atan(0.75));
+    value({"supplement(angle(B,A,C))"}, 180 - std::atan(0.75) * 180 / pi, true);
+    value({"supplement(directedangle(C,A,B))"}, std::atan(0.75) - pi);
+    value({"a=angle(B,A,(0,1))", "sin(a/3)"}, 0.5);
+    value({"a=angle(B,A,(0,1))", "sin(a/3)"}, 0.5, true);
+    value({"a=angle(B,A,(0,1))", "{a>1:2a,0}"}, pi);
+    value({"sin(30°)"}, 0.5);
+    value({"sin(30°)"}, 0.5, true);
+    value({"2*90°"}, pi);
+    value({"radius(circle(A,C))"}, 5);
+    value({"circle(A,C).area"}, 25 * pi);
+    value({"perimeter(circle(A,2))"}, 4 * pi);
+    value({"length(arc((1,0),(0,1),(-1,0)))"}, pi);
+    value({"length(arc((1,0),(0,1),(0,-1)))"}, 1.5 * pi);
+    value({"length(arc((1,0),(0,-1),(-1,0)))"}, pi);
+    value({"radius(arc(A,B,C))"}, 2.5);
+    value({"radius(arc(A,B,(8,0)))"}, kNaN);
+
+    point({"center(arc(A,B,C))"}, {2, 1.5});
+    point({"midpoint(segment(A,C))"}, {2, 1.5});
+    point({"v=vector(C,B)", "v.start"}, {4, 3});
+    point({"v=vector(C,B)", "v.end"}, {4, 0});
+    point({"end(arc(A,B,C))"}, {4, 3});
+    point({"vertices(polygon(A,B,C))[3]"}, {4, 3});
+    point({"intersection(line(A,C),line(B,(0,3)))"}, {2, 1.5});
+    point({"intersection(segment(A,(1,1)),segment((4,0),(3,1)))"}, {2, 2});
+    point({"strictintersection(segment(A,(1,1)),segment((4,0),(3,1)))"}, {kNaN, kNaN});
+    point({"strictintersection(ray(A,(1,1)),ray((4,0),(3,1)))"}, {2, 2});
+    point({"intersection(line(A,B),line(C,(0,3)))"}, {kNaN, kNaN});
+    point({"intersection(line(A,B),circle(A,2))"}, {-2, 0});
+    point({"intersection(circle(A,2),line(A,B))"}, {2, 0});
+    point({"intersection(line(A,B),circle(A,2),2)"}, {2, 0});
+    point({"strictintersection(segment(A,B),circle(A,2))"}, {2, 0});
+    point({"strictintersection(segment(A,B),circle(A,2),2)"}, {kNaN, kNaN});
+    point({"intersection(line((-1,2),(1,2)),circle(A,2))"}, {0, 2}); // a tangent
+    point({"intersection(line((-1,3),(1,3)),circle(A,2))"}, {kNaN, kNaN});
+    point({"intersection(circle(A,5),circle((6,0),5))"}, {3, 4});
+    point({"intersection(circle((6,0),5),circle(A,5))"}, {3, -4});
+    point({"intersection(circle(A,1),circle((3,0),2))"}, {1, 0});
+    point({"strictintersection(arc((1,0),(0,1),(-1,0)),line((0,5),(0,-5)))"}, {0, 1});
+    point({"strictintersection(arc((1,0),(0,-1),(-1,0)),line((0,5),(0,-5)))"}, {0, -1});
+    const Analysis both = constructed({"intersection(circle(A,5),circle((6,0),5),[1,2])"});
+    CHECK(both.points.size() == 2 && near(both.points[1].y.value, -4), "both intersections");
+    // The centers of the same triangle
+    point({"intersection(anglebisector(B,A,C),anglebisector(angle(A,B,C)))"}, {3, 1});
+    point({"intersection(perpendicular(segment(A,C),B),line(A,C))"}, {2.56, 1.92});
+    point({"intersection(parallel(segment(A,C),B),line(A,(0,1)))"}, {0, -3});
+
+    point({"glider(segment(A,C),0.5)"}, {2, 1.5});
+    point({"glider(segment(A,C),7)"}, {4, 3});
+    point({"glider(line(A,C),2)"}, {8, 6});
+    point({"glider(ray(A,C),-2)"}, {0, 0});
+    point({"glider(circle(A,2),0.25)"}, {0, 2});
+    point({"glider(arc((1,0),(0,1),(-1,0)),0.5)"}, {0, 1});
+    point({"glider(polygon(A,B,C),0.5)"}, {4, 2});
+    point({"glider(polygon(A,B,C),1.5)"}, {4, 2});
+
+    point({"rotate(B,A,pi/2)"}, {0, 4});
+    point({"rotate(B,C,90°)"}, {7, 3});
+    point({"rotate(B,A,angle(B,A,C))"}, {3.2, 2.4});
+    point({"dilate(C,B,2)"}, {4, 6});
+    point({"translate(C,vector(B,A))"}, {0, 3});
+    point({"translate(C,B,A)"}, {0, 3});
+    point({"reflect(B,line(A,(1,1)))"}, {0, 4});
+    point({"center(rotate(circle(B,1),A,90°))"}, {0, 4});
+    value({"radius(dilate(circle(B,2),A,-3))"}, 6);
+    value({"area(dilate(polygon(A,B,C),B,3))"}, 54);
+    value({"reflect(directedangle(B,A,C),line(A,B))"}, -std::atan(0.75));
+    value({"rotate(directedangle(B,A,C),C,2)"}, std::atan(0.75));
+    // Functions can take and give all of these.
+    point({"T_1(P)=rotate(P,A,90°)", "T_2(P)=dilate(P,A,2)", "T_2(T_1(B))"}, {0, 8});
+    value({"T_1(P)=rotate(P,A,90°)", "T_2(P)=dilate(P,A,2)", "area(T_2(T_1(polygon(A,B,C))))"}, 24);
+    for (const char* line : {"f(P)=area(P)", "f(P,Q)=intersection(P,line(A,Q))", "f(c,P)=c.radius+distance(c.center,P)",
+                             "f(a)=supplement(a)", "f(s)=length(s)+s.start.x", "f(a,b,c)=angle(a,b,c)", "f(P)=glider(P,0.5)",
+                             // Also if several have to be something else than numbers and points
+                             "f(P,Q,R)=intersection(P,line(Q,R))", "f(a,b,c,d)=a.x+b.y+area(c)+c.radius+length(d)",
+                             "f(P,Q)=[k.start.x for k=P]+Q.radius", "f(P,Q)=[k.x for k=P]+Q.x",
+                             "f(P,Q)=(P with Q=1).x+Q.x", "f(n,P)=sum_{n=1}^{3}(n P.x)+n"})
+        CHECK(constructed({line}).kind == Kind::Definition, "%s: %s", line, constructed({line}).error.c_str());
+    for (const char* line : {"f(P,Q)=area(P)+area(Q)+P.x", "f(P,Q,R)=P*angle(Q,x,R)", "f(P)=[P.x for P=[1,2]]", "f(P,Q)=P.x+Q+(1,2)[1]"})
+        CHECK(constructed({line}).kind == Kind::Error, "%s works for some arguments", line);
+
+    // What they look like
+    auto curveOf = [](const std::vector<std::string>& lines, bool space = false) {
+        const Analysis a = constructed(lines, false, space);
+        CHECK(a.curve, "%s: %s", lines.back().c_str(), a.error.c_str());
+        return a.curve ? *a.curve : Curve{};
+    };
+    const Curve line = curveOf({"line((0,1),(2,2))"}), steep = curveOf({"line((1,0),(1,5))"}), ray = curveOf({"ray((0,1),(-2,2))"});
+    CHECK(line.boundaries.size() == 1 && line.boundaries[0].type == Boundary::YofX && near(line.boundaries[0].function(-10, 0), -4), "line");
+    CHECK(steep.boundaries.size() == 1 && steep.boundaries[0].type == Boundary::XofY && near(steep.boundaries[0].function(0, 70), 1), "vertical line");
+    CHECK(near(ray.boundaries[0].function(-10, 0), 6) && std::isnan(ray.boundaries[0].function(1, 0)), "ray");
+    const Curve circle = curveOf({"circle(C,2)"});
+    CHECK(circle.parametric.size() == 1 && near(circle.parametric[0].x(0, 0), 6) && near(circle.parametric[0].y(pi / 2, 0), 5), "circle");
+    CHECK(curveOf({"circle([A,B,C],2)"}).parametric.size() == 3, "list of circles");
+    CHECK(curveOf({"arc(A,B,(8,0))"}).polygons.size() == 1, "three points on a line");
+    CHECK(curveOf({"vector(A,B)"}).polygons.at(0).isArrow, "vector");
+    CHECK(curveOf({"angles(polygon(A,B,C))"}).angles.size() == 3, "marks of angles");
+    CHECK(constructed({"line(A,A)"}).curve->boundaries.empty(), "a line needs two places");
+    // With x in it, an angle or area is an ordinary function.
+    const Analysis f = constructed({"f(x)=angle((x,1),A,B)"}), g = constructed({"y=area(polygon(A,B,(x,x)))"});
+    CHECK(programOf(f) && near((*programOf(f))(1, 0), pi / 4), "function with an angle: %s", f.error.c_str());
+    CHECK(programOf(g) && near((*programOf(g))(3, 0), 6), "function with an area: %s", g.error.c_str());
+    const Analysis slope = constructed({"y=d/dx length(segment((x,0),(0,3)))"});
+    CHECK(programOf(slope) && near((*programOf(slope))(4, 0), 0.8), "derivative of a length: %s", slope.error.c_str());
+    const View v{0, 0, 0.01, 0.01, 1000, 800};
+    for (const char* s : {"angle((1,0),(0,0),(0,1))", "directedangle((1,0),(0,0),(0,1))", "vector((0,0),(1,1))", "circle((0,0),1)", "ray((0,0),(1,1))"}) {
+        const Geometry plotted = plotOf(s, v);
+        CHECK(!plotted.segments.empty() && plotted.ends.back() == plotted.segments.size(), "plot of %s", s);
+    }
+    // As large as before at another zoom
+    for (const double units : {1e-6, 0.01, 1000.0})
+        for (const Segment& s : plotOf("angle((1,0),(0,0),(1,1))", {0, 0, units, units, 1000, 800}).segments)
+            CHECK(std::fabs(std::hypot(s.ax, s.ay) - 24) < 1, "mark at %g: %g", units, std::hypot(s.ax, s.ay));
+
+    // Gliders know how to find the number for where the mouse is.
+    auto glided = [](const std::string& path, double x, double y) {
+        const Analysis a = constructed({"glider(" + path + ",0.3)"});
+        CHECK(a.points.size() == 1 && a.points[0].glide && a.points[0].glide->at.isLiteral(), "%s can be dragged", path.c_str());
+        return a.points.size() == 1 && a.points[0].glide ? a.points[0].glide->closest(x, y, 1) : kNaN;
+    };
+    CHECK(near(glided("segment(A,B)", 1, 5), 0.25) && near(glided("segment(A,B)", 9, 5), 1), "along a segment");
+    CHECK(near(glided("line(A,B)", 40, 5), 10) && near(glided("ray(A,B)", -4, 1), 0), "along a line");
+    CHECK(near(glided("circle(A,1)", 0, -7), 0.75), "along a circle");
+    CHECK(near(glided("arc((1,0),(0,1),(-1,0))", 0, 9), 0.5) && near(glided("arc((1,0),(0,1),(-1,0))", 1, -2), 0), "along an arc");
+    CHECK(near(glided("polygon(A,B,C)", 9, 2), 0.5), "along a polygon");
+    for (const char* path : {"segment(A,C)", "circle(C,2)", "arc(A,B,C)", "polygon(A,B,C)"})
+        for (const double at : {0.1, 0.45, 0.8}) {
+            const Point p = constructed({"glider(" + std::string(path) + "," + formatNumber(at) + ")"}).points.at(0);
+            CHECK(near(p.glide->closest(p.x.value, p.y.value, 1), at), "%s at %g", path, at);
+        }
+    const Analysis slid = constructed({"a=0.5", "P=glider(circle(A,2),a)"});
+    CHECK(slid.points.at(0).glide && slid.points[0].glide->at.variable == "a", "a glider with a slider");
+    CHECK(!constructed({"glider(circle(A,2),0.1+0.2)"}).points.at(0).glide, "a glider that can't be dragged");
+    CHECK(std::isinf(constructed({"glider(line(A,B),1)"}).points.at(0).glide->most) && inf > 0, "endless");
+
+    for (const char* line : {"circle(1,2)", "line(A)", "line(A,2)", "area(A)", "radius(segment(A,B))", "intersection(A,B)",
+                             "intersection(polygon(A,B,C),line(A,B))", "vertices(circle(A,1))", "translate(2,A,B)", "rotate(A,2)",
+                             "circle(A,x)", "sphere(A,1)", "coterminal(2)", "polygon(A,B,C)+1", "start(circle(A,1))",
+                             "intersection(line(A,B),circle(A,x),x)", "reflect(A,B)", "segment(A,B)>2", "line(A,B){x>2}"})
+        wrong(line);
+
+    // In space
+    value({"area(triangle(U,V,W))"}, std::sqrt(6), false, true);
+    value({"total(angles(triangle(U,V,W)))"}, pi, false, true);
+    value({"angle(U,(0,0,0),W)"}, pi / 2, false, true);
+    value({"radius(arc(U,(0,1,0),(0,0,1)))"}, std::sqrt(2.0 / 3), false, true);
+    value({"length(arc((1,0,0),(0,0,1),(-1,0,0)))"}, pi, false, true);
+    point({"center(arc(U,(0,1,0),(0,0,1)))"}, {1 / 3.0, 1 / 3.0, 1 / 3.0}, true);
+    point({"rotate(U,line((0,0,0),W),90°)"}, {0, 1, 0}, true);
+    point({"rotate(U,line((0,0,0),(1,1,1)),120°)"}, {0, 1, 0}, true);
+    point({"reflect((1,2,3),triangle((0,0,0),U,V))"}, {1, 2, -3}, true);
+    point({"reflect((1,2,3),line((0,0,0),W))"}, {-1, -2, 3}, true);
+    point({"translate(U,V,W)"}, {1, -2, 2}, true);
+    point({"dilate(W,U,3)"}, {-2, 0, 6}, true);
+    point({"glider(segment(U,W),0.5)"}, {0.5, 0, 1}, true);
+    point({"intersection(line(U,W),line((0,0,0),(1,0,2)))"}, {0.5, 0, 1}, true);
+    point({"intersection(line(U,W),line(V,(0,3,0)))"}, {kNaN, kNaN, kNaN}, true);
+    point({"intersection(line((0,0,5),(0,0,4)),sphere((0,0,0),2))"}, {0, 0, 2}, true);
+    point({"intersection(line((1,1,5),(1,1,4)),triangle((0,0,0),U,V))"}, {1, 1, 0}, true);
+    point({"strictintersection(line((1,1,5),(1,1,4)),triangle((0,0,0),U,V))"}, {kNaN, kNaN, kNaN}, true);
+    point({"strictintersection(line((0.2,0.2,5),(0.2,0.2,4)),triangle((0,0,0),U,V))"}, {0.2, 0.2, 0}, true);
+    point({"intersection(perpendicular(line((0,0,0),W),(3,4,1)),line((0,0,0),W))"}, {0, 0, 1}, true);
+    CHECK(curveOf({"line(U,V)"}, true).space.shapes.at(0).type == Shape::Line && curveOf({"ray(U,V)"}, true).space.shapes.size() == 1, "lines in space");
+    CHECK(curveOf({"arc(U,V,W)"}, true).space.curves.size() == 1 && curveOf({"circle(A,2)"}, true).parametric.size() == 1, "round ones in space");
+    CHECK(curveOf({"angles(triangle(U,V,W))"}, true).space.shapes.size() == 3, "angles in space");
+
+    // Each point of a polyhedron makes a triangle with the two before it, and nothing else closes it.
+    const std::string solid = "P=polyhedron(O,U,V,W,O,U)", origin = "O=(0,0,0)";
+    const auto faces = curveOf({origin, solid}, true).space.shapes;
+    const SpacePoint o{0, 0, 0}, u{1, 0, 0}, v2{0, 2, 0}, w{0, 0, 2};
+    const std::vector<std::vector<SpacePoint>> expected{{o, u, v2}, {u, v2, w}, {v2, w, o}, {w, o, u}};
+    CHECK(faces.size() == expected.size(), "a tetrahedron has %zu faces", faces.size());
+    for (std::size_t i = 0; i < std::min(faces.size(), expected.size()); ++i)
+        CHECK(faces[i].type == Shape::Polygon && faces[i].points == expected[i], "face %zu", i);
+    CHECK(curveOf({origin, "[polygon(O,U,V),polygon(U,V,W),polygon(V,W,O),polygon(W,O,U)]"}, true).space.shapes == faces, "like polygons");
+    CHECK(curveOf({origin, "polyhedron([O,U,V,W,O,U])"}, true).space.shapes == faces, "a list of its points");
+    CHECK(curveOf({origin, "polyhedron(O,U,V,W)"}, true).space.shapes.size() == 2, "an open one");
+    CHECK(curveOf({origin, "polyhedron(O,U,V,[W,2W,3W])"}, true).space.shapes.size() == 6, "several at once");
+    CHECK(curveOf({origin, "f(h)=polyhedron(O,U,V,(0,0,h),O,U)", "f(2)"}, true).space.shapes == faces, "in a function");
+    value({origin, solid, "total(P.area)"}, 1 + std::sqrt(6) + 2 + 1, false, true);
+    value({origin, solid, "total(area(dilate(P,U,3)))"}, 9 * (4 + std::sqrt(6)), false, true);
+    value({origin, "length(polyhedron([O,U]))"}, 0, false, true);
+    value({origin, "length(polyhedron([O,U,V][1...0]))"}, 0, false, true);
+    CHECK(constructed({"polyhedron(A,B,C)"}).needsSpace, "a polyhedron needs 3D mode");
+    for (const char* line : {"circle(U,1)", "directedangle(U,V,W)", "rotate(U,V,1)", "segment(A,U)", "polyhedron(U,V)", "polyhedron(U,V,1)",
+                             "polyhedron(A,U,V)", "polyhedron([1,2,3])", "polyhedron(U)"})
+        wrong(line, true);
 }
 
 // ---------------------------------------------------------------- complex numbers
@@ -3078,7 +3488,7 @@ static void testGraphs() {
             same(m["4pi a^3/3"].value, 4 * std::numbers::pi * a * a * a / 3, "a volume");
             same(size(m.spacePoint("[S(k) for k = [0...12]]", 12) - SpacePoint{a * cos(12), a * sin(12), 4}), 0, "the spiral's end");
             CHECK(m["x^2 + y^2 + z^2 < a^2"].curve->space.solids.size() == 1 && m["z = [-3, -a, a]"].curve->space.surfaces.size() == 3 &&
-                      m["sphere((a, 0, 0), a/4)"].curve->space.shapes[0].radius == a / 4, "the shapes");
+                      m["sphere((a, 0, 0), a/4)"].curve->space.shapes[0].size == a / 4, "the shapes");
         }
         {
             const MovedGraph m = graph(); // a knot
@@ -3090,6 +3500,24 @@ static void testGraphs() {
             const auto along = m.shape("vector(K(a), K(a) + 2T(a))").points, across = m.shape("vector(K(a), K(a) + 2F(a))").points;
             same(size(along[1] - along[0]), 2, "the direction's length");
             same(dot(along[1] - along[0], across[1] - across[0]), 0, "the angle between both arrows");
+        }
+        {
+            const MovedGraph m = graph(); // a construction
+            const P a = m.point(m.lines[0]), b{1, 5}, c{6, -2}, o = m.point("O = intersection(b[1], b[2])");
+            const P h = m.point("H = intersection(h(A, B, C), h(B, C, A))"), i = m.point(m.lines[12]), p = m.point("P = glider(c, 0.6)");
+            same(h.first + 2 * o.first, a.first + b.first + c.first, "the line through the centers");
+            same(h.second + 2 * o.second, a.second + b.second + c.second, "the line through the centers");
+            const double ab = apart(a, b), bc = apart(b, c), ca = apart(c, a), all = ab + bc + ca;
+            same(i.first, (bc * a.first + ca * b.first + ab * c.first) / all, "the incenter");
+            same(apart(o, p), apart(o, a), "the glider");
+            const auto& angles = m["angles(T)"].values;
+            same(angles.at(0) + angles.at(1) + angles.at(2), std::numbers::pi, "the sum of the angles");
+            // Seen from anywhere on the circle, a side has the same angle, or what's left from it.
+            same(sin(m["angle(A, P, B)"].values.at(0)), sin(angles[2]), "the angle on the circle");
+            for (const Point& on : m["N = [intersection(n, k) for k = s]"].points)
+                same(apart({on.x.value, on.y.value}, {(o.first + h.first) / 2, (o.second + h.second) / 2}), apart(o, a) / 2,
+                     "the circle through nine points");
+            same(2 * apart(o, {(a.first + b.first) / 2, (a.second + b.second) / 2}), apart(h, c), "the distance to a corner");
         }
         CHECK(next == kGraphs.size(), "graphs without a test");
     }
@@ -3108,10 +3536,11 @@ static bool sameAnalysis(const Analysis& a, const Analysis& b) {
     bool same = a.points.size() == b.points.size() && a.columns.size() == b.columns.size();
     for (std::size_t i = 0; same && i < a.points.size(); ++i)
         same = samePlace(a.points[i].x, b.points[i].x) && samePlace(a.points[i].y, b.points[i].y) &&
-               samePlace(a.points[i].z, b.points[i].z) && a.points[i].column == b.points[i].column;
+               samePlace(a.points[i].z, b.points[i].z) && a.points[i].column == b.points[i].column &&
+               bool(a.points[i].glide) == bool(b.points[i].glide);
     for (std::size_t i = 0; same && i < a.columns.size(); ++i) same = sameNumbers(a.columns[i], b.columns[i]);
     auto texts = [](const Analysis& r) {
-        return std::tie(r.kind, r.error, r.missing, r.needsComplex, r.needsSpace, r.isList, r.isComplex, r.slider, r.name,
+        return std::tie(r.kind, r.error, r.missing, r.needsComplex, r.needsSpace, r.isList, r.isAngle, r.isComplex, r.slider, r.name,
                         r.colors, r.updates, r.hasBins, r.isRandom, r.parameter, r.parameter2, r.isSurface, r.canExtend, r.hasDerivative);
     };
     auto numbers = [](const Analysis& r) {
@@ -3178,6 +3607,16 @@ static void testAnalyzer() {
         }
     }
     CHECK(kept > total / 2, "only %zu of %zu results were kept", kept, total);
+
+    // What a later regression finds isn't known to one before it, even if it was there already.
+    std::vector<Input> lines;
+    for (const char* s : {"b = 2k", "[1, 2, 3] ~ [2, 4, 6]k"}) lines.emplace_back().text = s;
+    check(lines, Graph::Plane, "a regression");
+    lines.insert(lines.begin(), Input{"[1, 2, 3] ~ [2, 4, 6]j + b"});
+    check(lines, Graph::Plane, "a regression before it");
+    lines.insert(lines.begin(), Input{"b + 1"});
+    check(lines, Graph::Plane, "something that needs it");
+    CHECK(near(analyzer.analyze(lines)[0].value, 2), "b + 1 is %g", analyzer.analyze(lines)[0].value);
 }
 
 // Parts of a curve that were there already must not make a difference.
@@ -3208,6 +3647,14 @@ static void testCurveParts() {
     CHECK(most > 100000 && most <= std::size_t(16) << 20, "%zu bytes of curves", most);
     parts.clear();
     CHECK(parts.bytes() == 0, "parts are still there");
+    // What's tiny on the screen has just as few segments, but still goes all the way around.
+    for (const double radius : {0.02, 0.2, 2.0}) {
+        const Geometry g = plot(*one("(" + formatNumber(radius) + "cos(t)," + formatNumber(radius) + "sin(t))").curve, View{0, 0, 0.01, 0.01, 1000, 800});
+        double turned = 0;
+        for (const Segment& s : g.segments) turned += std::atan2(s.ax * s.by - s.ay * s.bx, s.ax * s.bx + s.ay * s.by);
+        CHECK(near(turned, 1) || std::fabs(turned - 1) < 1e-3, "%g radians of a circle with radius %g", turned, radius);
+        CHECK(double(g.segments.size()) < 900 * radius + 30, "%zu segments for a circle with radius %g", g.segments.size(), radius);
+    }
     // Ranges far away, very short ones, and ends that are a jump or undefined
     for (const auto& [text, from, to, x, y] : {std::tuple("(t-10^7,1)", "10^7", "10^7+2", 2., 1.), std::tuple("(cos(t),sin(t))", "0", "10^-6", std::cos(1e-6), std::sin(1e-6)),
                                                std::tuple("(floor(t),t)", "-1.5", "2", 2., 2.), std::tuple("(t,sqrt(1-t^2))", "-1", "1", 1., 0.),
@@ -3739,7 +4186,7 @@ static void testSpace() {
         CHECK(with(s).kind == Kind::Error && !with(s).error.empty(), "%s should be an error", s);
 
     // In 2D, these say what would help.
-    for (const char* s : {"z=x^2", "x^2+y^2+z^2=9", "(1,2,3)", "sphere((0,0),1)", "vector((0,0),(1,1))"}) {
+    for (const char* s : {"z=x^2", "x^2+y^2+z^2=9", "(1,2,3)", "sphere((0,0),1)", "area(sphere((0,0),1))"}) {
         const Analysis a = analyze(std::vector<std::string>{s})[0];
         CHECK(a.kind == Kind::Error && a.needsSpace, "%s doesn't mention 3D mode", s);
     }
@@ -3775,7 +4222,7 @@ static void testSpace() {
     // Looking at it: from places to the screen and back
     SpaceView look;
     look.rotate(40, -30);
-    for (const bool perspective : {false, true}) {
+    for (const int perspective : {0, kUsualPerspective, 100}) {
         const Projection p(look, perspective, 340, 0, 940, 800);
         const auto middle = p.toScreen({0, 0, 0});
         CHECK(near(middle.x, 810) && near(middle.y, 400), "the center is in the middle");
@@ -3793,11 +4240,32 @@ static void testSpace() {
               std::fabs((1 - clip[1] / clip[3]) / 2 * 800 - shown.y) < 0.01 && std::fabs(clip[2] / clip[3]) < 1,
               "OpenGL sees it somewhere else");
     }
+    // What's closer is larger, except without perspective, and all of the cube fits.
+    for (const int perspective : {0, 1, kUsualPerspective, 70, 100}) {
+        double most = 0;
+        for (int i = 0; i < 400; ++i) {
+            SpaceView from;
+            from.turn = i * 7, from.tilt = i % 181 - 90;
+            const Projection p(from, perspective, 0, 0, 800, 800);
+            for (int corner = 0; corner < 8; ++corner) {
+                const auto at = p.toScreen({corner & 1 ? 400. : -400., corner & 2 ? 400. : -400., corner & 4 ? 400. : -400.});
+                CHECK(at.visible, "a corner can't be seen");
+                most = std::max({most, std::fabs(at.x - 400), std::fabs(at.y - 400)});
+            }
+        }
+        CHECK(most < 404, "at %d%%, the cube goes %g pixels from the center", perspective, most);
+        SpaceView front;
+        front.turn = front.tilt = 0; // from the x axis
+        const Projection p(front, perspective, 0, 0, 800, 800);
+        const double close = p.toScreen({400, 100, 0}).x - 400, far = p.toScreen({-400, 100, 0}).x - 400;
+        CHECK(near(close / far, (1280. / perspective * 100 + 400) / (1280. / perspective * 100 - 400)) ||
+                  (perspective == 0 && near(close, far)), "%d%% makes it %g times larger", perspective, close / far);
+    }
     for (int i = 0; i < 50; ++i) look.rotate(0, 100);
     CHECK(look.tilt == 90, "it doesn't turn over");
 
     // What the mouse is on: the side of a sphere that faces the viewer
-    const Projection p(SpaceView{}, true, 0, 0, 800, 800);
+    const Projection p(SpaceView{}, kUsualPerspective, 0, 0, 800, 800);
     const Analysis ball = spaceOne({"x^2+y^2+z^2=9"});
     const auto hit = trace(plot(*ball.curve, SpaceView{}.view).mesh, p, 400, 400, 8);
     double off = 0;
@@ -3811,7 +4279,7 @@ static void testSpace() {
     // Files and undo
     Document d;
     d.settings.space = true;
-    d.settings.showBox = d.settings.perspective = false;
+    d.settings.showBox = false, d.settings.perspective = 75;
     d.settings.z.label = "height", d.settings.z.step = "pi";
     d.spaceView = look;
     d.spaceView->view.cz = 2.5, d.spaceView->view.unitsZ = 0.1;
@@ -3821,6 +4289,10 @@ static void testSpace() {
     const auto back = readDocument(writeDocument(d), error);
     CHECK(back && back->settings == d.settings && back->spaceView == d.spaceView && back->rows[0].input == d.rows[0].input,
           "3D settings in a file:\n%s", writeDocument(d).c_str());
+    for (const auto& [line, percent] : {std::pair("", 40), {"no-perspective", 0}, {"perspective 0", 0}, {"perspective 300", 100}, {"perspective x", 40}}) {
+        const auto read = readDocument("desmic 1\n3d\n" + std::string(line) + "\n", error);
+        CHECK(read && read->settings.perspective == percent, "%s in a file", line);
+    }
     History h;
     History::State state;
     h.reset(state);
@@ -3890,12 +4362,14 @@ static void testEverything() {
     testActions();
     testFolders();
     testCatalog();
+    testConstructions();
     testComplex();
     testPacking();
     testTracing();
     testBands();
     testParallel();
     testDrafts();
+    testStopping();
     testGraphs();
     testAnalyzer();
     testCurveParts();

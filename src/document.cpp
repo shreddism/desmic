@@ -238,7 +238,10 @@ void Slider::advance(double seconds) {
 std::string writeDocument(const Document& d) {
     Writer w;
     w.put("", "desmic", std::to_string(kVersion));
-    if (!d.file.empty()) w.put("", "file", escape(d.file));
+    if (!d.file.empty()) {
+        w.put("", "file", escape(d.file));
+        if (d.isFileView) w.put("", "file-view");
+    }
     if (d.view)
         w.put("", "view", number(d.view->cx) + " " + number(d.view->cy) + " " +
                               number(d.view->unitsX) + " " + number(d.view->unitsY));
@@ -252,7 +255,8 @@ std::string writeDocument(const Document& d) {
     }
     if (d.settings.space) w.put("", "3d");
     if (!d.settings.showBox) w.put("", "hide-box");
-    if (!d.settings.perspective) w.put("", "no-perspective");
+    if (d.settings.perspective != kUsualPerspective)
+        w.put("", "perspective", std::to_string(d.settings.perspective));
     if (!d.settings.showGrid) w.put("", "hide-grid");
     if (!d.settings.showMinorGrid) w.put("", "hide-minor-grid");
     if (d.settings.polarGrid) w.put("", "polar-grid");
@@ -312,6 +316,8 @@ std::optional<Document> readDocument(std::string_view text, std::string& error) 
             readRowSetting(d.rows.back(), key, value);
         } else if (key == "file") {
             d.file = unescape(value);
+        } else if (key == "file-view") {
+            d.isFileView = true;
         } else if (key == "view") {
             double v[4];
             if (readNumbers(value, v, 4) && v[2] > 0 && v[3] > 0)
@@ -327,8 +333,12 @@ std::optional<Document> readDocument(std::string_view text, std::string& error) 
             d.settings.space = true;
         } else if (key == "hide-box") {
             d.settings.showBox = false;
-        } else if (key == "no-perspective") {
-            d.settings.perspective = false;
+        } else if (key == "perspective") {
+            double percent = 0;
+            if (readNumbers(value, &percent, 1))
+                d.settings.perspective = int(std::lround(std::clamp(percent, 0.0, 100.0)));
+        } else if (key == "no-perspective") { // from when it was on or off
+            d.settings.perspective = 0;
         } else if (key == "hide-grid") {
             d.settings.showGrid = false;
         } else if (key == "hide-minor-grid") {

@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 #include "sender.h"
@@ -19,6 +20,17 @@ bool Gl::load() {
     DESMIC_GL_FUNCTIONS(F)
 #undef F
     return ok;
+}
+
+PixelBox PixelBox::around(double x0, double y0, double x1, double y1, int width, int height) {
+    auto within = [](double v, int most) { return int(std::clamp(v, 0.0, double(most))); };
+    return {within(std::floor(x0), width), within(std::floor(y0), height), within(std::ceil(x1), width),
+            within(std::ceil(y1), height)};
+}
+
+void PixelBox::scissor(int x, int y) const {
+    gl.Scissor(x + x0, y + y0, x1 - x0, y1 - y0);
+    gl.Enable(GL_SCISSOR_TEST);
 }
 
 GLuint buildProgram(const char* vertex, const char* fragment) {
@@ -56,17 +68,52 @@ void Sender::begin(std::chrono::duration<double> frameTime) {
     until_ = Clock::now() + std::chrono::duration_cast<Clock::duration>(frameTime / 4);
 }
 
-bool Sender::send(Buffers& buffers, const Parts& parts, std::size_t& sent) {
+void Sender::clear() {
+    for (auto& [id, b] : buffers_) release(b);
+    buffers_.clear();
+}
+
+void Sender::release(Buffers& both) {
+    for (const Buffer* b : {&both.shown, &both.next}) {
+        gl.DeleteBuffers(GLsizei(b->ids.size()), b->ids.data());
+        gl.DeleteVertexArrays(GLsizei(b->arrays.size()), b->arrays.data());
+    }
+}
+
+bool Sender::sendOne(Buffers& b, const std::shared_ptr<const Geometry>& geometry) {
+    auto& [shown, next] = b;
+    if (!shown.arrays[0]) {
+        for (Buffer* made : {&shown, &next}) {
+            gl.GenVertexArrays(GLsizei(made->arrays.size()), made->arrays.data());
+            gl.GenBuffers(GLsizei(made->ids.size()), made->ids.data());
+            setUp_(*made);
+        }
+        gl.BindVertexArray(0);
+    }
+    // What has begun gets finished, even if there's something newer. Otherwise nothing would
+    // change for as long as something moves.
+    while (next.geometry || shown.geometry != geometry) {
+        if (!next.geometry) next.geometry = geometry, next.sent = 0;
+        if (!sendMore(next)) return false;
+        std::swap(shown, next);
+        next.geometry = nullptr;
+    }
+    return true;
+}
+
+bool Sender::sendMore(Buffer& b) {
     // Drivers can take many times longer for the same data in one piece.
     constexpr std::size_t kPiece = 64 << 10, kLarge = 1 << 20;
+    const Parts parts = partsOf_(*b.geometry);
+    std::size_t& sent = b.sent;
     if (sent == 0) {
         for (std::size_t i = 0; i < parts.size(); ++i) {
             // Keeping what's there is faster, unless it's far too large.
             const std::size_t needed = parts[i].bytes;
-            std::size_t& allocated = buffers.allocated[i];
-            if (!buffers.ids[i] || (needed <= allocated && allocated <= 8 * needed + kPiece)) continue;
+            std::size_t& allocated = b.allocated[i];
+            if (needed <= allocated && allocated <= 8 * needed + kPiece) continue;
             allocated = needed + needed / 4;
-            gl.BindBuffer(GL_ARRAY_BUFFER, buffers.ids[i]);
+            gl.BindBuffer(GL_ARRAY_BUFFER, b.ids[i]);
             // Small ones can stay in normal memory, which is much faster to write to.
             gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(allocated), nullptr,
                           allocated < kLarge ? GL_STREAM_DRAW : GL_DYNAMIC_DRAW);
@@ -77,7 +124,7 @@ bool Sender::send(Buffers& buffers, const Parts& parts, std::size_t& sent) {
     for (std::size_t i = 0; i < parts.size(); before += parts[i++].bytes) {
         while (sent < before + parts[i].bytes) {
             const std::size_t at = sent - before, size = std::min(kPiece, parts[i].bytes - at);
-            gl.BindBuffer(GL_ARRAY_BUFFER, buffers.ids[i]);
+            gl.BindBuffer(GL_ARRAY_BUFFER, b.ids[i]);
             gl.BufferSubData(GL_ARRAY_BUFFER, GLintptr(at), GLsizeiptr(size),
                              static_cast<const char*>(parts[i].data) + at);
             sent += size;

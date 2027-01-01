@@ -85,7 +85,7 @@ struct Hook {
     int from, to;        // what was selected
     Ghosts ghosts;
     std::string typed{}; // kept from ImGui, to be handled here
-    bool openedIndex = false; // of a radical, with Up
+    bool openedScript = false; // with Up or Down
 };
 
 void replaceText(ImGuiInputTextCallbackData* data, const std::string& text) {
@@ -140,7 +140,9 @@ int onEdit(ImGuiInputTextCallbackData* data) {
     if (!hook.typed.empty()) {
         const char* c = hook.typed.data();
         if (hadSelection) {
-            if (wrapRange(text, caret, hook.ghosts, hook.from, hook.to, {c, 1})) ++c;
+            if (wrapRange(text, caret, hook.ghosts, hook.from, hook.to, {c, 1}) ||
+                (*c == '/' && divideRange(text, caret, hook.ghosts, hook.from, hook.to)))
+                ++c;
             else eraseRange(text, caret, hook.ghosts, hook.from, hook.to);
         }
         for (const char* end = hook.typed.data() + hook.typed.size(); c < end;) {
@@ -152,9 +154,10 @@ int onEdit(ImGuiInputTextCallbackData* data) {
         handled = true;
     } else if (erase != 0 && eraseSpecial(text, caret, hook.ghosts, erase)) {
         handled = true;
-    } else if (!control && !shift && !hadSelection && ImGui::IsKeyPressed(ImGuiKey_UpArrow) &&
-               changed == text && openIndex(text, caret, hook.ghosts)) {
-        handled = hook.openedIndex = true;
+    } else if (const bool up = ImGui::IsKeyPressed(ImGuiKey_UpArrow);
+               !control && !shift && !hadSelection && (up || ImGui::IsKeyPressed(ImGuiKey_DownArrow)) &&
+               changed == text && openScript(text, caret, hook.ghosts, up)) {
+        handled = hook.openedScript = true;
     } else if (changed != text) {
         handled = repeatChange(hook, changed, data->CursorPos, text, caret, hook.ghosts);
         if (!handled) {
@@ -304,7 +307,7 @@ bool App::formulaInput(const char* label, std::string* text, ImGuiInputTextFlags
         const bool down = ImGui::IsKeyPressed(ImGuiKey_DownArrow);
         if (state->GetCursorPos() != cached.caret.position)
             cached.caret = outermost(f, std::clamp(state->GetCursorPos(), 0, length));
-        if (hook.openedIndex) {
+        if (hook.openedScript) {
             formulaUsedKey_ = true;
         } else if (up || down) {
             if (const std::optional<Caret> next = moveVertically(f, cached.caret, up)) {
