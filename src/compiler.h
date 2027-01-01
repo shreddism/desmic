@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <array>
 #include <map>
 #include <numbers>
 #include <optional>
@@ -24,6 +25,16 @@ struct Definition {
     std::string error; // set if the body didn't parse, or the name is repeated
     std::string warning{}; // about a part that was left out
     bool isColumn = false; // of a table, or otherwise not on a line that an action could change
+    // The numbers that a variable stands for, once one of the lines has calculated them. They're the
+    // same for all others, as long as nothing that this needs changes.
+    struct Known {
+        std::vector<std::array<double, 3>> items;
+        int coordinates = 1;
+        bool isList = false;
+    };
+    mutable std::optional<Known> known{};
+    mutable bool isNumbers = true; // as far as anybody knows
+    void forget() const { known.reset(), isNumbers = true; }
 };
 using Definitions = std::map<std::string, Definition>;
 
@@ -103,6 +114,7 @@ public:
     Val lower(const Node& n, const Env& env);
     // The value of a definition, given its arguments.
     Val expand(const std::string& name, const Definition& def, const std::vector<Val>& args);
+    Val expandHere(const std::string& name, const Definition& def, const std::vector<Val>& args);
     // Fails if it isn't one. A complex number is undefined where it isn't real, and fails if it never is.
     int number(Val v);
 
@@ -160,7 +172,10 @@ public:
     int angle(int a); // in radians, whatever unit is in use
 
     // Conditions are 1 or 0.
+    bool findNumbers(const std::string& name, const Definition& def);
+    Val rememberedValue(const Definition::Known& known);
     int always() { return constant(1); }
+    std::uint64_t randomNumbers() const { return drawn_; } // how many there were so far
     int compare(const std::string& relation, int a, int b);
     int both(int a, int b);
     int either(int a, int b);

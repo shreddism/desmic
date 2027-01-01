@@ -1,5 +1,7 @@
 #include "parallel.h"
 
+#include "memory_pools.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -59,6 +61,11 @@ public:
         done_.wait(lock, [&] { return job.helpers == 0; });
     }
 
+    void tidy() {
+        { std::lock_guard lock(mutex_); } // or one that's about to wait would miss it
+        wake_.notify_all();
+    }
+
 private:
     void help() {
         std::unique_lock lock(mutex_);
@@ -67,9 +74,15 @@ private:
             wake_.wait(lock, [&] {
                 found = std::find_if(jobs_.begin(), jobs_.end(),
                                      [](const Job* j) { return j->next < j->n; });
-                return stopping_ || found != jobs_.end();
+                return stopping_ || found != jobs_.end() || poolIsDue();
             });
             if (stopping_) return;
+            if (found == jobs_.end()) {
+                lock.unlock();
+                emptyPool();
+                lock.lock();
+                continue;
+            }
             Job& job = **found;
             ++job.helpers;
             lock.unlock();
@@ -88,7 +101,14 @@ private:
     std::vector<std::thread> threads_;
 };
 
+Helpers& helpers() {
+    static Helpers all;
+    return all;
+}
+
 } // namespace
+
+void tidyHelpers() { helpers().tidy(); }
 
 void parallelFor(std::size_t n, const std::function<void(std::size_t)>& f) {
     using Clock = std::chrono::steady_clock;
@@ -96,9 +116,8 @@ void parallelFor(std::size_t n, const std::function<void(std::size_t)>& f) {
     std::size_t i = 0;
     while (i < n && !stopped() && (inBackground || Clock::now() - start < kWorthIt)) f(i++);
     if (i == n || stopped()) return;
-    static Helpers helpers;
     Job job{f, n, i, stopWhen};
-    helpers.run(job);
+    helpers().run(job);
 }
 
 InBackground::InBackground() { inBackground = true; }

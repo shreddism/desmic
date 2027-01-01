@@ -7,6 +7,7 @@ namespace desmic {
 
 enum class LineStyle { Solid, Dashed, Dotted };
 enum class PointStyle { Filled, Open, Cross };
+enum class PointDrag { Both, X, Y, None }; // along which axes
 
 using Color = std::array<float, 3>;
 
@@ -37,6 +38,9 @@ struct Style {
     bool label = false;
     std::string labelText{}; // empty shows the coordinates
     bool connect = false;    // points with lines
+    PointDrag drag = PointDrag::Both; // as far as its coordinates can change
+    bool dragsAlongX() const { return drag == PointDrag::Both || drag == PointDrag::X; }
+    bool dragsAlongY() const { return drag == PointDrag::Both || drag == PointDrag::Y; }
     bool operator==(const Style&) const = default;
 };
 

@@ -17,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include "curve_parts.h"
 #include "intersections.h"
 #include "plot.h"
 #include "plot_cache.h"
@@ -31,6 +32,7 @@ struct PlottedLines {
     int detail = 1;
     std::uint64_t seed = 0; // for random numbers
     bool complex = false, space = false;
+    std::vector<int> ids{}; // as in requests
     bool operator==(const PlottedLines&) const = default;
 };
 
@@ -54,7 +56,10 @@ public:
     // Replaces any request for `id` that hasn't started yet. If the plot is remembered, it's
     // the result right away. Returns the view that it's for, which covers `view`.
     View request(int id, std::shared_ptr<const Curve> curve, const View& view, int detail = 1);
-    void remove(int id);
+    void remove(int id); // may come back
+    // The same for one that was deleted: only the last plot of it is still remembered, for undo.
+    void forget(int id);
+    void clear(); // everything, for another file
     // Latest finished geometry, or null.
     std::shared_ptr<const Geometry> result(int id) const;
     // Keeps looking for where the lines of `id` meet all others, as they change. Only for one
@@ -111,6 +116,9 @@ private:
               std::shared_ptr<const Curve> curve, const View& view, double detail,
               std::uint64_t request);
     void keepIfSeen(const Slot& slot);
+    void drop(PlotCache::Entries entries);
+    std::optional<Clock::time_point> tidyTime() const;
+    void tidy(std::unique_lock<std::mutex>& lock);
     void announce(std::unique_lock<std::mutex>& lock);
     bool settled(Seconds most = Seconds::max()) const;
     void work();
@@ -135,6 +143,7 @@ private:
     std::shared_ptr<const std::vector<Intersection>> intersections_;
     PlotCache cache_; // empty unless this is on:
     bool remembers_ = true;
+    CurveParts parts_; // the same; doesn't need the lock
     Seconds pace_{};
     std::vector<Upcoming> upcoming_;
     std::vector<bool> begun_; // which of those
@@ -145,6 +154,11 @@ private:
     std::list<Preparing> preparing_; // one for each thread that does so
     std::size_t aroundUpcoming_ = 0, upcomingBytes_ = 0;
     unsigned mostPreparing_ = 0;
+    // Freed memory stays with the program, so once it was a lot, it's given back when nothing happens.
+    PlotCache::Entries dropped_; // yet to be freed
+    std::optional<Clock::time_point> dropTime_;
+    std::size_t plottedBytes_ = 0, unpackedBytes_ = 0; // since the last time
+    Clock::time_point lastPlot_, lastRequest_;
     bool stopping_ = false;
     std::vector<std::thread> threads_;
 };

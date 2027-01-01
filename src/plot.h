@@ -73,6 +73,8 @@ struct Mesh {
     std::vector<Line> lines;
     std::vector<Extent> extents; // of each kTogether triangles
     static constexpr std::size_t kTogether = 128;
+    std::vector<Extent> lineExtents; // of fewer lines, as those often lead far away
+    static constexpr std::size_t kLinesTogether = 16;
 };
 
 // Vertices are pixels (y up) relative to a double-precision origin, so they
@@ -111,7 +113,9 @@ inline constexpr int kMaxDetail = 4;
 
 // The detail is a whole number, or 1/2 or 1/4 of one for something that's quick to calculate but
 // a bit less accurate.
-Geometry plot(const Curve& curve, const View& view, double detail = 1);
+// `parts` remembers those of parametric curves, for the same ones with another range.
+class CurveParts;
+Geometry plot(const Curve& curve, const View& view, double detail = 1, CurveParts* parts = nullptr);
 // Whether what was plotted for one view is enough to show another.
 bool covers(const View& plotted, const View& view);
 

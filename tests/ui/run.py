@@ -29,11 +29,11 @@ ALL = scenarios.ALL
 def run(name, binary, folder, inject):
     """Returns what went wrong, or None, and how long it took."""
     start = time.time()
-    function, document = ALL[name]
+    function, document, preferences = ALL[name]
     os.makedirs(folder)
     app = error = None
     try:
-        app = App(binary, folder, document, inject)
+        app = App(binary, folder, document, inject, preferences)
         function(app)
         if app.process.poll() is None:
             app.quit()
@@ -67,7 +67,7 @@ def main():
     parser.add_argument("--list", action="store_true")
     options = parser.parse_args()
     if options.list:
-        print("\n".join(f"{name:14} {f.__doc__}" for name, (f, _) in ALL.items()))
+        print("\n".join(f"{name:14} {f.__doc__}" for name, (f, *_) in ALL.items()))
         return 0
     if unknown := set(options.names) - set(ALL):
         parser.error("unknown: " + ", ".join(sorted(unknown)))

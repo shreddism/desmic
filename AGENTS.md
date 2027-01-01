@@ -92,8 +92,16 @@ data directories. Run it after changes to the interface.
 - `GridMesher` (`surface.cpp`) is for surfaces with two parameters, and cuts triangles where the surface ends
   or jumps. `ImplicitMesher` looks for an equation's surface in cubes, but only in blocks where `rangesOf`
   allows one. `testSpace` compares areas with known ones, which finds almost any mistake there.
+  Its threads each take some rows, and `append` puts together what they make, always in the same order.
+- Planes are known from their program (`Surface::flat`), and `plotPlane` makes a single polygon of them.
+- `trace` goes through groups of lines and triangles (`Mesh::extents`, `Mesh::lineExtents`), and skips those
+  that are too far from the mouse.
 - `SceneRenderer` draws surfaces with an opacity below 1 separately, without sorting them. Its images for
   those take a lot of memory, so they're only there when needed.
+  While nothing in `Scene` changes, it shows the finished image again. What a drawing depends on has to be in there.
+- `App::numberedEdge` says where the numbers of an axis are in 3D: on the axis, or on an edge of the box
+  (`Preferences::numbersOnBox`). What Shift, Ctrl and pinching do there goes by it too, so they always agree.
+- Points can't be dragged in 3D. In 2D, `App::dragsAlong` says along which axes, going by `Style::drag` too.
 - Only source files may include `gl.h`: on Windows it brings in `windows.h`, where `near`, `far` and
   `small` are macros.
 - `Compiler::number` makes a complex number undefined where it isn't real.
@@ -117,9 +125,15 @@ data directories. Run it after changes to the interface.
   expressions with their copies, as most mistakes only show in unusual ones.
 - "Expression simplification" in the advanced settings turns off solved integrals, `runLoops`,
   the rewritten powers in `Compiler::power`, `Compiler::waves`, `Program::hasRange` and
-  `Parametric::straight`. New shortcuts like these must
+  `Parametric::straight` and `Surface::flat`. New shortcuts like these must
   follow it too (`Compiler::simplifies_`), as it's there to compare results with and without them.
-- `analyze()` looks at the whole list on every edit. It has to stay fast, and curves that
+- The app uses `Analyzer`, which only looks at lines again if they changed or mention a name that did,
+  directly or by way of other definitions (`namesIn`, `definedIn`). So if a line begins to depend on
+  something else, such as another setting or line, `Analyzer::Memory::update` has to know. `testAnalyzer`
+  compares it with a new `analyze()` after random edits.
+- `Compiler::findNumbers` calculates a variable once for all lines, if it's just numbers, and always on its
+  own. Otherwise the nodes of the first line that uses it would be in another order, and so its programs.
+- Analyzing has to stay fast, as moving a slider can change every line, and curves that
   didn't change must compare equal so that they aren't plotted again. All lines share one graph of
   nodes, so go through what a curve needs with `nodesFor`, never through all of it for every item
   of a list.
@@ -150,6 +164,15 @@ data directories. Run it after changes to the interface.
 - `PackedGeometry` has to give back the same bits. `Segment::start` and `Geometry::extents` aren't
   stored, as `measureRuns` and `measureExtents` calculate them again.
 - "Remember plots" in the advanced settings turns all of that off.
+- Parametric curves consist of parts that begin at fixed multiples of a length (`PartedRange`), whatever their
+  range is. `CurveParts` remembers them, so a slider for the range only needs the part at its end. A part
+  must not depend on the range, and is always calculated as a whole.
+- Freed memory stays with the program, in a pool for each thread. A worker gives it back (`Plotter::tidy`)
+  after a while without plots, or after something was dropped. Only a thread itself can empty the end of
+  its pool (`emptyPool`), so new threads that plot have to do that as well when `poolIsDue`.
+  A software renderer hides such mistakes, as it needs a lot of memory too: measure on a graphics card.
+  Use `Plotter::forget` for a line that's deleted, `clear` for another file, and `remove` for what may
+  come back.
 - Plotting happens on worker threads, slightly past the edges of the view so that small
   pans need no new plot.
 - A frame that requested plots waits for them, for up to a third of the time between frames. So most
@@ -178,7 +201,8 @@ data directories. Run it after changes to the interface.
 ### Adding to it
 
 - **A graph for testing:** `tests/graphs.h` has whole graphs whose lines depend on the first one.
-  `--bench` times all of them while that moves, and `testGraphs` checks their values.
+  `--bench` times all of them while that moves, and then while a line that needs the others is typed.
+  `testGraphs` checks their values. They can be in 3D or complex mode, and have ranges for parameters.
 - **A math function:** `Op` in `program.h` (its order matters: `isLoop`, `isInput` and the
   parser's range of two-argument ops rely on it), `evaluate` in `program.cpp`, `derivative` in
   `compiler.cpp`, `functionName` in `writer.cpp`, and the table of names in `parser.cpp`.

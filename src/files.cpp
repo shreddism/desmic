@@ -123,7 +123,8 @@ Document App::document(bool complete) const {
 
 // Replaces the graph that's shown. The document must be for the present mode.
 void App::load(const Document& d) {
-    for (const Row& r : rows_) plotter_.remove(r.id);
+    plotter_.clear();
+    prepared_ = {};
     rows_.clear();
     for (const RowData& data : d.rows) {
         Row row;

@@ -703,6 +703,13 @@ Compiler::Val Compiler::expand(const std::string& name, const Definition& def,
     const auto key = std::pair(&def, args);
     if (const auto it = expanded_.find(key); it != expanded_.end()) return it->second;
     if (!def.error.empty()) fail("'" + name + "' has an error");
+    if (args.empty() && findNumbers(name, def))
+        return expanded_.emplace(key, rememberedValue(*def.known)).first->second;
+    return expandHere(name, def, args);
+}
+
+Compiler::Val Compiler::expandHere(const std::string& name, const Definition& def,
+                                   const std::vector<Val>& args) {
     if (!active_.insert(&def).second) fail("'" + name + "' is defined in terms of itself");
     Env env;
     for (std::size_t i = 0; i < args.size(); ++i) env.insert_or_assign(def.params[i], args[i]);
@@ -715,9 +722,47 @@ Compiler::Val Compiler::expand(const std::string& name, const Definition& def,
         fail("'" + name + "' isn't a single value");
     const Val result = values.size() == 1 ? values[0] : joinActions(values);
     active_.erase(&def);
-    if (isVariable || drawn_ == drawn) expanded_.emplace(key, result);
+    if (isVariable || drawn_ == drawn) expanded_.emplace(std::pair(&def, args), result);
     if (isVariable) drawn_ = drawn;
     return result;
+}
+
+// Calculates a variable on its own, if that's not known yet, rather than among the nodes of this line.
+// Otherwise, those would be in another order in the first line that needs it, and so would its programs,
+// which then don't compare equal later. Returns false if it's not just numbers.
+bool Compiler::findNumbers(const std::string& name, const Definition& def) {
+    if (keep_ != Keep::Nothing || !def.isNumbers) return false;
+    if (def.known) return true;
+    if (def.body.size() != 1 || def.body[0]->type == Node::Number || active_.contains(&def)) return false;
+    Compiler c(defs_, degrees_, simplifies_, seed_, place_, complex_, space_);
+    c.active_ = active_;
+    c.forbidden_ = forbidden_;
+    def.isNumbers = false;
+    const Val value = c.expandHere(name, def, {});
+    if (c.holdsObjects(value) || c.holdsComplex(value) || !c.isConstant(value) || c.usedCoordinates_) return false;
+    def.isNumbers = true;
+    def.known.emplace();
+    def.known->isList = value.isList();
+    for (const Val& v : c.items(value)) {
+        def.known->coordinates = v.isSpatial() ? 3 : v.isPoint() ? 2 : 1;
+        def.known->items.push_back({c.constantValue(v.x), v.isPoint() ? c.constantValue(v.y) : 0,
+                                    v.isSpatial() ? c.constantValue(v.z) : 0});
+    }
+    return true;
+}
+
+Compiler::Val Compiler::rememberedValue(const Definition::Known& known) {
+    std::vector<Val> values;
+    values.reserve(known.items.size());
+    for (const auto& [x, y, z] : known.items) {
+        const int first = constant(x);
+        if (known.coordinates == 1) values.push_back(first);
+        else {
+            const int second = constant(y);
+            values.push_back({first, second, known.coordinates == 3 ? constant(z) : -1});
+        }
+    }
+    return known.isList ? makeList(values) : values[0];
 }
 
 Compiler::Val Compiler::lowerDerivative(const Node& n, const Env& env) {

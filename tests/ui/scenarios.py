@@ -13,12 +13,13 @@ from driver import (ADD, ADD_EXPRESSION, ADD_FOLDER, ADD_NOTE, ADD_TABLE, ADVANC
                     REDO, REMEMBER, RESET, SETTINGS, SIMPLIFICATION, UNDO, WIDTH, Failed, handle)
 
 ALL = {}
+ON_BOX = "numbers-on-box\n"  # the numbers of the axes in 3D
 
 
-def scenario(*rows, document=""):
-    """Starts with these rows, or with the rest of a document file."""
+def scenario(*rows, document="", preferences=""):
+    """Starts with these rows, or with the rest of a document file, and with lines for the preferences."""
     def add(function):
-        ALL[function.__name__] = function, document + "".join(f"row {r}\n" for r in rows)
+        ALL[function.__name__] = function, document + "".join(f"row {r}\n" for r in rows), preferences
         return function
     return add
 
@@ -421,6 +422,27 @@ def styles(app):
                ["swatch 0", "swatch 4", "line dashed"])
     app.click(22, 104)
     app.expect("the curve to hide", lambda: app.lines("hidden"), ["hidden"])
+
+
+@scenario("a=1", "sin(9a x y)=cos(x)+y/3", "sin(9a x)+sin(9y)<cos(5a x y)")
+def memory(app):
+    """What plots need is given back without plot caching, and for a new file."""
+    def used():
+        with open(f"/proc/{app.process.pid}/status") as f:
+            return next(int(line.split()[1]) / 1024 for line in f if line.startswith("VmRSS"))
+
+    app.settle()
+    before = used()
+    for _ in range(3):
+        app.drag((105, 97), (300, 97), steps=40)
+        app.drag((300, 97), (110, 97), steps=40)
+    app.settle()
+    if (most := used()) < before + 60:
+        raise Failed(f"This only needed {most - before:.0f} MB, which is no test")
+    app.ctrl("n")
+    app.click(639, 426)  # "Don't save"
+    app.expect_rows()
+    app.wait(lambda: used() < before + 0.35 * (most - before), f"less than {most:.0f} MB, near {before:.0f}")
 
 
 @scenario("(5cos t,3sin t)")
@@ -1273,6 +1295,131 @@ def points(app):
     app.shot()
 
 
+@scenario("y=x")
+def stretching(app):
+    """Dragging with Shift: the origin stays, and what was under the mouse follows it."""
+    unit = 20 / 940
+    app.click(*RESET)
+    app.drag((700, 600), (800, 550))  # so the origin is at 910, 350
+    app.expect_view(-100 * unit, -50 * unit, unit, unit)
+
+    def drag(start, end, key="Shift"):
+        with app.holding(key):
+            app.drag(start, end)
+
+    x = 200 / 300
+    drag((1110, 345), (1210, 390))  # only the axis it began at
+    app.expect_view(-100 * unit * x, -50 * unit, unit * x, unit)
+    y = 200 / 100
+    drag((905, 550), (950, 450))
+    app.expect_view(-100 * unit * x, -50 * unit * y, unit * x, unit * y)
+    app.ctrl("z")
+    app.ctrl("z")
+    app.expect_view(-100 * unit, -50 * unit, unit, unit)
+    # Away from both, the proportions stay the same, and only the diagonal counts.
+    both = 400 / 500
+    drag((1110, 150), (1160, 100))  # from 200 + 200 pixels away
+    app.expect_view(-100 * unit * both, -50 * unit * both, unit * both, unit * both)
+    app.ctrl("z")
+    app.expect_view(-100 * unit, -50 * unit, unit, unit)
+    drag((1110, 150), (1030, 70))  # to the left and up
+    app.settle()
+    app.expect_view(-100 * unit, -50 * unit, unit, unit)
+    both = 350 / 250
+    drag((710, 500), (760, 450))  # toward the origin from the other side
+    app.expect_view(-100 * unit * both, -50 * unit * both, unit * both, unit * both)
+    app.ctrl("z")
+    app.expect_view(-100 * unit, -50 * unit, unit, unit)
+    # With Alt, each axis is on its own.
+    both_x, both_y = 200 / 250, 150 / 300
+    drag((710, 500), (660, 650), "Alt_L")
+    app.expect_view(-100 * unit * both_x, -50 * unit * both_y, unit * both_x, unit * both_y)
+    app.ctrl("z")
+    app.expect_view(-100 * unit, -50 * unit, unit, unit)
+    drag((1010, 350), (700, 350))  # past the origin, which it can't turn around
+    app.expect_view(-100 * unit * 10, -50 * unit, unit * 10, unit)
+    app.click(*RESET)
+    app.expect_rows("y=x")
+
+
+@scenario("(3,0)", "y=x")
+def moving_along(app):
+    """Dragging with Ctrl moves only along the axis that it began at, and everything elsewhere."""
+    unit = 20 / 940
+    axis = 1100, 400
+    app.click(*RESET)
+    app.move(1000, 395)
+    with app.holding("Ctrl"):
+        app.wait(lambda: is_blue(app.pixel(*axis)), "the x axis to turn blue")
+        app.drag(app.at(3, 0), (1050, 440))  # not the point there
+        app.expect_view(-(1050 - 951) * unit, 0, unit, unit)
+        app.scroll(3)  # does nothing
+    app.wait(lambda: not is_blue(app.pixel(*axis)), "the axis to turn black")
+    app.ctrl("z")
+    app.expect_view(0, 0, unit, unit)
+    with app.holding("Ctrl"):
+        app.drag((812, 600), (900, 550))
+        app.expect_view(0, -50 * unit, unit, unit)
+        app.drag((1000, 600), (1100, 620))
+        app.expect_view(-100 * unit, -30 * unit, unit, unit)
+    app.expect_rows("(3,0)", "y=x")
+
+
+@scenario("y=x", document="x-log\n")
+def stretching_log(app):
+    """The same on a logarithmic axis, which keeps its left end."""
+    app.click(*RESET)
+    app.settle()
+    left = lambda: app.view()[0] - 470 * app.view()[2]
+    at, scale = left(), app.view()[2]
+    with app.holding("Shift"):
+        app.drag((540, 400), (740, 400))  # 200 and 400 from the edge
+    app.wait(lambda: abs(app.view()[2] - scale / 2) < 0.01 * scale, "the axis to be zoomed")
+    if abs(left() - at) > 0.01:
+        raise Failed(f"The left end moved from {at} to {left()}")
+
+
+@scenario("(1,2)", "a=3", "(a,-2)")
+def point_dragging(app):
+    """The style menu decides whether a point can be dragged, and along which axes."""
+    draggable, x, y = (45, 329), (153, 329), (204, 329)
+
+    def choose(row, *places):
+        app.click(*handle(0) if row == 0 else (22, 174), 3)
+        for px, py in places:
+            app.click(px, py + (117 if row else 0))  # the menu opens at the dot
+        app.shot()
+        app.key("Escape")
+
+    choose(0, x)
+    app.expect("only up and down", lambda: app.lines("drag"), ["drag y"])
+    app.drag(app.at(1, 2), app.at(4, 5))
+    app.expect_rows("(1,5)", "a=3", "(a,-2)")
+    choose(0, x, y)
+    app.expect("only to the sides", lambda: app.lines("drag"), ["drag x"])
+    app.drag(app.at(1, 5), app.at(4, 7))
+    app.expect_rows("(4,5)", "a=3", "(a,-2)")
+    choose(0, draggable)
+    app.expect("not at all", lambda: app.lines("drag"), ["drag none"])
+    app.drag(app.at(4, 5), app.at(6, 5))  # moves the graph instead
+    app.expect_view(-2, None, None, None)
+    app.expect_rows("(4,5)", "a=3", "(a,-2)")
+    app.ctrl("z")
+    app.ctrl("z")
+    app.expect("undo", lambda: app.lines("drag"), ["drag x"])
+    choose(0, draggable, draggable)
+    app.expect("both again", lambda: app.lines("drag"), [])
+    app.drag(app.at(4, 5), app.at(2, 1))
+    app.expect_rows("(2,1)", "a=3", "(a,-2)")
+    # A slider is only changed if its axis can be
+    choose(2, x)
+    app.drag(app.at(3, -2), app.at(5, -4))
+    app.expect_rows("(2,1)", "a=3", "(a,-4)")
+    choose(2, x)
+    app.drag(app.at(3, -4), app.at(5, -4))
+    app.expect_rows("(2,1)", "a = 5", "(a,-4)")
+
+
 @scenario("(3,4)")
 def touch(app):
     """Dragging a point, pinching, and stretching one axis with fingers."""
@@ -1559,16 +1706,16 @@ def space_mode(app):
     app.key("Escape")
     app.drag(middle, (910, 450))
     unit = 10 / 800
-    app.expect("the angles", app.space_view, [0, 0, 0, unit, unit, unit, -10, 42])
+    app.expect("the angles", app.space_view, [0, 0, 0, unit, unit, unit, 15, 29.5])
     app.shot()
     app.ctrl("z")
     app.expect("the angles before", app.space_view, [0, 0, 0, unit, unit, unit, 30, 22])
     app.ctrl("y")
-    app.expect("the angles again", app.space_view, [0, 0, 0, unit, unit, unit, -10, 42])
+    app.expect("the angles again", app.space_view, [0, 0, 0, unit, unit, unit, 15, 29.5])
     app.move(*middle)
     app.scroll(1)
     zoomed = round(unit * 0.88, 4)
-    app.expect("the zoom", app.space_view, [0, 0, 0, zoomed, zoomed, zoomed, -10, 42])
+    app.expect("the zoom", app.space_view, [0, 0, 0, zoomed, zoomed, zoomed, 15, 29.5])
     app.settle()
     app.quit()
     app.start()
@@ -1598,7 +1745,7 @@ def space_mode(app):
     app.expect("the mode", app.in_3d, True)
     app.ctrl("z")
     app.expect_rows("z=x^2-y^2")
-    app.expect("the same view", app.space_view, [0, 0, 0, zoomed, zoomed, zoomed, -10, 42])
+    app.expect("the same view", app.space_view, [0, 0, 0, zoomed, zoomed, zoomed, 15, 29.5])
     app.click(*RESET)
     app.expect("the default view", app.space_view, [0, 0, 0, unit, unit, unit, 30, 22])
 
@@ -1707,33 +1854,118 @@ def arguments(app):
 
 @scenario("(1,2,3)", "a=2", "(a,-1,0)", document="3d\n")
 def space_points(app):
-    """Dragging points in 3D: at the same height, and up with Shift. Sliders follow."""
-    def expect(row, *place):
-        app.wait(lambda: all(abs(a - b) < 0.06 for a, b in zip(numbers(app.rows()[row]), place)),
-                 f"the point to be at {place}")
-
+    """Points in 3D can't be dragged. Doing so rotates or moves the graph like anywhere else."""
     app.move(*app.in_space(1, 2, 3))
-    time.sleep(0.3)  # software rendering can be behind at first
-    app.drag(app.in_space(1, 2, 3), app.in_space(3, -1, 3))
-    expect(0, 3, -1, 3)
-    app.shot()
-    with app.holding("Shift_L"):
-        app.drag(app.in_space(3, -1, 3), app.in_space(3, -1, 1))
-    expect(0, 3, -1, 1)
-    app.ctrl("z")
-    expect(0, 3, -1, 3)
-    app.drag(app.in_space(2, -1, 0), app.in_space(4, 2, 0))
-    app.wait(lambda: abs(float(app.rows()[1].split("=")[1]) - 4) < 0.06, "the slider to be at 4")
-    app.move(*app.in_space(4, 2, 0))
     app.settle()
     app.shot()
+    app.drag(app.in_space(1, 2, 3), app.in_space(3, -1, 3))
+    app.wait(lambda: app.space_view() and app.space_view()[6:] != [30, 22], "the graph to rotate")
+    app.click(*RESET)
+    app.wait(lambda: not app.space_view() or app.space_view()[6:] == [30, 22], "the graph to go back")
+    with app.holding("Ctrl"):
+        app.drag(app.in_space(2, -1, 0), app.in_space(4, 2, 0))
+    app.settle()
+    app.shot()
+    app.type("")
+    app.expect_rows("(1,2,3)", "a=2", "(a,-1,0)")
     if (used := app.cpu(3)) > 1:
         raise Failed(f"Used {used / 100} s of processor time in 3 s")
 
 
-@scenario("z=sin(x)", document="3d\n")
+@scenario(document="3d\nrow b=1\n  slider-min 0\n  slider-max 1\nrow a=-3\nrow A=(a,-2,1)\nrow B=(0,4,-3)\nrow C=(4,-1,3)\n"
+                   "row (1-t)A+t B\nrow (1-t)B+t C\nrow (1-t)^2 A+2t(1-t)B+t^2 C\n  to b\n"
+                   "row (1-t)(1-2t)A+4t(1-t)B+t(2t-1)C\n  to b\n")
+def space_interpolation(app):
+    """Curves between three points in 3D follow a point, and end where a slider says."""
+    b, c = (0, 4, -3), (4, -1, 3)
+
+    def bezier(a, t):
+        return [(1 - t) ** 2 * p + 2 * t * (1 - t) * q + t ** 2 * r for p, q, r in zip(a, b, c)]
+
+    def shows(place):
+        x, y = map(round, app.in_space(*place))
+        return any(is_colored(app.pixel(x + i, y + j)) for i in (-1, 0, 1) for j in (-1, 0, 1))
+
+    def values():
+        rows = app.rows()
+        return [float(rows[i].split("=")[1]) for i in (0, 1)]
+
+    app.wait(lambda: all(shows(bezier((-3, -2, 1), t)) for t in (0.3, 0.6, 0.9)), "the curve")
+    app.shot()
+    app.drag((296, 92), (220, 92), steps=40)
+    app.wait(lambda: 0 < values()[0] < 0.9, "the first slider to move")
+    app.settle()
+    end = values()[0]
+    app.wait(lambda: shows(bezier((-3, -2, 1), end - 0.05)) and not shows(bezier((-3, -2, 1), end + 0.08)),
+             f"the curve to end at {end}")
+    app.shot()
+    app.drag((174, 168), (200, 168), steps=40)
+    app.wait(lambda: values()[1] != -3, "the second slider to move")
+    app.settle()
+    app.shot()
+    a = values()[1], -2, 1
+    app.wait(lambda: all(shows(bezier(a, t)) for t in (end * 0.4, end * 0.8)), f"the curve to follow to {a}")
+
+
+@scenario(document="3d\nview-3d 0 0 4 0.0125 0.0125 0.0125 30 22\n", preferences=ON_BOX)
+def space_grid(app):
+    """The grid and the x and y axes stay at the bottom or top of the box when z = 0 is out of view."""
+    def has_grid(height):
+        """Whether there are lines at that height, where the edges of the box aren't."""
+        def dark(x, y, most=225):
+            px, py = map(round, app.in_space(x, y, height))
+            return min(min(app.pixel(px + i, py + j)) for i in (-1, 0, 1) for j in (-1, 0, 1)) < most
+        return all(dark(x, y) for x, y in ((3, 2), (-3, 2), (2, -3), (4, 1))) and \
+            dark(3.25, 0, 100) and dark(0, 3.25, 100)  # the axes are darker
+
+    def move(pixels):
+        with app.holding("Ctrl"):
+            x, y = app.in_space(5, -5, 0)  # at the numbers of z
+            app.drag((x, y), (x, y + pixels))
+
+    app.move(600, 700)
+    app.wait(lambda: has_grid(-4) and not has_grid(-5), "the grid at 0")
+    move(160)
+    app.wait(lambda: has_grid(-5) and not has_grid(-4), "the grid at the bottom")
+    app.shot()
+    move(-350)
+    move(-350)
+    app.wait(lambda: has_grid(5) and not has_grid(-5), "the grid at the top")
+    app.shot()
+
+
+@scenario(document="3d\nview-3d 9 9 9 0.0125 0.0125 0.0125 30 22\n", preferences=ON_BOX)
+def space_axis_lines(app):
+    """Each axis stays at the closest side of the box when it's out of view."""
+    def expect(x, y, z):
+        """That the axes cross there, from -5 to 5"""
+        def dark(*place):
+            px, py = map(round, app.in_space(*place))
+            return min(max(app.pixel(px + i, py + j)) for i in (-1, 0, 1) for j in (-1, 0, 1)) < 100
+        app.wait(lambda: all(dark(v, y, z) and dark(x, v, z) and dark(x, y, v) for v in (-3.3, 1.3, 3.3)),
+                 f"the axes to cross at {x, y, z}")
+        app.shot()
+
+    def move(start, end):
+        with app.holding("Ctrl"):
+            app.drag(app.in_space(*start), app.in_space(*end))
+
+    app.move(600, 700)
+    expect(-5, -5, -5)
+    for _ in range(2):
+        move((5, -4, -5), (5, 4, -5))  # at the numbers of y, which then go from -12 to -2
+    expect(-5, 5, -5)
+    for _ in range(2):
+        move((-4, 5, -5), (4, 5, -5))
+    expect(5, 5, -5)
+    for _ in range(2):
+        move((5, -5, -4), (5, -5, 4))
+    expect(5, 5, 5)
+
+
+@scenario("z=sin(x)", document="3d\n", preferences=ON_BOX)
 def space_axes(app):
-    """With Shift, dragging and scrolling at an edge with numbers in 3D changes only that axis."""
+    """At an edge with numbers in 3D, dragging with Ctrl moves only that axis, and scrolling with Shift zooms it."""
     unit = 10 / 800
     zoomed = round(unit * 0.88, 4)
 
@@ -1746,7 +1978,7 @@ def space_axes(app):
 
     app.move(*app.in_space(5, 0, -5))
     app.expect("no highlight yet", lambda: on_edge(5, 1, -5), False)
-    with app.holding("Shift_L"):
+    with app.holding("Ctrl"):
         app.expect("a highlight", lambda: on_edge(5, 1, -5), True)
         app.shot()
         app.drag(app.in_space(5, 0, -5), app.in_space(5, 3, -5))
@@ -1759,13 +1991,16 @@ def space_axes(app):
         app.move(*app.in_space(-1, 5, -5))
         app.expect("the highlight of x", lambda: on_edge(1, 5, -5), True)
         app.shot()
+    with app.holding("Ctrl"):
         app.drag(app.in_space(-1, 5, -5), app.in_space(3, 5, -5))
-        expect(-4, -2.64, 0, unit, zoomed, unit)
+    expect(-4, -2.64, 0, unit, zoomed, unit)
+    with app.holding("Shift_L"):
         app.move(*app.in_space(5, -5, 2))
         app.expect("the highlight of z", lambda: on_edge(5, -5, 1), True)
         app.shot()
         app.scroll(1)  # and z is 2
         expect(-4, -2.64, 0.24, unit, zoomed, zoomed)
+    with app.holding("Ctrl"):
         app.drag(app.in_space(5, -5, 2), app.in_space(5, -5, 1))
         expect(-4, -2.64, 1.12, unit, zoomed, zoomed)
     app.ctrl("z")
@@ -1776,6 +2011,187 @@ def space_axes(app):
     with app.holding("Shift_L"):  # away from the edges, it's everything
         app.scroll(1)
     expect(0, 0, 0, zoomed, zoomed, zoomed)
+
+
+@scenario("z=sin(x)", document="3d\n", preferences=ON_BOX)
+def space_pinch(app):
+    """In 3D, two fingers on an edge with numbers stretch and move only that axis."""
+    unit = 10 / 800
+
+    def expect(*view):
+        app.wait(lambda: app.space_view() and all(abs(a - b) < 0.05 if i < 3 else abs(a - b) < 2e-4
+                 for i, (a, b) in enumerate(zip(app.space_view(), [*view, 30, 22]))), f"the view {view}")
+
+    def on_edge(*places, aside=0):
+        """That many pixels away from the edge, at a right angle."""
+        points = [app.in_space(*p) for p in places]
+        (ax, ay), (bx, by) = points
+        length = hypot(bx - ax, by - ay)
+        return [(x + aside * (by - ay) / length, y - aside * (bx - ax) / length) for x, y in points]
+
+    def is_highlighted(x, y, z):
+        return is_blue(app.pixel(*map(round, app.in_space(x, y, z))))
+
+    # What was at -3 and 1 is then at -1 and 4, also with perspective.
+    app.fingers(on_edge((5, -3, -5), (5, 1, -5)), on_edge((5, -1, -5), (5, 4, -5)), lift=False)
+    app.expect("the highlight of y", lambda: is_highlighted(5, 0, -5), True)
+    app.shot()
+    for i in range(2):
+        app.finger("up", i)
+    app.expect("no highlight", lambda: is_highlighted(5, 0, -5), False)
+    expect(0, -2.2, 0, unit, unit * 0.8, unit)
+    app.fingers(on_edge((-2, 5, -5), (2, 5, -5)), on_edge((-4, 5, -5), (4, 5, -5)))
+    expect(0, -2.2, 0, unit / 2, unit * 0.8, unit)
+    # On the numbers rather than the edge
+    app.fingers(on_edge((5, -5, -4), (5, -5, 4), aside=30), on_edge((5, -5, -2), (5, -5, 2), aside=30))
+    expect(0, -2.2, 0, unit / 2, unit * 0.8, unit * 2)
+    app.ctrl("z")
+    expect(0, -2.2, 0, unit / 2, unit * 0.8, unit)
+    app.tap(*RESET)
+    expect(0, 0, 0, unit, unit, unit)
+    # With just one of them there, it's everything.
+    start = [app.in_space(5, 0, -5), (810, 400)]
+    app.fingers(start, [start[0], (810, 300)])
+    app.wait(lambda: app.space_view()[3] < unit * 0.9, "the pinch to zoom")
+    app.expect("the same scales", lambda: len(set(app.space_view()[3:6])), 1)
+
+
+@scenario(document="3d\n")
+def space_numbers(app):
+    """In 3D, the advanced settings have the numbers and what Shift does on the axes or on the box."""
+    unit = 10 / 800
+
+    def highlighted(x, y, z):
+        return is_blue(app.pixel(*map(round, app.in_space(x, y, z))))
+
+    with app.holding("Shift_L"):
+        app.move(*app.in_space(0, 2.3, 0))
+        app.expect("the highlight of the axis", lambda: highlighted(0, 3.3, 0), True)
+        app.shot()
+    with app.holding("Ctrl"):
+        app.drag(app.in_space(0, 1.3, 0), app.in_space(0, 3.3, 0))
+        app.wait(lambda: app.space_view() and abs(app.space_view()[1] + 2) < 0.05, "y to move")
+    with app.holding("Shift_L"):
+        app.move(*app.in_space(5, 1.3, -5))
+        app.expect("nothing at the edge", lambda: highlighted(5, 2.3, -5), False)
+        app.scroll(1)  # so this zooms everything
+        app.wait(lambda: len(set(app.space_view()[3:6])) == 1 and app.space_view()[3] < unit, "the zoom")
+    app.click(*RESET)
+    app.fingers([app.in_space(0, -2, 0), app.in_space(0, 2, 0)], [app.in_space(0, -4, 0), app.in_space(0, 4, 0)])
+    app.wait(lambda: app.space_view() and abs(app.space_view()[4] - unit / 2) < 1e-4, "the pinch to stretch y")
+    app.expect("the others", lambda: app.space_view()[3:6:2], [unit, unit])
+    app.click(*RESET)
+    app.click(*SETTINGS)
+    app.click(*ADVANCED)
+    app.shot()
+    app.click(1201, 694)  # On box
+    app.key("Escape")
+    app.key("Escape")
+    with app.holding("Shift_L"):
+        app.move(*app.in_space(5, 1.3, -5))
+        app.expect("the highlight of the edge", lambda: highlighted(5, 2.3, -5), True)
+        app.shot()
+        app.move(*app.in_space(0, 2.3, 0))
+        app.expect("nothing at the axis", lambda: highlighted(0, 3.3, 0), False)
+    app.quit()
+    with open(app.path("preferences")) as f:
+        if "numbers-on-box" not in f.read():
+            raise Failed("The setting isn't saved")
+
+
+def keeps_zero(app, place):
+    """Scrolls with Shift close to y = 0, and further away. `place` is where a value of y is at first."""
+    unit = 10 / 800
+
+    def expect(center, scale):
+        app.wait(lambda: app.space_view() and abs(app.space_view()[1] - center) < 0.004 and
+                 abs(app.space_view()[4] - unit * scale) < 1e-4, f"y to be around {center}, scaled by {scale}")
+
+    app.move(*app.in_space(*place(0.6)))
+    with app.holding("Shift_L"):
+        app.scroll(1)
+        expect(0, 0.88)  # 0 stays in the middle
+        app.scroll(1)
+        expect(0, 0.88 ** 2)
+        app.scroll(-1)
+        expect(0.6 * (0.88 ** 2 - 0.88), 0.88)  # and is moved toward the mouse
+        app.scroll(-1)
+        expect(0.6 * (0.88 ** 2 - 1), 1)
+    app.click(*RESET)
+    app.move(*app.in_space(*place(3)))
+    with app.holding("Shift_L"):
+        app.scroll(1)  # around the mouse
+        expect(3 * (1 - 0.88), 0.88)
+    if app.space_view()[3] != unit or app.space_view()[5] != unit:
+        raise Failed(f"Other axes changed: {app.space_view()}")
+
+
+@scenario(document="3d\n")
+def space_zero_on_axis(app):
+    """Shift+scroll close to 0 on an axis in 3D treats it like the origin in 2D."""
+    keeps_zero(app, lambda y: (0, y, 0))
+
+
+@scenario(document="3d\n", preferences=ON_BOX)
+def space_zero_on_box(app):
+    """The same on an edge of the box."""
+    keeps_zero(app, lambda y: (5, y, -5))
+
+
+def stretches_space(app, place):
+    """Drags with Shift. `place` is where a value of y is at first."""
+    unit = 10 / 800
+
+    def expect(*view):
+        app.wait(lambda: app.space_view() and all(abs(a - b) < 0.06 if i < 3 else abs(a - b) < 2e-4
+                 for i, (a, b) in enumerate(zip(app.space_view(), [*view, 30, 22]))), f"the view {view}")
+
+    def drag(start, end, key="Shift"):
+        with app.holding(key):
+            app.drag(start, end)
+
+    drag(app.in_space(*place(2)), app.in_space(*place(4)))
+    expect(0, 0, 0, unit, unit / 2, unit)
+    app.click(*RESET)
+    drag(app.in_space(*place(1)), app.in_space(*place(3)), "Ctrl")  # so y = 0 is at 2
+    expect(0, -2, 0, unit, unit, unit)
+    drag(app.in_space(*place(-1)), app.in_space(*place(-4)))  # from 3 to 6 away from it
+    expect(0, -1, 0, unit, unit / 2, unit)
+    app.ctrl("z")
+    expect(0, -2, 0, unit, unit, unit)
+    app.click(*RESET)
+    # Away from the axes, everything by the same factor, and only along the diagonal
+    drag((910, 250), (970, 210))  # from 100 + 150 pixels away from the origin
+    expect(0, 0, 0, *[unit * 250 / 350] * 3)
+    app.ctrl("z")
+    expect(0, 0, 0, unit, unit, unit)
+    drag((910, 250), (870, 210))
+    app.settle()
+    expect(0, 0, 0, unit, unit, unit)
+    # The origin stays where it is.
+    drag((910, 250), (810 + 100 + 60, 250), "Ctrl")
+    app.wait(lambda: abs(app.space_view()[0]) > 0.3, "the graph to move")
+    app.settle()
+    before = app.space_view()
+    drag((1010, 200), (1080, 150))
+    app.wait(lambda: app.space_view()[3] < before[3] * 0.9, "the graph to be zoomed")
+    app.settle()
+    after = app.space_view()
+    for i in range(3):
+        if abs(before[i] / before[3] - after[i] / after[3]) > 3:
+            raise Failed(f"The origin moved: {before} became {after}")
+
+
+@scenario(document="3d\n")
+def space_stretching(app):
+    """Dragging with Shift in 3D zooms with the origin in place, and one axis if it began there."""
+    stretches_space(app, lambda y: (0, y, 0))
+
+
+@scenario(document="3d\n", preferences=ON_BOX)
+def space_stretching_box(app):
+    """The same at the edges of the box."""
+    stretches_space(app, lambda y: (5, y, -5))
 
 
 @scenario("z=sin(x)", document="3d\nhide-box\n")
@@ -1816,5 +2232,5 @@ def space_ranges(app):
     app.expect("the ranges", lambda: app.lines("to", "to-2"), ["to 2pi", "to-2 3"])
     app.shot()
     unit = 10 / 800
-    app.fingers([(760, 400), (860, 400)], [(710, 400), (910, 400)])
+    app.fingers([(650, 250), (750, 250)], [(600, 250), (800, 250)])  # away from the axes
     app.wait(lambda: app.space_view() and abs(app.space_view()[3] - unit / 2) < 1e-3, "the pinch to zoom")

@@ -76,7 +76,7 @@ void App::addRow(std::size_t at, std::string text) {
 
 void App::removeRow(std::size_t index) {
     const std::size_t end = endOf(rows_, index); // a folder goes with what's in it
-    for (std::size_t i = index; i < end; ++i) plotter_.remove(rows_[i].id);
+    for (std::size_t i = index; i < end; ++i) plotter_.forget(rows_[i].id);
     rows_.erase(rows_.begin() + std::ptrdiff_t(index), rows_.begin() + std::ptrdiff_t(end));
     keepBlankLine();
     changed_ = true;
@@ -115,14 +115,15 @@ std::vector<Input> App::inputs() const {
 
 void App::analyzeRows() {
     changed_ = false;
-    auto results = analyze(inputs(), settings_.degrees, preferences_.simplify, settings_.seed, settings_.complex,
-                           settings_.space);
+    const auto& results = analyzer_.analyze(inputs(), settings_.degrees, preferences_.simplify, settings_.seed,
+                                            settings_.complex, settings_.space);
     for (std::size_t i = 0; i < rows_.size(); ++i) {
         Row& r = rows_[i];
+        if (r.analysis.version == results[i].version) continue;
+        const auto before = std::move(r.analysis.curve);
+        r.analysis = results[i];
         // Curves that didn't change are kept as they are and needn't be replotted.
-        if (r.analysis.curve && results[i].curve && *r.analysis.curve == *results[i].curve)
-            results[i].curve = r.analysis.curve;
-        r.analysis = std::move(results[i]);
+        if (before && r.analysis.curve && *before == *r.analysis.curve) r.analysis.curve = before;
     }
     labels_.clear();
     namedColors_.clear();
@@ -132,6 +133,7 @@ void App::analyzeRows() {
 }
 
 Analysis App::alsoAnalyzed(const std::string& text) const {
+    if (!changed_) return analyzer_.also(text);
     return analyzeAlso(inputs(), text, settings_.degrees, settings_.seed, settings_.complex, settings_.space);
 }
 
@@ -260,7 +262,7 @@ void App::restore(const History::State& state) {
         if (std::any_of(rows.begin(), rows.end(),
                         [&](const Row& r) { return r.id == rows_[i].id; }))
             continue;
-        plotter_.remove(rows_[i].id);
+        plotter_.forget(rows_[i].id);
         removed = true;
         // Without its text, the last line is the blank one again, and the caret stays there.
         if (i + 1 == written) blank = int(i);
@@ -1118,6 +1120,29 @@ void App::drawSliderSettings(Row& r, int focusField) {
 
 // ---------------------------------------------------------------- style menu
 
+// Only for points with coordinates that can change.
+void App::drawDragSettings(const Row& r, Style& s) const {
+    if (settings_.space) return;
+    bool canX = false, canY = false;
+    for (const Point& p : r.analysis.points) {
+        if (&r.columnStyle(p.column) != &s) continue; // from another column of a table
+        canX = canX || isMovable(p.x), canY = canY || isMovable(p.y);
+        if (canX && canY) break;
+    }
+    if (!canX && !canY) return;
+    bool x = s.dragsAlongX(), y = s.dragsAlongY(), any = (canX && x) || (canY && y);
+    if (ImGui::Checkbox("Draggable", &any)) x = y = any;
+    if (any && canX && canY) {
+        ImGui::SameLine();
+        ImGui::Checkbox("X", &x);
+        ImGui::SetItemTooltip("It can be dragged to the sides");
+        ImGui::SameLine();
+        ImGui::Checkbox("Y", &y);
+        ImGui::SetItemTooltip("It can be dragged up and down");
+    }
+    s.drag = x && y ? PointDrag::Both : x ? PointDrag::X : y ? PointDrag::Y : PointDrag::None;
+}
+
 void App::drawStyleMenu(Row& r, Style& s, RowChanges* changes) {
     const InterfaceFont font;
     if (!beginMenu("style")) return;
@@ -1180,6 +1205,7 @@ void App::drawStyleMenu(Row& r, Style& s, RowChanges* changes) {
         }
         ImGui::Checkbox("Connect with lines", &s.connect);
         if (s.connect) slider("Width", s.lineWidth, 1, 12, "%.1f px");
+        drawDragSettings(r, s);
     } else {
         const Curve* curve = r.analysis.curve.get();
         if (r.analysis.canExtend) {

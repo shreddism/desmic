@@ -39,6 +39,8 @@ public:
     Projection(const SpaceView& view, bool perspective, double x, double y, double width, double height);
 
     OnScreen toScreen(const Point& p) const;
+    // How far from there on the screen anything can be that's within `radius` of p.
+    double reach(const Point& p, double radius) const;
     Ray ray(double x, double y) const; // what's seen in that place
     // Pixels on the screen for one of a Mesh in the middle.
     double scale() const { return scale_; }
@@ -48,6 +50,7 @@ public:
     double distance() const; // of the viewer from the center, in pixels of a Mesh
     // For OpenGL, by columns
     std::array<float, 16> matrix() const;
+    bool operator==(const Projection&) const = default;
 
 private:
     Point right_{}, up_{}, toViewer_{};

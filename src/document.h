@@ -110,6 +110,7 @@ struct Preferences {
     bool simplify = true; // calculate with formulas for integrals and other shortcuts
     int plotDetail = 1; // up to kMaxDetail
     bool rememberPlots = true; // and prepare those that may come next
+    bool numbersOnBox = false; // in 3D, on the edges of the box rather than on the axes
     bool space = false; // the last session ended in 3D mode
     bool operator==(const Preferences&) const = default;
 };

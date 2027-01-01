@@ -45,7 +45,7 @@ FetchContent_Declare(imgui
 FetchContent_MakeAvailable(imgui)
 
 # Math core: no GUI dependencies.
-add_library(desmic_core STATIC src/program.cpp src/statistics.cpp src/parser.cpp src/catalog.cpp src/compiler.cpp src/objects.cpp src/complex.cpp src/integrals.cpp src/writer.cpp src/regression.cpp src/formula.cpp src/formula_edit.cpp src/expression.cpp src/document.cpp src/history.cpp src/parallel.cpp src/ranges.cpp src/plot.cpp src/surface.cpp src/camera.cpp src/trace.cpp src/packed.cpp src/plot_cache.cpp src/intersections.cpp src/plotter.cpp)
+add_library(desmic_core STATIC src/program.cpp src/statistics.cpp src/parser.cpp src/catalog.cpp src/compiler.cpp src/objects.cpp src/complex.cpp src/integrals.cpp src/writer.cpp src/regression.cpp src/formula.cpp src/formula_edit.cpp src/expression.cpp src/document.cpp src/history.cpp src/memory_pools.cpp src/parallel.cpp src/ranges.cpp src/plot.cpp src/surface.cpp src/camera.cpp src/trace.cpp src/packed.cpp src/curve_parts.cpp src/plot_cache.cpp src/intersections.cpp src/plotter.cpp)
 target_include_directories(desmic_core PUBLIC src)
 target_link_libraries(desmic_core PUBLIC Threads::Threads)
 

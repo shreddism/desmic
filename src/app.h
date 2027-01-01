@@ -113,6 +113,7 @@ private:
     void dropBlankLine();
     std::vector<Input> inputs() const; // of all rows
     void analyzeRows();
+    Analyzer analyzer_;
     Analysis alsoAnalyzed(const std::string& text) const; // one more line
     void removeRow(std::size_t index);
     void handleUndoKeys();
@@ -150,6 +151,7 @@ private:
     void drawSlider(Row& row);
     void drawSliderSettings(Row& row, int focusField);
     void drawStyleMenu(Row& row, Style& style, RowChanges* changes = nullptr);
+    void drawDragSettings(const Row& row, Style& style) const;
     void drawValues(const Analysis& analysis);
     void drawAction(Row& row);
     void drawBinSettings(Row& row);
@@ -237,6 +239,15 @@ private:
     void convertAxis(bool isX, bool isLog);
     void zoom(double factorX, double factorY, ImVec2 about);
     void scroll(float wheel);
+    // How far the mouse was from the origin when a drag began, and how far it has moved away from it since
+    // then, before this frame and now
+    struct Pull {
+        double from, before, now;
+        Pull operator+(const Pull& o) const { return {from + o.from, before + o.before, now + o.now}; }
+        double factor(double pixel = 1) const; // to zoom by, if the origin is to stay in place
+    };
+    static Pull pullFrom(double origin, double start, double before, double now);
+    void stretch();
     ImVec2 toScreen(double x, double y) const;
     std::pair<double, double> toWorld(ImVec2 p) const;
     // `error` is how far off they may be, in pixels.
@@ -263,21 +274,24 @@ private:
     bool isMovable(const Coordinate& c) const {
         return c.isLiteral() || const_cast<App*>(this)->sliderNamed(c.variable);
     }
-    // Coordinates that aren't finite stay as they are.
-    void movePoint(PointRef ref, const std::array<double, 3>& to);
+    // Whether dragging this point can change its x and y. Never in 3D.
+    std::array<bool, 2> dragsAlong(const Row& row, const Point& point) const;
+    void movePoint(PointRef ref, double x, double y); // as far as it can be dragged
 
     // The same in 3D (space.cpp)
     const View& shownView() const; // of the present mode
     void projectSpace();
     void zoomSpace(double factor);
     void scrollSpace(float wheel);
+    void stretchSpace();
+    void stretchSpaceAxis(Axis axis);
     void panSpace(double dx, double dy);
     void zoomSpaceAxis(double factor, Axis axis, ImVec2 about);
     void panSpaceAxis(Axis axis, ImVec2 from, ImVec2 to);
     void equalizeSpace();
     void handleSpaceMouse(bool hovered);
     void pinchSpace();
-    void dragSpacePoint(ImVec2 to, bool upward);
+    void pinchSpaceAxis(Axis axis);
     std::array<double, 3> inCube(const Point& point) const;
     ImVec2 onScreen(const Point& point) const; // in either mode
     struct SpacePlace {
@@ -291,6 +305,7 @@ private:
     std::vector<Tick> spaceTicks(int axis) const; // in pixels of the cube
     const GraphSettings::Axis& spaceAxis(int axis) const;
     void addSpaceGrid();
+    std::array<double, 3> axisLine(int axis) const; // its middle
     void addSpacePoints(const std::optional<PointRef>& marked);
     void drawSpaceNumbers(ImDrawList* dl) const;
     // Where an axis has its numbers: an edge of the cube, or the axis itself if there's no box.
@@ -304,7 +319,7 @@ private:
         double along(ImVec2 p) const;
     };
     std::optional<NumberedEdge> numberedEdge(int axis) const;
-    Axis spaceAxisNear(ImVec2 p) const;
+    Axis spaceAxisNear(ImVec2 a, ImVec2 b, float reach) const;
     void drawSpaceAxisSettings(int axis);
 
     Plotter& plotter_;
@@ -382,7 +397,11 @@ private:
     std::string rangeText_[6]; // x min, x max, y min, y max, z min, z max
     int editedRange_ = -1;     // the one being typed in
 
-    enum class Drag { None, Pan, Rotate, AlongAxis, Stretch, StretchX, StretchY, Point, Fingers };
+    // AlongAxis and StretchAxis go by dragAxis_, and the latter is only for 3D. Stretch keeps the proportions,
+    // and StretchBoth doesn't.
+    enum class Drag {
+        None, Pan, Rotate, AlongAxis, Stretch, StretchBoth, StretchX, StretchY, StretchAxis, Point, Fingers
+    };
     Drag drag_ = Drag::None;
     bool clicking_ = false; // unless the mouse moves or another finger comes down
     ImVec2 dragStart_;
@@ -396,7 +415,7 @@ private:
     };
     std::vector<Finger> fingers_; // those that came down on the graph
     Axis fingerAxis_ = Axis::None; // the only one they stretch, if any
-    Axis dragAxis_ = Axis::None; // for AlongAxis
+    Axis dragAxis_ = Axis::None; // for AlongAxis and StretchAxis
     // Once scrolling stretches one axis, it stays with it, even if zooming moves the
     // other axis under the mouse.
     Axis scrollAxis_ = Axis::None;

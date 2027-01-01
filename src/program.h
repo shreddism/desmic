@@ -87,6 +87,10 @@ public:
     bool hasRange = false;
 
     bool isLinear() const; // a + b x, so its graph is straight
+    bool isLinearInSpace() const; // a + b x + c y + d z
+
+private:
+    bool isLinearIn(std::size_t count) const; // that many of its inputs
 };
 
 struct Program::Loop {

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "memory_pools.h"
 #include "parallel.h"
 
 namespace desmic {
@@ -22,6 +23,18 @@ constexpr auto kMoving = std::chrono::milliseconds(200), kStill = std::chrono::m
 // Remembered plots up to this size are unpacked right away. For others, that takes a noticeable
 // part of a frame.
 constexpr std::size_t kSmall = 32 << 10;
+
+// Memory is given back this long after the last plot, if they were that large together. For what was
+// dropped, it only has to be long enough for the interface to let go of it as well.
+constexpr auto kQuiet = std::chrono::seconds(1);
+constexpr auto kDropped = std::chrono::milliseconds(100);
+constexpr std::size_t kWorthTidying = std::size_t(32) << 20;
+
+std::size_t bytesOf(const Geometry& g) {
+    auto bytes = [](const auto& v) { return v.size() * sizeof v[0]; };
+    return bytes(g.segments) + bytes(g.parameters) + bytes(g.triangles) + bytes(g.mesh.vertices) +
+           bytes(g.mesh.triangles) + bytes(g.mesh.lines);
+}
 
 } // namespace
 
@@ -82,7 +95,7 @@ View Plotter::request(int id, std::shared_ptr<const Curve> curve, const View& vi
     s.detail = detail;
     const auto now = Clock::now();
     s.refineTime = now - s.requestTime < kMoving ? now + kStill : now;
-    s.requestTime = now;
+    s.requestTime = lastRequest_ = now;
     s.remembered = found && found->plot->bytes() > kSmall ? found->plot : nullptr;
     s.pending = !found || s.remembered;
     s.expected = found ? Seconds(0) : s.cost[draftFor(s)];
@@ -111,6 +124,65 @@ void Plotter::remove(int id) {
         intersectionsPending_ = true;
     }
     wake_.notify_one();
+}
+
+void Plotter::forget(int id) {
+    remove(id);
+    {
+        std::lock_guard lock(mutex_);
+        drop(cache_.forget(id));
+        // Those would be added later.
+        for (const Preparing& p : preparing_) *p.stop = true;
+    }
+    wake_.notify_one();
+}
+
+void Plotter::clear() {
+    {
+        std::lock_guard lock(mutex_);
+        for (auto& [id, s] : slots_)
+            if (s.refining) *s.refining = true;
+        slots_.clear();
+        for (const Preparing& p : preparing_) *p.stop = true;
+        upcoming_.clear();
+        begun_.clear();
+        intersections_ = nullptr;
+        intersectionsPending_ = intersected_ >= 0;
+        drop(cache_.clear());
+    }
+    parts_.clear();
+    wake_.notify_one();
+}
+
+void Plotter::drop(PlotCache::Entries entries) {
+    if (entries.empty()) return;
+    dropped_.splice(dropped_.end(), entries);
+    dropTime_ = Clock::now();
+}
+
+// When to give memory back, if there's any reason to.
+std::optional<Plotter::Clock::time_point> Plotter::tidyTime() const {
+    if (dropTime_) return *dropTime_ + kDropped;
+    if (plottedBytes_ >= kWorthTidying) return lastPlot_ + kQuiet;
+    // That goes on for as long as a slider is playing.
+    if (plottedBytes_ + unpackedBytes_ >= kWorthTidying) return std::max(lastPlot_, lastRequest_) + kQuiet;
+    return std::nullopt;
+}
+
+// Called with the lock, and returns with it.
+void Plotter::tidy(std::unique_lock<std::mutex>& lock) {
+    dropTime_ = std::nullopt;
+    plottedBytes_ = unpackedBytes_ = 0;
+    PlotCache::Entries dropped = std::exchange(dropped_, {});
+    lock.unlock();
+    dropped.clear();
+    parts_.clear();
+    // Plots need a lot of memory for a moment, on many threads. What those keep for later can add up to
+    // more than everything that's in use.
+    askForPools();
+    tidyHelpers();
+    lock.lock();
+    wake_.notify_all();
 }
 
 void Plotter::intersect(int id) {
@@ -174,10 +246,12 @@ void Plotter::remember(bool on) {
     if (on == remembers_) return;
     remembers_ = on;
     if (on) return;
-    cache_.clear();
+    drop(cache_.clear());
+    parts_.clear();
     upcoming_.clear();
     begun_.clear();
     for (const Preparing& p : preparing_) *p.stop = true;
+    wake_.notify_one();
 }
 
 void Plotter::prepare(std::vector<Upcoming> upcoming, std::size_t first) {
@@ -243,12 +317,15 @@ void Plotter::prepareNext(std::unique_lock<std::mutex>& lock, std::size_t index)
         const auto& curve = analyses[i].curve;
         if (!curve || !next.lines->visible[i] || cache_.find(*curve, next.view, detail)) continue;
         lock.unlock();
-        auto geometry = std::make_shared<const Geometry>(plot(*curve, next.view, detail));
+        auto geometry = std::make_shared<const Geometry>(plot(*curve, next.view, detail, &parts_));
         auto packed = *stop ? nullptr : std::make_shared<const PackedGeometry>(*geometry);
         lock.lock();
+        plottedBytes_ += bytesOf(*geometry);
+        lastPlot_ = Clock::now();
         if (*stop) break;
         upcomingBytes_ += packed->bytes();
-        cache_.add(curve, next.view, detail, std::move(packed));
+        cache_.add(curve, next.view, detail, std::move(packed),
+                   i < next.lines->ids.size() ? next.lines->ids[i] : -1);
         // It may have become what's on the screen meanwhile.
         for (auto& [id, s] : slots_) {
             if ((s.requested <= s.resultRequest && !s.draft) || s.detail != detail ||
@@ -343,6 +420,7 @@ void Plotter::showRemembered(std::unique_lock<std::mutex>& lock, int id, Slot& s
     auto geometry = std::make_shared<const Geometry>(packed->unpack());
     lock.lock();
 
+    unpackedBytes_ += bytesOf(*geometry);
     const auto it = slots_.find(id);
     if (it == slots_.end() || it->second.serial != serial) return;
     --it->second.running;
@@ -358,6 +436,7 @@ void Plotter::plotSlot(std::unique_lock<std::mutex>& lock, int id, Slot& slot, b
     const int fullDetail = slot.detail, draft = refine ? 0 : draftFor(slot);
     const double detail = std::ldexp(fullDetail, -draft);
     const std::uint64_t serial = slot.serial, request = slot.requested;
+    CurveParts* const parts = remembers_ ? &parts_ : nullptr;
     const Stop stop = std::make_shared<std::atomic<bool>>(false);
     if (refine) slot.refining = stop;
     else slot.pending = false, ++slot.running;
@@ -369,11 +448,14 @@ void Plotter::plotSlot(std::unique_lock<std::mutex>& lock, int id, Slot& slot, b
     {
         const Urgent urgent;
         const Stoppable stoppable(*stop);
-        geometry = std::make_shared<const Geometry>(plot(*curve, view, detail));
+        geometry = std::make_shared<const Geometry>(plot(*curve, view, detail, parts));
     }
-    const Seconds cost = Clock::now() - start;
+    const auto end = Clock::now();
+    const Seconds cost = end - start;
     lock.lock();
 
+    plottedBytes_ += bytesOf(*geometry);
+    lastPlot_ = end;
     if (*stop) return; // there's something newer
     if (const auto it = slots_.find(id); it != slots_.end() && it->second.serial == serial) {
         Slot& s = it->second;
@@ -396,7 +478,9 @@ void Plotter::plotSlot(std::unique_lock<std::mutex>& lock, int id, Slot& slot, b
     auto packed = std::make_shared<const PackedGeometry>(*geometry);
     geometry.reset();
     lock.lock();
-    if (remembers_) cache_.add(curve, view, fullDetail, std::move(packed));
+    // It may be gone by now, along with everything else that belonged to it.
+    if (const auto it = slots_.find(id); it == slots_.end() || it->second.serial != serial) return;
+    if (remembers_) cache_.add(curve, view, fullDetail, std::move(packed), id);
 }
 
 void Plotter::work() {
@@ -413,10 +497,20 @@ void Plotter::work() {
             plotSlot(lock, id, *draft, true);
         } else if (nextUpcoming(upcoming)) {
             prepareNext(lock, upcoming);
-        } else if (const auto next = nextDraftTime()) {
-            wake_.wait_until(lock, *next);
         } else {
-            wake_.wait(lock);
+            const auto next = nextDraftTime(), tidying = tidyTime();
+            constexpr auto kNever = Clock::time_point::max();
+            if (tidying && *tidying <= Clock::now()) {
+                tidy(lock);
+            } else if (poolIsDue()) {
+                lock.unlock();
+                emptyPool();
+                lock.lock();
+            } else if (next || tidying) {
+                wake_.wait_until(lock, std::min(next.value_or(kNever), tidying.value_or(kNever)));
+            } else {
+                wake_.wait(lock);
+            }
         }
     }
 }

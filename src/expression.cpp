@@ -437,8 +437,28 @@ private:
         }
     }
 
-    // As a condition for each member of a family.
+    // As a condition for each member of a family. For lists of points, this is called for each one, and
+    // mostly has the same result: `{L > 2}` doesn't depend on where a point is.
     Val restriction(const Env& env) {
+        if (!restrictionNames_) {
+            restrictionNames_.emplace();
+            for (const auto& group : restrictions_)
+                for (const NodePtr& condition : group) collectNames(*condition, {}, *restrictionNames_);
+        }
+        std::vector<std::optional<Val>> uses;
+        for (const std::string& name : *restrictionNames_) {
+            const auto found = env.find(name);
+            uses.push_back(found == env.end() ? std::nullopt : std::optional(found->second));
+        }
+        if (lastRestriction_ && uses == lastUses_) return *lastRestriction_;
+        const std::uint64_t drawn = c_.randomNumbers();
+        const Val all = newRestriction(env);
+        lastUses_ = std::move(uses);
+        // Each point has its own random numbers.
+        lastRestriction_ = c_.randomNumbers() == drawn ? std::optional(all) : std::nullopt;
+        return all;
+    }
+    Val newRestriction(const Env& env) {
         Val all = c_.always();
         for (const auto& group : restrictions_) {
             std::optional<Val> any;
@@ -589,14 +609,17 @@ private:
         if (c_.isConstant(difference)) return;
         if (!c_.isConstant(condition))
             space.surfaces.push_back({Surface::Implicit, c_.emitSpace(difference), {}, {}, 2, emitCondition(condition)});
-        else if (c_.constantValue(condition) != 0)
+        else if (c_.constantValue(condition) != 0) {
             space.surfaces.push_back({Surface::Implicit, c_.emitSpace(difference)});
+            space.surfaces.back().flat = isPlane(space.surfaces.back().x);
+        }
     }
 
     void addHeight(Space& space, int axis, int value, int condition) {
         const int shown = restricted(condition, value);
         if (c_.isConstant(shown) && std::isnan(c_.constantValue(shown))) return;
         space.surfaces.push_back({Surface::Height, c_.emitSpace(shown), {}, {}, axis});
+        space.surfaces.back().flat = isPlane(space.surfaces.back().x);
     }
 
     // As coordinates along an axis, for each of the other two.
@@ -633,6 +656,8 @@ private:
         }
         setCurve(std::move(curve));
     }
+
+    bool isPlane(const Program& p) const { return context_.simplify && p.isLinearInSpace(); }
 
     void setCurve(Curve curve) {
         result_.kind = Kind::Curve;
@@ -1345,6 +1370,9 @@ private:
     Compiler c_;
     std::vector<NodePtr> sides_;
     std::vector<std::vector<NodePtr>> restrictions_;
+    std::optional<std::set<std::string>> restrictionNames_; // that they mention
+    std::vector<std::optional<Val>> lastUses_; // what those stood for the last time
+    std::optional<Val> lastRestriction_;       // and the result
     std::vector<std::string> parameters_{"t"}; // of points on this line that move
 };
 
@@ -1411,15 +1439,29 @@ struct List {
     std::vector<Statement> statements;
     Definitions defs;
     std::set<std::string> functions;
+    std::set<std::string> repeated; // names defined more than once
 };
 
-List readList(std::span<const Input> lines, bool complex, bool space) {
+constexpr std::size_t kNew = std::size_t(-1);
+
+// If given, `from` has the places that lines had in the list before, or kNew. That needs the same
+// settings, and what's still valid moves from there.
+List readList(std::span<const Input> lines, bool complex, bool space, List before = {},
+              std::span<const std::size_t> from = {}) {
     List list;
-    auto& [statements, defs, functions] = list;
+    auto& [statements, defs, functions, repeated] = list;
     bool definesTheta = false;
-    for (const Input& line : lines) {
-        Statement& s = statements.emplace_back(
-            line.columns.empty() && !line.isFolder ? readStatement(line.text, space) : Statement{});
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const Input& line = lines[i];
+        Statement& s = statements.emplace_back();
+        if (!from.empty() && from[i] != kNew) {
+            s = std::move(before.statements[from[i]]);
+            // Whether it's one of these is up to the other lines.
+            if (std::exchange(s.polar, false)) s.defines = "r";
+            if (std::exchange(s.spherical, false)) s.defines = "rho";
+        } else if (line.columns.empty() && !line.isFolder) {
+            s = readStatement(line.text, space);
+        }
         if (complex && s.defines == "i") {
             s.defines.clear();
             s.error = "'i' is the imaginary unit in complex mode, so this needs another name";
@@ -1427,7 +1469,6 @@ List readList(std::span<const Input> lines, bool complex, bool space) {
         definesTheta |= s.defines == "theta";
     }
 
-    std::set<std::string> repeated;
     auto define = [&](const std::string& name) {
         if (!defs.try_emplace(name).second) repeated.insert(name);
     };
@@ -1448,12 +1489,21 @@ List readList(std::span<const Input> lines, bool complex, bool space) {
         define(s.defines);
         if (!s.params.empty()) functions.insert(s.defines);
     }
+    const bool sameFunctions = functions == before.functions;
+    auto isKnown = [&](std::size_t i, const std::string& name) {
+        if (from.empty() || from[i] == kNew || !sameFunctions) return false;
+        if (repeated.contains(name) || before.repeated.contains(name)) return false;
+        const auto def = before.defs.find(name);
+        if (def == before.defs.end()) return false; // r = ... was a polar curve
+        defs[name] = std::move(def->second);
+        return true;
+    };
     for (std::size_t i = 0; i < lines.size(); ++i) {
         const Statement& s = statements[i];
         for (const Column& column : lines[i].columns)
-            if (const std::string name = columnName(column.header); !name.empty())
+            if (const std::string name = columnName(column.header); !name.empty() && !isKnown(i, name))
                 defs[name] = columnDefinition(column, functions);
-        if (s.defines.empty()) continue;
+        if (s.defines.empty() || isKnown(i, s.defines)) continue;
         Definition& def = defs[s.defines];
         def.params = s.params;
         try {
@@ -1475,71 +1525,249 @@ bool mentionsRandom(const Statement& s) {
     });
 }
 
-// Those before `first` are only read, unless others need them.
-std::vector<Analysis> analyzeFrom(std::size_t first, std::span<const Input> lines, bool degrees,
-                                  bool simplify, std::uint64_t seed, bool complex, bool space) {
-    if (complex) degrees = false;
-    List list = readList(lines, complex, space);
-    auto& [statements, defs, functions] = list;
-    std::vector<Analysis> results(lines.size());
-    const Context context{defs, functions, degrees, simplify, seed, complex, space};
-    auto attempt = [&](std::size_t i, auto action) {
-        Analysis& a = results[i];
+// Calls action(result), which may fail.
+template <class Action>
+void attempt(Analysis& a, const Context& context, Action action) {
+    try {
+        action(a);
+    } catch (const Failure& f) {
+        Analysis failed;
+        failed.kind = Kind::Error;
+        failed.error = f.message;
+        failed.missing = f.missing;
+        failed.needsComplex = f.needsComplex || (!context.complex && f.missing == "i");
+        failed.needsSpace = f.needsSpace || (!context.space && f.missing == "z");
+        failed.parameter = std::move(a.parameter);
+        failed.parameter2 = std::move(a.parameter2);
+        failed.isSurface = a.isSurface;
+        failed.columns = std::move(a.columns);
+        a = std::move(failed);
+    }
+}
+
+// `copies` is how many lines above this one have the same text.
+Analysis analyzeLine(const Statement& s, const Input& line, const Context& context, std::size_t copies) {
+    Analysis result;
+    attempt(result, context, [&](Analysis& a) {
+        if (!s.error.empty()) fail(s.error);
+        if (line.isFolder) a.kind = Kind::Folder;
+        else if (line.columns.empty() && isNote(line.text)) a.kind = Kind::Note;
+        else if (!line.columns.empty() || s.tokens.size() > 1)
+            StatementAnalyzer(s, line, context, a, copies).run();
+    });
+    return result;
+}
+
+void addHints(Analysis& a, const Statement& s) {
+    a.hasDerivative = a.kind != Kind::Error && mentionsDerivative(s);
+    a.isRandom = a.kind != Kind::Error && mentionsRandom(s);
+}
+
+bool isRegression(const Statement& s) {
+    return s.error.empty() && !s.relations.empty() && s.relations[0].text == "~";
+}
+
+void addNames(const std::vector<Token>& tokens, std::vector<std::string>& names) {
+    for (const Token& t : tokens)
+        if (t.type == Tok::Name) names.push_back(t.text);
+}
+
+// All names that a line may look up, some of them more than once.
+std::vector<std::string> namesIn(const Input& line, const Statement& s) {
+    std::vector<std::string> names;
+    addNames(s.tokens, names);
+    auto addFrom = [&](const std::string& text) {
+        if (isBlank(text)) return;
         try {
-            action(a);
-        } catch (const Failure& f) {
-            Analysis failed;
-            failed.kind = Kind::Error;
-            failed.error = f.message;
-            failed.missing = f.missing;
-            failed.needsComplex = f.needsComplex || (!complex && f.missing == "i");
-            failed.needsSpace = f.needsSpace || (!space && f.missing == "z");
-            failed.parameter = std::move(a.parameter);
-            failed.parameter2 = std::move(a.parameter2);
-            failed.isSurface = a.isSurface;
-            failed.columns = std::move(a.columns);
-            a = std::move(failed);
+            addNames(tokenize(text), names);
+        } catch (const Failure&) {
         }
     };
-    // Regressions go first, because what they find can be used everywhere.
-    for (std::size_t i = 0; i < lines.size(); ++i) {
-        const Statement& s = statements[i];
-        if (!s.error.empty() || s.relations.empty() || s.relations[0].text != "~") continue;
-        attempt(i, [&](Analysis& a) { StatementAnalyzer(s, lines[i], context, a).regression(); });
-        for (const auto& [name, value] : results[i].fitted)
-            defs.insert_or_assign(name, constantDefinition(value));
+    for (const auto& text : line.bounds) addFrom(text);
+    for (const auto& text : line.bounds2) addFrom(text);
+    for (const Column& column : line.columns) {
+        addFrom(column.header);
+        for (const std::string& cell : column.cells) addFrom(cell);
     }
-    for (std::size_t i = first; i < lines.size(); ++i) {
-        const Statement& s = statements[i];
-        std::size_t copies = 0; // above this one
-        if (s.defines.empty() && mentionsRandom(s))
-            for (std::size_t k = 0; k < i; ++k) copies += lines[k].text == lines[i].text;
-        attempt(i, [&](Analysis& a) {
-            if (!s.error.empty()) fail(s.error);
-            if (a.kind != Kind::Empty) return; // a regression
-            if (lines[i].isFolder) a.kind = Kind::Folder;
-            else if (lines[i].columns.empty() && isNote(lines[i].text)) a.kind = Kind::Note;
-            else if (!lines[i].columns.empty() || s.tokens.size() > 1)
-                StatementAnalyzer(s, lines[i], context, a, copies).run();
-        });
-        results[i].hasDerivative = results[i].kind != Kind::Error && mentionsDerivative(s);
-        results[i].isRandom = results[i].kind != Kind::Error && mentionsRandom(s);
-    }
-    return results;
+    return names;
+}
+
+std::vector<std::string> definedIn(const Input& line, const Statement& s) {
+    std::vector<std::string> names;
+    if (!s.defines.empty()) names.push_back(s.defines);
+    for (const Column& column : line.columns)
+        if (std::string name = columnName(column.header); !name.empty()) names.push_back(std::move(name));
+    return names;
 }
 
 } // namespace
 
+struct Analyzer::Memory {
+    struct Settings {
+        bool degrees, simplify;
+        std::uint64_t seed;
+        bool complex, space;
+        bool operator==(const Settings&) const = default;
+    };
+    std::optional<Settings> settings; // none if there's nothing yet
+    std::vector<Input> lines;
+    List list;
+    std::vector<std::vector<std::string>> names, defined; // in each line, and by it
+    std::vector<std::size_t> copies;
+    std::vector<Analysis> results;
+    std::uint64_t version = 0;
+
+    Context context() const {
+        return {list.defs, list.functions, settings->degrees, settings->simplify, settings->seed,
+                settings->complex, settings->space};
+    }
+    void update(std::span<const Input> all, const Settings& with);
+};
+
+void Analyzer::Memory::update(std::span<const Input> all, const Settings& with) {
+    const Memory before = std::move(*this);
+    version = before.version;
+    const bool same = before.settings == with;
+    settings = std::nullopt; // in case that this doesn't get to its end
+
+    // Mostly, there's a change in one place, and what's above and below it stays.
+    const std::size_t count = all.size(), old = same ? before.lines.size() : 0;
+    std::vector<std::size_t> from(count, kNew);
+    std::vector<char> stays(before.lines.size(), false);
+    std::size_t top = 0, bottom = 0;
+    while (top < std::min(count, old) && all[top] == before.lines[top]) from[top] = top, ++top;
+    while (bottom < std::min(count, old) - top && all[count - 1 - bottom] == before.lines[old - 1 - bottom])
+        from[count - 1 - bottom] = old - 1 - bottom, ++bottom;
+    for (const std::size_t i : from)
+        if (i != kNew) stays[i] = true;
+
+    // Lines can look for these without mentioning them.
+    auto parameters = [](const List& l) {
+        std::vector<bool> defined;
+        for (const char* name : {"t", "u", "v", "theta", "phi"}) defined.push_back(l.defs.contains(name));
+        return defined;
+    };
+    const auto parametersBefore = parameters(before.list);
+    lines.assign(all.begin(), all.end());
+    list = readList(lines, with.complex, with.space, std::move(const_cast<Memory&>(before).list), from);
+    names.resize(count), defined.resize(count), copies.assign(count, 0), results.resize(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const Statement& s = list.statements[i];
+        names[i] = from[i] == kNew ? namesIn(lines[i], s) : before.names[from[i]];
+        defined[i] = definedIn(lines[i], s);
+        if (s.defines.empty() && mentionsRandom(s))
+            for (std::size_t k = 0; k < i; ++k) copies[i] += lines[k].text == lines[i].text;
+    }
+    const bool everything = !same || parameters(list) != parametersBefore;
+
+    // Names that stand for something else now, or need one that does
+    std::map<std::string_view, std::vector<std::string_view>> users;
+    for (std::size_t i = 0; i < count; ++i)
+        for (const std::string& name : defined[i])
+            for (const std::string& needed : names[i]) users[needed].push_back(name);
+    std::set<std::string, std::less<>> affected;
+    auto affect = [&](std::string_view first) {
+        std::vector<std::string_view> next{first};
+        while (!next.empty()) {
+            const std::string_view name = next.back();
+            next.pop_back();
+            if (!affected.emplace(name).second) continue;
+            if (const auto def = list.defs.find(std::string(name)); def != list.defs.end()) def->second.forget();
+            if (const auto found = users.find(name); found != users.end())
+                next.insert(next.end(), found->second.begin(), found->second.end());
+        }
+    };
+    if (everything) {
+        for (const auto& [name, def] : list.defs) def.forget();
+    } else {
+        for (std::size_t i = 0; i < before.lines.size(); ++i) {
+            if (stays[i]) continue;
+            for (const std::string& name : before.defined[i]) affect(name);
+            for (const auto& [name, value] : before.results[i].fitted) affect(name);
+        }
+        for (std::size_t i = 0; i < count; ++i)
+            if (from[i] == kNew)
+                for (const std::string& name : defined[i]) affect(name);
+    }
+    auto isSame = [&](std::size_t i) {
+        return !everything && from[i] != kNew && copies[i] == before.copies[from[i]] &&
+               std::none_of(names[i].begin(), names[i].end(), [&](const auto& name) { return affected.contains(name); });
+    };
+    auto finish = [&](std::size_t i) {
+        addHints(results[i], list.statements[i]);
+        results[i].version = ++version;
+    };
+
+    const Context context{list.defs, list.functions, with.degrees, with.simplify, with.seed, with.complex, with.space};
+    // Regressions go first, because what they find can be used everywhere.
+    for (std::size_t i = 0; i < count; ++i) {
+        const Statement& s = list.statements[i];
+        if (!isRegression(s)) continue;
+        static const std::vector<std::pair<std::string, double>> kNone;
+        const auto& fitted = from[i] == kNew ? kNone : before.results[from[i]].fitted;
+        if (isSame(i)) {
+            results[i] = before.results[from[i]];
+        } else {
+            attempt(results[i], context, [&](Analysis& a) { StatementAnalyzer(s, lines[i], context, a).regression(); });
+            finish(i);
+            if (results[i].fitted != fitted) {
+                for (const auto& [name, value] : fitted) affect(name);
+                for (const auto& [name, value] : results[i].fitted) affect(name);
+            }
+        }
+        for (const auto& [name, value] : results[i].fitted)
+            list.defs.insert_or_assign(name, constantDefinition(value));
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        const Statement& s = list.statements[i];
+        if (isRegression(s)) continue;
+        if (isSame(i)) {
+            results[i] = before.results[from[i]];
+            continue;
+        }
+        results[i] = analyzeLine(s, lines[i], context, copies[i]);
+        finish(i);
+    }
+    settings = with;
+}
+
+Analyzer::Analyzer() : memory_(std::make_unique<Memory>()) {}
+Analyzer::~Analyzer() = default;
+
+const std::vector<Analysis>& Analyzer::analyze(std::span<const Input> lines, bool degrees, bool simplify,
+                                               std::uint64_t seed, bool complex, bool space) {
+    memory_->update(lines, {degrees && !complex, simplify, seed, complex, space});
+    return memory_->results;
+}
+
+Analysis Analyzer::also(const std::string& text) const {
+    if (!memory_->settings) return desmic::analyze(std::vector{text})[0];
+    const Memory& m = *memory_;
+    const auto& [degrees, simplify, seed, complex, space] = *m.settings;
+    const Statement s = readStatement(text, space);
+    // It would change what the others mean.
+    if (!s.defines.empty() || isRegression(s)) return analyzeAlso(m.lines, text, degrees, seed, complex, space);
+    Input line;
+    line.text = text;
+    const std::size_t copies = std::size_t(std::count_if(m.lines.begin(), m.lines.end(),
+                                                         [&](const Input& l) { return l.text == text; }));
+    Analysis result = analyzeLine(s, line, m.context(), copies);
+    addHints(result, s);
+    return result;
+}
+
 std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees, bool simplify,
                               std::uint64_t seed, bool complex, bool space) {
-    return analyzeFrom(0, lines, degrees, simplify, seed, complex, space);
+    Analyzer analyzer;
+    analyzer.analyze(lines, degrees, simplify, seed, complex, space);
+    return std::move(analyzer.memory_->results);
 }
 
 Analysis analyzeAlso(std::span<const Input> lines, const std::string& text, bool degrees,
                      std::uint64_t seed, bool complex, bool space) {
     std::vector<Input> all(lines.begin(), lines.end());
     all.emplace_back().text = text;
-    return std::move(analyzeFrom(lines.size(), all, degrees, true, seed, complex, space).back());
+    return std::move(analyze(all, degrees, true, seed, complex, space).back());
 }
 
 std::string definedName(const std::string& line) { return readStatement(line).defines; }
@@ -1554,7 +1782,7 @@ std::string renamed(const std::string& line, const std::string& name) {
 Written writeDerivatives(std::span<const Input> lines, std::size_t index, bool degrees,
                          bool complex, bool space) {
     if (complex) degrees = false;
-    const auto [statements, defs, functions] = readList(lines, complex, space);
+    const auto [statements, defs, functions, repeated] = readList(lines, complex, space);
     const Statement& s = statements[index];
     std::set<std::string> names;
     for (const Statement& other : statements)

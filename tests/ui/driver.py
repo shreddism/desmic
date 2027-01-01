@@ -155,14 +155,14 @@ def write_png(path, pixels):
 class App:
     """A running desmic. `document` is what it finds as its last session."""
 
-    def __init__(self, binary, folder, document="", inject=None):
+    def __init__(self, binary, folder, document="", inject=None, preferences=""):
         self.binary, self.folder, self.inject = os.path.abspath(binary), folder, inject
         self.data = os.path.join(folder, "data", "desmic")
         os.makedirs(self.data)
         os.makedirs(os.path.join(folder, "runtime"), mode=0o700)
         space = document.startswith("3d\n")
         with open(self.path("preferences"), "w") as f:
-            f.write(f"expression-size {TEXT_SIZE}\n" + ("3d\n" if space else ""))
+            f.write(f"expression-size {TEXT_SIZE}\n" + ("3d\n" if space else "") + preferences)
         self.shots = 0
         self.pipe = None
         if document:

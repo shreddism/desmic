@@ -1,5 +1,6 @@
 #include "camera.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <numbers>
@@ -14,14 +15,16 @@ constexpr double kRadius = 700;    // around the center, everything is within th
 constexpr double kDistance = 3200; // of the viewer
 constexpr double kMargin = 1.02;   // around the cube, for its numbers
 
+// How far dragging by a pixel rotates the graph, in degrees
+constexpr double kDragSpeed = 0.15;
+
 double dot(const SpacePoint& a, const SpacePoint& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 
 } // namespace
 
 void SpaceView::rotate(double dx, double dy) {
-    constexpr double kPerPixel = 0.4;
-    turn = std::remainder(turn - dx * kPerPixel, 360);
-    tilt = std::clamp(tilt + dy * kPerPixel, -90.0, 90.0);
+    turn = std::remainder(turn - dx * kDragSpeed, 360);
+    tilt = std::clamp(tilt + dy * kDragSpeed, -90.0, 90.0);
 }
 
 Projection::Projection(const SpaceView& view, bool perspective, double x, double y, double width,
@@ -42,6 +45,13 @@ Projection::OnScreen Projection::toScreen(const Point& p) const {
     const double toward = dot(p, toViewer_), w = 1 - toward * nearness_;
     if (!(w > 0.05)) return {0, 0, 0, false};
     return {centerX_ + scale_ * dot(p, right_) / w, centerY_ - scale_ * dot(p, up_) / w, -toward, true};
+}
+
+double Projection::reach(const Point& p, double radius) const {
+    const double w = 1 - dot(p, toViewer_) * nearness_, least = w - radius * nearness_;
+    if (!(least > 0.05)) return HUGE_VAL;
+    const double out = std::hypot(dot(p, right_), dot(p, up_));
+    return scale_ * radius * (w + out * nearness_) / (w * least);
 }
 
 Projection::Ray Projection::ray(double x, double y) const {
@@ -86,22 +96,45 @@ std::optional<SpaceTrace> trace(const Mesh& mesh, const Projection& projection, 
     std::optional<SpaceTrace> best;
     if (const auto hit = firstHit(mesh, ray.origin, ray.direction, kLimit))
         best = SpaceTrace{hit->at, projection.toScreen(hit->at).depth};
-    double closest = reach;
-    std::optional<SpaceTrace> line;
-    for (const Mesh::Line& l : mesh.lines) {
-        const auto a = projection.toScreen({l.ax, l.ay, l.az}), b = projection.toScreen({l.bx, l.by, l.bz});
-        if (!a.visible || !b.visible) continue;
-        const double dx = b.x - a.x, dy = b.y - a.y, square = dx * dx + dy * dy;
-        const double t = square > 0 ? std::clamp(((x - a.x) * dx + (y - a.y) * dy) / square, 0.0, 1.0) : 0;
-        const double distance = std::hypot(a.x + t * dx - x, a.y + t * dy - y);
-        if (distance >= closest) continue;
-        const SpacePoint at{l.ax + t * (l.bx - l.ax), l.ay + t * (l.by - l.ay), l.az + t * (l.bz - l.az)};
-        if (std::max({std::fabs(at[0]), std::fabs(at[1]), std::fabs(at[2])}) > kLimit) continue;
-        closest = distance;
-        line = SpaceTrace{at, projection.toScreen(at).depth};
+    double closest = reach * reach;
+    const Mesh::Line* line = nullptr;
+    double along = 0;
+    // Whether any of these can be that close
+    auto isNear = [&](const Mesh::Extent& e) {
+        Projection::Point middle;
+        double square = 0;
+        for (std::size_t i = 0; i < 3; ++i) {
+            middle[i] = (e.low[i] + e.high[i]) / 2.0;
+            square += (e.high[i] - middle[i]) * (e.high[i] - middle[i]);
+        }
+        const auto at = projection.toScreen(middle);
+        const double most = std::sqrt(closest) + projection.reach(middle, std::sqrt(square));
+        return !((at.x - x) * (at.x - x) + (at.y - y) * (at.y - y) > most * most);
+    };
+    for (std::size_t group = 0; group < mesh.lineExtents.size(); ++group) {
+        if (!isNear(mesh.lineExtents[group])) continue;
+        const std::size_t first = group * Mesh::kLinesTogether;
+        for (std::size_t i = first; i < std::min(first + Mesh::kLinesTogether, mesh.lines.size()); ++i) {
+            const Mesh::Line& l = mesh.lines[i];
+            const auto a = projection.toScreen({l.ax, l.ay, l.az}), b = projection.toScreen({l.bx, l.by, l.bz});
+            if (!a.visible || !b.visible) continue;
+            const double dx = b.x - a.x, dy = b.y - a.y, square = dx * dx + dy * dy;
+            const double t = square > 0 ? std::clamp(((x - a.x) * dx + (y - a.y) * dy) / square, 0.0, 1.0) : 0;
+            const double offX = a.x + t * dx - x, offY = a.y + t * dy - y, distance = offX * offX + offY * offY;
+            if (distance >= closest) continue;
+            const double at[] = {l.ax + t * (l.bx - l.ax), l.ay + t * (l.by - l.ay), l.az + t * (l.bz - l.az)};
+            if (std::max({std::fabs(at[0]), std::fabs(at[1]), std::fabs(at[2])}) > kLimit) continue;
+            closest = distance;
+            line = &l;
+            along = t;
+        }
     }
+    if (!line) return best;
+    const SpacePoint at{line->ax + along * (line->bx - line->ax), line->ay + along * (line->by - line->ay),
+                        line->az + along * (line->bz - line->az)};
+    const double depth = projection.toScreen(at).depth;
     // Unless it's clearly behind
-    if (line && (!best || line->depth < best->depth + 8)) return line;
+    if (!best || depth < best->depth + 8) return SpaceTrace{at, depth};
     return best;
 }
 

@@ -1,13 +1,17 @@
 #include "surface.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <numbers>
 #include <utility>
 #include <vector>
 
+#include "curve_parts.h"
 #include "parallel.h"
 #include "ranges.h"
 
@@ -20,10 +24,11 @@ constexpr int kCells = 96;                 // along each axis, for a detail of 1
 constexpr int kBisections = 24;
 
 struct Vec {
-    double x = kNaN, y = kNaN, z = kNaN;
+    double x, y, z;
     bool finite() const { return std::isfinite(x) && std::isfinite(y) && std::isfinite(z); }
     double operator[](int i) const { return i == 0 ? x : i == 1 ? y : z; }
 };
+constexpr Vec kNowhere{kNaN, kNaN, kNaN};
 Vec operator+(Vec a, Vec b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 Vec operator-(Vec a, Vec b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 Vec operator*(Vec a, double s) { return {a.x * s, a.y * s, a.z * s}; }
@@ -37,6 +42,10 @@ Vec normalized(Vec a) {
     const double size = length(a);
     return size > 0 && std::isfinite(size) ? a * (1 / size) : Vec{0, 0, 0};
 }
+
+// For large arrays, filling them with zeros first would be a noticeable part of the work.
+template <class T> using Unfilled = std::unique_ptr<T[]>;
+template <class T> Unfilled<T> unfilled(std::size_t n) { return std::make_unique_for_overwrite<T[]>(n); }
 
 bool isInside(Vec p) {
     constexpr double kMost = kHalf * (1 + 1e-9);
@@ -63,7 +72,8 @@ struct Frame {
 using GridEval = std::function<void(const double*, const double*, Vec*, std::size_t)>;
 
 // Divides the parameters into a grid. Where the surface ends, or leaves the cube, or jumps, the edges
-// of the grid are cut exactly there.
+// of the grid are cut exactly there. Calculating the surface is often the smaller part of the work,
+// so threads share the rest as well. What they make is put together in the order of the grid.
 class GridMesher {
 public:
     GridMesher(const GridEval& eval, const double (&from)[2], const double (&to)[2], Mesh& out)
@@ -73,7 +83,7 @@ public:
     void run(int cells, int most) {
         sample(cells);
         while (2 * n_ <= most && isCoarse() && !stopped()) sample(2 * n_);
-        if (std::none_of(inside_.begin(), inside_.end(), [](char i) { return i; })) return;
+        if (std::none_of(inside_.get(), inside_.get() + size(), [](char i) { return i; })) return;
         findCuts();
         locateCuts();
         if (stopped()) return;
@@ -86,6 +96,7 @@ private:
     // Where an edge of the grid is cut, coming from either end. A side that isn't there has no vertex.
     struct Cut {
         std::size_t a, b; // ends
+        int step;         // which of kSteps leads from one to the other
         bool jump;        // both ends are inside
         double ua, va, ub, vb;
         Vec pa, pb;
@@ -95,8 +106,20 @@ private:
     static constexpr double kJump = 40; // pixels; smaller ones look like something steep
 
     std::size_t at(int i, int j) const { return std::size_t(j) * std::size_t(n_ + 1) + std::size_t(i); }
+    std::size_t size() const { return at(0, n_ + 1); }
     double u(int i) const { return from_[0] + (to_[0] - from_[0]) * i / n_; }
     double v(int j) const { return from_[1] + (to_[1] - from_[1]) * j / n_; }
+
+    // Calls f(part, first, last) for the first `count` rows, with enough of them in each part to be
+    // worth it.
+    int rowsTogether() const { return std::max(1, 1024 / (n_ + 1)); }
+    std::size_t partsOf(int count) const { return std::size_t((count + rowsTogether() - 1) / rowsTogether()); }
+    template <class F> void forRows(int count, F f) const {
+        parallelFor(partsOf(count), [&](std::size_t part) {
+            const int first = int(part) * rowsTogether();
+            f(part, first, std::min(count, first + rowsTogether()));
+        });
+    }
 
     void evaluate(const std::vector<double>& u, const std::vector<double>& v, std::vector<Vec>& p) {
         p.resize(u.size());
@@ -107,56 +130,87 @@ private:
     }
 
     void sample(int cells) {
+        // With twice as many, every second point in both directions is known already.
+        const int known = cells == 2 * n_ ? n_ : 0;
+        const Unfilled<Vec> before = std::exchange(p_, {});
         n_ = cells;
-        std::vector<double> us, vs;
-        us.reserve(at(0, n_ + 1)), vs.reserve(at(0, n_ + 1));
-        for (int j = 0; j <= n_; ++j)
-            for (int i = 0; i <= n_; ++i) us.push_back(u(i)), vs.push_back(v(j));
-        evaluate(us, vs, p_);
-        inside_.resize(p_.size());
-        for (std::size_t k = 0; k < p_.size(); ++k) inside_[k] = isInside(p_[k]);
+        p_ = unfilled<Vec>(size());
+        inside_ = unfilled<char>(size());
+        forRows(n_ + 1, [&](std::size_t, int first, int last) {
+            double us[kBlock], vs[kBlock];
+            Vec found[kBlock];
+            std::size_t where[kBlock], count = 0;
+            auto finish = [&] {
+                if (count > 0) eval_(us, vs, found, count);
+                for (std::size_t k = 0; k < count; ++k) p_[where[k]] = found[k];
+                count = 0;
+            };
+            for (int j = first; j < last; ++j)
+                for (int i = 0; i <= n_; ++i) {
+                    if (known && i % 2 == 0 && j % 2 == 0) {
+                        p_[at(i, j)] = before[std::size_t(j / 2) * std::size_t(known + 1) + std::size_t(i / 2)];
+                        continue;
+                    }
+                    us[count] = u(i), vs[count] = v(j), where[count] = at(i, j);
+                    if (++count == kBlock) finish();
+                }
+            finish();
+            for (std::size_t k = at(0, first); k < at(0, last); ++k) inside_[k] = isInside(p_[k]);
+        });
     }
 
     // Whether more than a few places are visibly off from what triangles show.
     bool isCoarse() const {
-        std::size_t bent = 0;
-        auto check = [&](std::size_t a, std::size_t b, std::size_t c) {
-            if (!inside_[a] || !inside_[b] || !inside_[c]) return;
+        std::atomic<std::size_t> bent = 0;
+        auto isBent = [&](std::size_t a, std::size_t b, std::size_t c) {
+            if (!inside_[a] || !inside_[b] || !inside_[c]) return false;
             // A jump doesn't get any better.
-            const double before = length(p_[b] - p_[a]), after = length(p_[c] - p_[b]);
-            if (std::max(before, after) > kJump && std::max(before, after) > 5 * std::min(before, after))
-                return;
-            const Vec bend = p_[a] + p_[c] - p_[b] * 2, along = p_[c] - p_[a];
+            const Vec first = p_[b] - p_[a], second = p_[c] - p_[b];
+            const auto [least, most] = std::minmax({dot(first, first), dot(second, second)});
+            if (most > kJump * kJump && most > 5 * 5 * least) return false;
+            const Vec bend = first - second, along = p_[c] - p_[a];
             const double square = dot(along, along);
             const Vec across = square > 0 ? bend - along * (dot(bend, along) / square) : bend;
-            bent += length(across) > 8 * 0.4;
+            constexpr double kVisible = 8 * 0.4;
+            return dot(across, across) > kVisible * kVisible;
         };
-        for (int j = 0; j <= n_; ++j)
-            for (int i = 0; i <= n_; ++i) {
-                if (i > 0 && i < n_) check(at(i - 1, j), at(i, j), at(i + 1, j));
-                if (j > 0 && j < n_) check(at(i, j - 1), at(i, j), at(i, j + 1));
-            }
-        return bent > p_.size() / 60;
+        forRows(n_ + 1, [&](std::size_t, int first, int last) {
+            std::size_t count = 0;
+            for (int j = first; j < last; ++j)
+                for (int i = 0; i <= n_; ++i) {
+                    if (i > 0 && i < n_) count += isBent(at(i - 1, j), at(i, j), at(i + 1, j));
+                    if (j > 0 && j < n_) count += isBent(at(i, j - 1), at(i, j), at(i, j + 1));
+                }
+            bent += count;
+        });
+        return bent > size() / 60;
     }
 
     // Each point has the edges to its right, above it, and to both.
     static constexpr int kSteps[3][2] = {{1, 0}, {0, 1}, {1, 1}};
     void findCuts() {
-        cutAt_.assign(3 * p_.size(), -1);
-        for (int j = 0; j <= n_; ++j)
-            for (int i = 0; i <= n_; ++i)
-                for (int k = 0; k < 3; ++k) {
-                    const int i2 = i + kSteps[k][0], j2 = j + kSteps[k][1];
-                    if (i2 > n_ || j2 > n_) continue;
-                    const std::size_t a = at(i, j), b = at(i2, j2);
-                    if (!inside_[a] && !inside_[b]) continue;
-                    const bool jump = inside_[a] && inside_[b];
-                    double gap = 0;
-                    if (jump && (gap = length(p_[a] - p_[b])) < kJump) continue;
-                    cutAt_[3 * a + std::size_t(k)] = int(cuts_.size());
-                    cuts_.push_back({a, b, jump, u(i), v(j), u(i2), v(j2), p_[a], p_[b], gap});
-                }
+        std::vector<std::vector<Cut>> found(partsOf(n_ + 1));
+        forRows(n_ + 1, [&](std::size_t part, int first, int last) {
+            for (int j = first; j < last; ++j)
+                for (int i = 0; i <= n_; ++i)
+                    for (int k = 0; k < 3; ++k) {
+                        const int i2 = i + kSteps[k][0], j2 = j + kSteps[k][1];
+                        if (i2 > n_ || j2 > n_) continue;
+                        const std::size_t a = at(i, j), b = at(i2, j2);
+                        if (!inside_[a] && !inside_[b]) continue;
+                        const bool jump = inside_[a] && inside_[b];
+                        const Vec across = p_[a] - p_[b];
+                        if (jump && dot(across, across) < kJump * kJump) continue;
+                        found[part].push_back({a, b, k, jump, u(i), v(j), u(i2), v(j2), p_[a], p_[b],
+                                               jump ? length(across) : 0});
+                    }
+        });
+        for (const auto& part : found) cuts_.insert(cuts_.end(), part.begin(), part.end());
+        if (cuts_.empty()) return; // so that most surfaces don't need this:
+        cutAt_.assign(3 * size(), -1);
+        for (std::size_t k = 0; k < cuts_.size(); ++k) cutAt_[edgeOf(cuts_[k])] = int(k);
     }
+    static std::size_t edgeOf(const Cut& c) { return 3 * c.a + std::size_t(c.step); }
 
     void locateCuts() {
         std::vector<double> us, vs;
@@ -191,12 +245,12 @@ private:
             }
             active.resize(left);
         }
-        for (int& k : cutAt_)
-            if (k >= 0 && cuts_[std::size_t(k)].jump && cuts_[std::size_t(k)].gap == 0) k = -1;
+        for (const Cut& c : cuts_)
+            if (c.jump && c.gap == 0) cutAt_[edgeOf(c)] = -1;
     }
 
     const Cut* cutBetween(int i, int j, int k) const {
-        const int found = cutAt_[3 * at(i, j) + std::size_t(k)];
+        const int found = cutAt_.empty() ? -1 : cutAt_[3 * at(i, j) + std::size_t(k)];
         return found < 0 ? nullptr : &cuts_[std::size_t(found)];
     }
 
@@ -206,7 +260,8 @@ private:
         Vec from = p_[here], to = from;
         constexpr double kFar = 4 * kHalf;
         auto usable = [&](std::size_t other) {
-            return p_[other].finite() && length(p_[other] - p_[here]) < kFar;
+            const Vec away = p_[other] - p_[here];
+            return dot(away, away) < kFar * kFar; // not if it's undefined
         };
         auto isJump = [](const Cut* c) { return c && c->jump; };
         const int di = kSteps[k][0], dj = kSteps[k][1];
@@ -218,24 +273,50 @@ private:
     }
 
     void addVertices() {
-        ids_.assign(p_.size(), -1);
-        normals_.assign(p_.size(), Vec{0, 0, 0});
-        parallelFor(std::size_t(n_ + 1), [&](std::size_t row) {
-            for (int i = 0, j = int(row); i <= n_; ++i)
-                if (inside_[at(i, j)]) normals_[at(i, j)] = normalized(cross(slope(i, j, 0), slope(i, j, 1)));
+        normals_ = unfilled<Vec>(size());
+        ids_ = unfilled<int>(size());
+        struct Part {
+            std::size_t vertices = 0;
+            bool hasPole = false;
+        };
+        std::vector<Part> parts(partsOf(n_ + 1));
+        forRows(n_ + 1, [&](std::size_t part, int first, int last) {
+            for (int j = first; j < last; ++j)
+                for (int i = 0; i <= n_; ++i) {
+                    const std::size_t k = at(i, j);
+                    normals_[k] = inside_[k] ? normalized(cross(slope(i, j, 0), slope(i, j, 1))) : Vec{0, 0, 0};
+                    if (!inside_[k]) continue;
+                    ++parts[part].vertices;
+                    parts[part].hasPole |= !(dot(normals_[k], normals_[k]) > 0);
+                }
         });
-        for (int j = 0; j <= n_; ++j)
+        for (std::size_t part = 0; part < parts.size(); ++part)
+            if (parts[part].hasPole) facePoles(int(part) * rowsTogether());
+
+        std::vector<std::size_t> firsts;
+        std::size_t count = out_.vertices.size();
+        for (const Part& part : parts) firsts.push_back(count), count += part.vertices;
+        out_.vertices.resize(count);
+        forRows(n_ + 1, [&](std::size_t part, int first, int last) {
+            std::size_t id = firsts[part];
+            for (std::size_t k = at(0, first); k < at(0, last); ++k) {
+                ids_[k] = inside_[k] ? int(id) : -1;
+                if (inside_[k]) out_.vertices[id++] = vertex(p_[k], normals_[k]);
+            }
+        });
+    }
+
+    // At the poles of a sphere, all of one side is the same place.
+    void facePoles(int first) {
+        for (int j = first; j < std::min(n_ + 1, first + rowsTogether()); ++j)
             for (int i = 0; i <= n_; ++i) {
                 const std::size_t k = at(i, j);
                 if (!inside_[k]) continue;
-                // At the poles of a sphere, all of one side is the same place.
                 for (const auto& [di, dj] : {std::pair(0, 1), {0, -1}, {1, 0}, {-1, 0}}) {
                     if (dot(normals_[k], normals_[k]) > 0) break;
                     if (i + di >= 0 && i + di <= n_ && j + dj >= 0 && j + dj <= n_)
                         normals_[k] = normals_[at(i + di, j + dj)];
                 }
-                ids_[k] = int(out_.vertices.size());
-                out_.vertices.push_back(vertex(p_[k], normals_[k]));
             }
     }
 
@@ -281,22 +362,59 @@ private:
     }
 
     void addTriangles() {
-        for (int j = 0; j < n_; ++j)
-            for (int i = 0; i < n_; ++i) {
-                const std::size_t a = at(i, j), b = at(i + 1, j), c = at(i + 1, j + 1), d = at(i, j + 1);
-                add({a, b, c}, {cutBetween(i, j, 0), cutBetween(i + 1, j, 1), cutBetween(i, j, 2)});
-                add({a, c, d}, {cutBetween(i, j, 2), cutBetween(i, j + 1, 0), cutBetween(i, j, 1)});
+        // Mostly, all of a part is there, and then it's clear where its triangles go.
+        struct Part {
+            bool isWhole = false;
+            std::size_t first = 0;
+            std::vector<std::uint32_t> triangles{};
+        };
+        std::vector<Part> parts(partsOf(n_));
+        const std::size_t perRow = 6 * std::size_t(n_);
+        forRows(n_, [&](std::size_t part, int first, int last) {
+            const std::size_t from = at(0, first), to = at(0, last + 1); // with those above
+            Part& p = parts[part];
+            p.isWhole = std::all_of(inside_.get() + from, inside_.get() + to, [](char i) { return i; }) &&
+                        (cutAt_.empty() || std::all_of(cutAt_.data() + 3 * from, cutAt_.data() + 3 * to,
+                                                       [](int k) { return k < 0; }));
+            if (p.isWhole) return;
+            for (int j = first; j < last; ++j)
+                for (int i = 0; i < n_; ++i) {
+                    const std::size_t a = at(i, j), b = at(i + 1, j), c = at(i + 1, j + 1), d = at(i, j + 1);
+                    add({a, b, c}, {cutBetween(i, j, 0), cutBetween(i + 1, j, 1), cutBetween(i, j, 2)}, p.triangles);
+                    add({a, c, d}, {cutBetween(i, j, 2), cutBetween(i, j + 1, 0), cutBetween(i, j, 1)}, p.triangles);
+                }
+        });
+        std::size_t count = out_.triangles.size();
+        for (std::size_t part = 0; part < parts.size(); ++part) {
+            const int first = int(part) * rowsTogether(), last = std::min(n_, first + rowsTogether());
+            parts[part].first = count;
+            count += parts[part].isWhole ? std::size_t(last - first) * perRow : parts[part].triangles.size();
+        }
+        out_.triangles.resize(count);
+        forRows(n_, [&](std::size_t part, int first, int last) {
+            const Part& p = parts[part];
+            if (!p.isWhole) {
+                std::copy(p.triangles.begin(), p.triangles.end(), out_.triangles.begin() + std::ptrdiff_t(p.first));
+                return;
             }
-    }
-
-    void put(int a, int b, int c) {
-        if (a < 0 || b < 0 || c < 0) return;
-        for (const int id : {a, b, c}) out_.triangles.push_back(std::uint32_t(id));
+            std::uint32_t* out = &out_.triangles[p.first];
+            for (int j = first; j < last; ++j) {
+                const auto low = std::uint32_t(ids_[at(0, j)]), high = std::uint32_t(ids_[at(0, j + 1)]);
+                for (std::uint32_t i = 0; i < std::uint32_t(n_); ++i)
+                    for (const std::uint32_t id : {low + i, low + i + 1, high + i + 1, low + i, high + i + 1, high + i})
+                        *out++ = id;
+            }
+        });
     }
 
     // Each cut is on the edge from that corner to the next one.
-    void add(const std::array<std::size_t, 3>& corners, const std::array<const Cut*, 3>& cuts) {
+    void add(const std::array<std::size_t, 3>& corners, const std::array<const Cut*, 3>& cuts,
+             std::vector<std::uint32_t>& out) const {
         const int count = int(!!cuts[0]) + int(!!cuts[1]) + int(!!cuts[2]);
+        auto put = [&](int a, int b, int c) {
+            if (a < 0 || b < 0 || c < 0) return;
+            for (const int id : {a, b, c}) out.push_back(std::uint32_t(id));
+        };
         auto id = [&](std::size_t k) { return ids_[corners[k % 3]]; };
         if (count == 0) return put(id(0), id(1), id(2));
         // The end of a jump, which leaves a hole that's too small to see
@@ -320,11 +438,38 @@ private:
     double from_[2], to_[2];
     Mesh& out_;
     int n_ = 0;
-    std::vector<Vec> p_, normals_;
-    std::vector<char> inside_;
-    std::vector<int> cutAt_, ids_;
+    Unfilled<Vec> p_, normals_; // of each point
+    Unfilled<char> inside_;
+    Unfilled<int> ids_;
+    std::vector<int> cutAt_; // of each edge, or empty if there are none
     std::vector<Cut> cuts_;
 };
+
+// Adds all of these. Threads share that, as it's a lot to copy.
+void append(Mesh& out, const std::vector<Mesh>& parts) {
+    struct First {
+        std::size_t vertex, triangle, line;
+    };
+    std::vector<First> firsts;
+    First next{out.vertices.size(), out.triangles.size(), out.lines.size()};
+    for (const Mesh& part : parts) {
+        firsts.push_back(next);
+        next.vertex += part.vertices.size();
+        next.triangle += part.triangles.size();
+        next.line += part.lines.size();
+    }
+    out.vertices.resize(next.vertex);
+    out.triangles.resize(next.triangle);
+    out.lines.resize(next.line);
+    parallelFor(parts.size(), [&](std::size_t i) {
+        const Mesh& part = parts[i];
+        const First& first = firsts[i];
+        std::copy(part.vertices.begin(), part.vertices.end(), out.vertices.begin() + std::ptrdiff_t(first.vertex));
+        std::copy(part.lines.begin(), part.lines.end(), out.lines.begin() + std::ptrdiff_t(first.line));
+        for (std::size_t k = 0; k < part.triangles.size(); ++k)
+            out.triangles[first.triangle + k] = std::uint32_t(first.vertex) + part.triangles[k];
+    });
+}
 
 int cellsFor(double detail) { return std::max(8, int(std::lround(kCells * detail / 8)) * 8); }
 
@@ -345,6 +490,52 @@ void plotHeight(const Surface& s, const Frame& f, double detail, Mesh& out) {
     const double from[2] = {-kHalf, -kHalf}, to[2] = {kHalf, kHalf};
     const int cells = cellsFor(detail);
     GridMesher(eval, from, to, out).run(cells, 4 * cells);
+}
+
+// The part of a plane that's in the cube. Returns false if it isn't one, as with 0 = 0.
+bool plotPlane(const Surface& s, const Frame& f, Mesh& out) {
+    // How far the coordinate is from its value, or the difference between the sides of an equation
+    auto at = [&](double x, double y, double z) {
+        const double p[3] = {f.world(0, x), f.world(1, y), f.world(2, z)};
+        const double* const inputs[3] = {&p[0], &p[1], &p[2]};
+        double value;
+        s.x.evalInputs(inputs, &value, 1);
+        return s.type == Surface::Height ? f.pixel(s.axis, value) - f.pixel(s.axis, p[s.axis]) : value;
+    };
+    const double middle = at(0, 0, 0);
+    const double slope[3] = {(at(kHalf, 0, 0) - at(-kHalf, 0, 0)) / (2 * kHalf),
+                             (at(0, kHalf, 0) - at(0, -kHalf, 0)) / (2 * kHalf),
+                             (at(0, 0, kHalf) - at(0, 0, -kHalf)) / (2 * kHalf)};
+    const Vec normal = normalized({slope[0], slope[1], slope[2]});
+    if (!std::isfinite(middle) || !normal.finite()) return false;
+    int axis = 0; // the one that it crosses at the least angle
+    for (int i : {1, 2})
+        if (std::fabs(slope[i]) > std::fabs(slope[axis])) axis = i;
+    const int across = (axis + 1) % 3, up = (axis + 2) % 3;
+    using Place = std::array<double, 3>;
+    std::vector<Place> corners;
+    for (const auto& [u, v] : {std::pair(-kHalf, -kHalf), {kHalf, -kHalf}, {kHalf, kHalf}, {-kHalf, kHalf}}) {
+        Place& p = corners.emplace_back();
+        p[across] = u, p[up] = v;
+        p[axis] = -(middle + slope[across] * u + slope[up] * v) / slope[axis];
+    }
+    for (const double side : {-1.0, 1.0}) {
+        constexpr double kMost = kHalf * (1 + 1e-9); // the sides of the cube are part of it
+        std::vector<Place> inside;
+        for (std::size_t i = 0; i < corners.size(); ++i) {
+            const Place &a = corners[i], &b = corners[(i + 1) % corners.size()];
+            const double da = kMost - side * a[axis], db = kMost - side * b[axis];
+            if (da >= 0) inside.push_back(a);
+            if ((da >= 0) == (db >= 0)) continue;
+            Place& cut = inside.emplace_back();
+            for (int k = 0; k < 3; ++k) cut[k] = a[k] + (b[k] - a[k]) * da / (da - db);
+        }
+        corners = std::move(inside);
+    }
+    if (corners.size() < 3) return true;
+    for (const Place& p : corners) out.vertices.push_back(vertex({p[0], p[1], p[2]}, normal));
+    for (std::uint32_t i = 2; i < corners.size(); ++i) out.triangles.insert(out.triangles.end(), {0, i - 1, i});
+    return true;
 }
 
 void plotParametric(const Surface& s, const Frame& f, double detail, Mesh& out) {
@@ -376,7 +567,7 @@ void plotCaps(const Program& region, const Frame& f, double detail, Mesh& out) {
             for (std::size_t i = 0; i < n; ++i) {
                 double at[3];
                 at[across] = u[i], at[up] = v[i], at[axis] = level;
-                p[i] = value[i] >= 0 ? Vec{at[0], at[1], at[2]} : Vec{};
+                p[i] = value[i] >= 0 ? Vec{at[0], at[1], at[2]} : kNowhere;
             }
         };
         const double from[2] = {-kHalf, -kHalf}, to[2] = {kHalf, kHalf};
@@ -440,25 +631,21 @@ public:
         : s_(s), f_(f), n_(cellsFor(detail)), size_(kSpacePixels / n_) {}
 
     void run(Mesh& out) {
-        const std::size_t blocks = std::size_t(n_ / kSide);
-        std::vector<Mesh> parts(blocks * blocks * blocks);
-        const auto active = activeBlocks(int(blocks));
+        const int blocks = n_ / kSide;
+        const auto active = activeBlocks(blocks);
+        std::vector<Mesh> parts(active.size());
         parallelFor(active.size(), [&](std::size_t i) {
-            const std::size_t b = active[i];
-            plotBlock({int(b % blocks), int(b / blocks % blocks), int(b / blocks / blocks)}, parts[i]);
+            const int b = active[i];
+            plotBlock({b % blocks, b / blocks % blocks, b / blocks / blocks}, parts[i]);
         });
-        for (std::size_t i = 0; i < active.size(); ++i) {
-            const auto first = std::uint32_t(out.vertices.size());
-            out.vertices.insert(out.vertices.end(), parts[i].vertices.begin(), parts[i].vertices.end());
-            for (const std::uint32_t t : parts[i].triangles) out.triangles.push_back(first + t);
-        }
+        append(out, parts);
     }
 
 private:
     double pixel(double k) const { return -kHalf + k * size_; }
 
     // Those where the value can be 0
-    std::vector<std::size_t> activeBlocks(int blocks) const {
+    std::vector<int> activeBlocks(int blocks) const {
         std::vector<Range> x, y, z;
         for (int k = 0; k < blocks; ++k)
             for (int j = 0; j < blocks; ++j)
@@ -474,22 +661,29 @@ private:
             parallelFor(std::size_t(blocks), [&](std::size_t k) {
                 rangesOf(s_.x, &x[k * layer], &y[k * layer], &z[k * layer], &values[k * layer], layer);
             });
-        std::vector<std::size_t> active;
+        std::vector<int> active;
         for (std::size_t i = 0; i < values.size(); ++i)
-            if (!(values[i].low > 0 || values[i].high < 0)) active.push_back(i);
+            if (!(values[i].low > 0 || values[i].high < 0)) active.push_back(int(i));
         return active;
     }
 
+    // The values at place(0), ..., place(n - 1)
+    template <class Place>
+    void evaluate(const Program& f, std::size_t n, Place place, double* out) const {
+        double c[3][kBlock];
+        const double* const inputs[3] = {c[0], c[1], c[2]};
+        for (std::size_t first = 0; first < n; first += kBlock) {
+            const std::size_t count = std::min(kBlock, n - first);
+            for (std::size_t i = 0; i < count; ++i) {
+                const Vec p = place(first + i);
+                c[0][i] = f_.world(0, p.x), c[1][i] = f_.world(1, p.y), c[2][i] = f_.world(2, p.z);
+            }
+            f.evalInputs(inputs, out + first, count);
+        }
+    }
     void evaluate(const Program& f, const std::vector<Vec>& p, std::vector<double>& out) const {
         out.resize(p.size());
-        double c[3][kBlock];
-        for (std::size_t at = 0; at < p.size(); at += kBlock) {
-            const std::size_t n = std::min(kBlock, p.size() - at);
-            for (std::size_t i = 0; i < n; ++i)
-                for (int axis = 0; axis < 3; ++axis) c[axis][i] = f_.world(axis, p[at + i][axis]);
-            const double* const inputs[3] = {c[0], c[1], c[2]};
-            f.evalInputs(inputs, &out[at], n);
-        }
+        evaluate(f, p.size(), [&](std::size_t i) { return p[i]; }, out.data());
     }
 
     struct Crossing {
@@ -497,67 +691,90 @@ private:
         double fa, fb, start; // the larger value at either end
         int side = 0;         // which end the last step replaced
     };
+    static constexpr int kPoints = kSide + 1;
+    static constexpr std::size_t kAll = kPoints * kPoints * kPoints;
+    static constexpr std::size_t kSteps[3] = {1, kPoints, kPoints * kPoints}; // to the next one along an axis
+    static std::size_t at(int i, int j, int k) { return std::size_t((k * kPoints + j) * kPoints + i); }
 
     void plotBlock(const std::array<int, 3>& block, Mesh& out) const {
         static const CubeTable table;
-        constexpr int kPoints = kSide + 1;
-        auto at = [](int i, int j, int k) { return std::size_t((k * kPoints + j) * kPoints + i); };
-        std::vector<Vec> p;
-        p.reserve(at(0, 0, kPoints));
+        double along[3][kPoints], coordinates[3][kAll], values[kAll];
+        for (int axis = 0; axis < 3; ++axis)
+            for (int i = 0; i < kPoints; ++i) along[axis][i] = pixel(block[std::size_t(axis)] * kSide + i);
         for (int k = 0; k < kPoints; ++k)
             for (int j = 0; j < kPoints; ++j)
-                for (int i = 0; i < kPoints; ++i)
-                    p.push_back({pixel(block[0] * kSide + i), pixel(block[1] * kSide + j),
-                                 pixel(block[2] * kSide + k)});
-        std::vector<double> values;
-        evaluate(s_.x, p, values);
+                for (int i = 0; i < kPoints; ++i) {
+                    coordinates[0][at(i, j, k)] = f_.world(0, along[0][i]);
+                    coordinates[1][at(i, j, k)] = f_.world(1, along[1][j]);
+                    coordinates[2][at(i, j, k)] = f_.world(2, along[2][k]);
+                }
+        for (std::size_t first = 0; first < kAll; first += kBlock) {
+            const double* const inputs[3] = {coordinates[0] + first, coordinates[1] + first, coordinates[2] + first};
+            s_.x.evalInputs(inputs, values + first, std::min(kBlock, kAll - first));
+        }
+        // On which side each point is, and which have a value at all
+        std::uint8_t in[kAll], known[kAll];
+        std::size_t countIn = 0, countKnown = 0;
+        for (std::size_t i = 0; i < kAll; ++i) {
+            in[i] = values[i] >= 0, known[i] = values[i] == values[i];
+            countIn += in[i], countKnown += known[i];
+        }
+        if (countIn == 0 || countIn == countKnown) return; // as in many of them
 
-        std::vector<int> crossingAt(3 * p.size(), -1);
+        int crossingAt[3 * kAll];
         std::vector<Crossing> crossings;
+        crossings.reserve(256);
         for (int k = 0; k < kPoints; ++k)
             for (int j = 0; j < kPoints; ++j)
-                for (int i = 0; i < kPoints; ++i)
-                    for (int axis = 0; axis < 3; ++axis) {
-                        const int i2 = i + (axis == 0), j2 = j + (axis == 1), k2 = k + (axis == 2);
-                        if (i2 > kSide || j2 > kSide || k2 > kSide) continue;
-                        const std::size_t a = at(i, j, k), b = at(i2, j2, k2);
-                        const double fa = values[a], fb = values[b];
-                        if (std::isnan(fa) || std::isnan(fb) || (fa >= 0) == (fb >= 0)) continue;
-                        crossingAt[3 * a + std::size_t(axis)] = int(crossings.size());
-                        crossings.push_back({p[a], p[b], fa, fb, std::max(std::fabs(fa), std::fabs(fb))});
+                for (int i = 0; i < kPoints; ++i) {
+                    const std::size_t a = at(i, j, k);
+                    const bool isLast[3] = {i == kSide, j == kSide, k == kSide};
+                    for (std::size_t axis = 0; axis < 3; ++axis) {
+                        const std::size_t b = a + kSteps[axis];
+                        if (isLast[axis] || in[a] == in[b] || !known[a] || !known[b]) continue;
+                        crossingAt[3 * a + axis] = int(crossings.size());
+                        const Vec from{along[0][i], along[1][j], along[2][k]};
+                        const Vec to{along[0][i + (axis == 0)], along[1][j + (axis == 1)], along[2][k + (axis == 2)]};
+                        crossings.push_back({from, to, values[a], values[b],
+                                             std::max(std::fabs(values[a]), std::fabs(values[b]))});
                     }
+                }
         if (crossings.empty()) return;
-        const std::vector<Vec> found = solve(crossings);
-        const std::vector<Vec> normals = gradients(found);
-        for (std::size_t i = 0; i < found.size(); ++i) out.vertices.push_back(vertex(found[i], normals[i]));
+        std::vector<Vec> found(crossings.size());
+        solve(crossings, found);
+        addVertices(found, out);
 
+        bool isWhole = true;
+        out.triangles.reserve(6 * found.size());
+        constexpr std::size_t x = kSteps[0], y = kSteps[1], z = kSteps[2];
+        constexpr std::size_t kCorners[8] = {0, x, y, x + y, z, x + z, y + z, x + y + z};
         for (int k = 0; k < kSide; ++k)
             for (int j = 0; j < kSide; ++j)
                 for (int i = 0; i < kSide; ++i) {
+                    const std::size_t first = at(i, j, k);
                     unsigned corners = 0;
-                    bool defined = true;
-                    for (int c = 0; c < 8; ++c) {
-                        const double value = values[at(i + (c & 1), j + (c >> 1 & 1), k + (c >> 2))];
-                        defined &= !std::isnan(value);
-                        corners |= unsigned(value >= 0) << c;
+                    for (unsigned c = 0; c < 8; ++c) corners |= unsigned(in[first + kCorners[c]]) << c;
+                    if (corners == 0 || corners == 255) continue;
+                    if (countKnown < kAll &&
+                        !std::all_of(kCorners, kCorners + 8, [&](std::size_t c) { return known[first + c]; })) {
+                        isWhole = false;
+                        continue;
                     }
-                    if (!defined) continue;
                     const auto& edges = table.triangles[corners];
                     for (std::size_t t = 0; t < edges.size(); t += 3) {
                         int ids[3];
-                        for (std::size_t e = 0; e < 3; ++e) {
-                            const int c = edges[t + e] / 3, axis = edges[t + e] % 3;
-                            ids[e] = crossingAt[3 * at(i + (c & 1), j + (c >> 1 & 1), k + (c >> 2)) +
-                                                std::size_t(axis)];
-                        }
+                        for (std::size_t e = 0; e < 3; ++e)
+                            ids[e] = crossingAt[3 * (first + kCorners[edges[t + e] / 3]) + edges[t + e] % 3];
                         // It isn't a solution where the value jumps across 0.
-                        if (std::any_of(ids, ids + 3, [&](int id) { return !found[std::size_t(id)].finite(); }))
+                        if (std::any_of(ids, ids + 3, [&](int id) { return !found[std::size_t(id)].finite(); })) {
+                            isWhole = false;
                             continue;
+                        }
                         for (const int id : ids) out.triangles.push_back(std::uint32_t(id));
                     }
                 }
         if (s_.domain) cut(out);
-        dropUnused(out);
+        if (s_.domain || !isWhole) dropUnused(out);
     }
 
     static void dropUnused(Mesh& mesh) {
@@ -571,64 +788,76 @@ private:
     }
 
     // The places where the value is 0, or something that isn't finite if there's a pole or a jump.
-    std::vector<Vec> solve(std::vector<Crossing>& crossings) const {
-        std::vector<Vec> middle(crossings.size());
-        std::vector<double> values;
-        for (int round = 0; round < 8; ++round) {
-            for (std::size_t i = 0; i < crossings.size(); ++i) {
+    void solve(std::vector<Crossing>& crossings, std::vector<Vec>& found) const {
+        // Of the value at the start. That's far less than a pixel, also where the value only just
+        // gets to the other side, as with a third power.
+        constexpr double kExact = 1e-7;
+        std::vector<std::size_t> active(crossings.size());
+        for (std::size_t i = 0; i < active.size(); ++i) active[i] = i;
+        std::vector<double> values(crossings.size());
+        // Where a line between both would be 0
+        auto between = [](const Crossing& c) { return c.fa / (c.fa - c.fb); };
+        auto evaluateActive = [&] {
+            evaluate(s_.x, active.size(), [&](std::size_t i) { return found[active[i]]; }, values.data());
+        };
+        for (int round = 0; round < 8 && !active.empty(); ++round) {
+            for (const std::size_t i : active) {
                 const Crossing& c = crossings[i];
-                // Where a line between both would be 0. Sometimes that keeps getting stuck on one side.
-                double t = c.fa / (c.fa - c.fb);
+                // Sometimes that keeps getting stuck on one side.
+                double t = between(c);
                 if (round % 3 == 2 || !(t >= 0 && t <= 1)) t = 0.5;
-                middle[i] = c.a + (c.b - c.a) * t;
+                found[i] = c.a + (c.b - c.a) * t;
             }
-            evaluate(s_.x, middle, values);
-            for (std::size_t i = 0; i < crossings.size(); ++i) {
+            evaluateActive();
+            std::size_t left = 0;
+            for (std::size_t k = 0; k < active.size(); ++k) {
+                const std::size_t i = active[k];
                 Crossing& c = crossings[i];
-                const double value = values[i];
+                const double value = values[k];
+                if (std::fabs(value) <= kExact * c.start) continue; // done
+                active[left++] = i;
                 if (std::isnan(value)) continue;
                 const bool replacesA = (value >= 0) == (c.fa >= 0);
                 if (replacesA) {
-                    c.a = middle[i], c.fa = value;
+                    c.a = found[i], c.fa = value;
                     if (c.side == 1) c.fb /= 2;
                     c.side = 1;
                 } else {
-                    c.b = middle[i], c.fb = value;
+                    c.b = found[i], c.fb = value;
                     if (c.side == 2) c.fa /= 2;
                     c.side = 2;
                 }
             }
+            active.resize(left);
         }
-        for (std::size_t i = 0; i < crossings.size(); ++i) {
+        for (const std::size_t i : active) {
             const Crossing& c = crossings[i];
-            const double t = c.fa / (c.fa - c.fb);
-            middle[i] = c.a + (c.b - c.a) * (t >= 0 && t <= 1 ? t : 0.5);
+            const double t = between(c);
+            found[i] = c.a + (c.b - c.a) * (t >= 0 && t <= 1 ? t : 0.5);
         }
-        evaluate(s_.x, middle, values);
-        for (std::size_t i = 0; i < crossings.size(); ++i)
-            if (!(std::fabs(values[i]) <= 0.5 * crossings[i].start)) middle[i] = Vec{};
-        return middle;
+        evaluateActive();
+        for (std::size_t k = 0; k < active.size(); ++k)
+            if (!(std::fabs(values[k]) <= 0.5 * crossings[active[k]].start)) found[active[k]] = kNowhere;
     }
 
-    std::vector<Vec> gradients(const std::vector<Vec>& p) const {
+    // They face where the value changes the most.
+    void addVertices(const std::vector<Vec>& found, Mesh& out) const {
         constexpr double kStep = 0.05; // pixels
-        std::vector<Vec> around;
-        for (const Vec& at : p)
-            for (int axis = 0; axis < 3; ++axis)
-                for (const double step : {-kStep, kStep})
-                    around.push_back(at + Vec{axis == 0 ? step : 0, axis == 1 ? step : 0, axis == 2 ? step : 0});
-        std::vector<double> values;
-        evaluate(s_.x, around, values);
-        std::vector<Vec> result;
-        for (std::size_t i = 0; i < p.size(); ++i) {
+        std::vector<double> values(6 * found.size());
+        evaluate(s_.x, values.size(), [&](std::size_t i) {
+            Vec p = found[i / 6];
+            (i % 6 < 2 ? p.x : i % 6 < 4 ? p.y : p.z) += i % 2 ? kStep : -kStep;
+            return p;
+        }, values.data());
+        out.vertices.reserve(found.size());
+        for (std::size_t i = 0; i < found.size(); ++i) {
             auto difference = [&](std::size_t axis) {
                 const double low = values[6 * i + 2 * axis], high = values[6 * i + 2 * axis + 1];
                 // The value is 0 in between.
                 return std::isnan(low) ? 2 * high : std::isnan(high) ? -2 * low : high - low;
             };
-            result.push_back(normalized({difference(0), difference(1), difference(2)}));
+            out.vertices.push_back(vertex(found[i], normalized({difference(0), difference(1), difference(2)})));
         }
-        return result;
     }
 
     // Leaves only what's in the domain.
@@ -690,12 +919,13 @@ private:
 
 // ---------------------------------------------------------------- curves
 
-void addLine(Mesh& out, Vec a, Vec b, float kind = 0) {
-    // Closer to one another, floats can't tell them apart.
-    out.lines.push_back({float(a.x), float(a.y), float(a.z), float(b.x), float(b.y), float(b.z), 0, kind});
+Mesh::Line lineBetween(Vec a, Vec b) {
+    return {float(a.x), float(a.y), float(a.z), float(b.x), float(b.y), float(b.z)};
 }
+void addLine(Mesh& out, Vec a, Vec b) { out.lines.push_back(lineBetween(a, b)); }
 
-void plotCurve(const SpaceCurve& c, const Frame& f, double detail, Mesh& out) {
+// From the first of these samples to the last one.
+CurvePart plotPart(const SpaceCurve& c, const Frame& f, std::vector<double> t, std::size_t budget) {
     struct Piece {
         double from, to;
         Vec a, b;
@@ -710,14 +940,11 @@ void plotCurve(const SpaceCurve& c, const Frame& f, double detail, Mesh& out) {
             for (std::size_t i = 0; i < n; ++i) p[at + i] = f.pixels(x[i], y[i], z[i]);
         });
     };
-    constexpr int kStart = 256, kDeepest = 12;
-    const std::size_t budget = std::size_t(60000 * std::max(detail, 0.25));
-    std::vector<double> t;
+    constexpr int kDeepest = 12;
     std::vector<Vec> p;
-    for (int i = 0; i <= kStart; ++i) t.push_back(c.from + (c.to - c.from) * i / kStart);
     eval(t, p);
     std::vector<Piece> pieces, done, ends;
-    for (std::size_t i = 0; i < kStart; ++i) pieces.push_back({t[i], t[i + 1], p[i], p[i + 1], 0});
+    for (std::size_t i = 0; i + 1 < t.size(); ++i) pieces.push_back({t[i], t[i + 1], p[i], p[i + 1], 0});
     std::size_t used = 0;
     while (!pieces.empty() && !stopped()) {
         t.clear();
@@ -775,7 +1002,32 @@ void plotCurve(const SpaceCurve& c, const Frame& f, double detail, Mesh& out) {
         }
     }
     std::sort(done.begin(), done.end(), [](const Piece& a, const Piece& b) { return a.from < b.from; });
-    for (const Piece& s : done) addLine(out, s.a, s.b);
+    CurvePart part;
+    for (const Piece& s : done) {
+        part.lines.push_back(lineBetween(s.a, s.b));
+        part.parameters.emplace_back(s.from, s.to);
+    }
+    return part;
+}
+
+// As in 2D, only the ends depend on the range.
+void plotCurve(const SpaceCurve& c, const View& view, const Frame& f, double detail, Mesh& out, CurveParts* known) {
+    constexpr int kSteps = 16; // in each part, at first
+    const std::size_t budget = std::size_t(60000 * std::max(detail, 0.25)) / 12; // some need more than others
+    const PartedRange range(c.from, c.to);
+    const auto parts = partsOf(known, {c.x, c.y, c.z, view, detail, range.origin, range.length}, range, [&](std::int64_t i) {
+        std::vector<double> samples;
+        for (int k = 0; k <= kSteps; ++k) samples.push_back(range.at(i, k, kSteps));
+        return plotPart(c, f, std::move(samples), budget);
+    });
+    std::vector<std::pair<double, double>> parameters;
+    joinParts(parts, &CurvePart::lines, range, [&](Mesh::Line& line, bool second, double t) {
+        const Vec p = f.pixels(c.x(t, t), c.y(t, t), c.z(t, t));
+        if (!p.finite()) return false;
+        float* to = second ? &line.bx : &line.ax;
+        to[0] = float(p.x), to[1] = float(p.y), to[2] = float(p.z);
+        return isInside(p);
+    }, out.lines, parameters);
 }
 
 // ---------------------------------------------------------------- shapes
@@ -867,24 +1119,40 @@ void plotPolygon(const Shape& s, const Frame& f, Mesh& out) {
 
 // ---------------------------------------------------------------- the plane where z is 0
 
-void plotFlat(const Curve& curve, const View& view, const Frame& f, double detail, Mesh& out) {
+void plotFlat(const Curve& curve, const View& view, const Frame& f, double detail, Mesh& out, CurveParts* known) {
     const double level = f.pixel(2, 0);
     if (!(std::fabs(level) <= kHalf)) return;
     Curve flat = curve;
     flat.space = {};
-    const View above{view.cx, view.cy, view.unitsX, view.unitsY, kSpacePixels, kSpacePixels};
-    const Geometry g = plot(flat, above, detail);
+    // Plots extend beyond the view, which would be outside of the cube.
+    constexpr double kSize = (kSpacePixels + 2) / (1 + 2 * kOverscan);
+    const View above{view.cx, view.cy, view.unitsX, view.unitsY, kSize, kSize};
+    const Geometry g = plot(flat, above, detail, known);
     const double dx = (g.originX - view.cx) / view.unitsX, dy = (g.originY - view.cy) / view.unitsY;
-    auto put = [&](double x, double y) {
+    auto put = [&](const Vertex& v) {
         out.triangles.push_back(std::uint32_t(out.vertices.size()));
-        out.vertices.push_back(vertex({x + dx, y + dy, level}, {0, 0, 1}));
+        out.vertices.push_back(vertex({v.x + dx, v.y + dy, level}, {0, 0, 1}));
     };
-    for (const Vertex& v : g.triangles) put(v.x, v.y);
+    auto same = [](const Vertex& a, const Vertex& b) { return a.x == b.x && a.y == b.y; };
+    out.triangles.reserve(g.triangles.size());
+    out.lines.reserve(g.segments.size());
+    for (std::size_t i = 0; i < g.triangles.size(); i += 3) {
+        const Vertex* t = &g.triangles[i];
+        // Most continue from the one before, around the same corner.
+        if (i > 0 && same(t[0], t[-3]) && same(t[1], t[-1])) {
+            const std::size_t end = out.triangles.size();
+            const std::uint32_t around = out.triangles[end - 3], last = out.triangles[end - 1];
+            out.triangles.insert(out.triangles.end(), {around, last});
+        } else {
+            put(t[0]), put(t[1]);
+        }
+        put(t[2]);
+    }
     for (const Segment& s : g.segments) {
         if (s.kind == kFilled) {
-            for (const auto& [x, y] : {std::pair(s.ax, s.ay), {s.bx, s.ay}, {s.bx, s.by},
-                                       {s.ax, s.ay}, {s.bx, s.by}, {s.ax, s.by}})
-                put(x, y);
+            for (const Vertex& v : {Vertex{s.ax, s.ay}, {s.bx, s.ay}, {s.bx, s.by},
+                                    {s.ax, s.ay}, {s.bx, s.by}, {s.ax, s.by}})
+                put(v);
             continue;
         }
         out.lines.push_back({float(s.ax + dx), float(s.ay + dy), float(level), float(s.bx + dx),
@@ -907,21 +1175,34 @@ void measureRuns(std::vector<Mesh::Line>& lines) {
 } // namespace
 
 void measureExtents(Mesh& mesh) {
-    mesh.extents.clear();
-    constexpr std::size_t kIds = 3 * Mesh::kTogether;
-    for (std::size_t first = 0; first < mesh.triangles.size(); first += kIds) {
-        constexpr float kMost = std::numeric_limits<float>::infinity();
-        Mesh::Extent e{{kMost, kMost, kMost}, {-kMost, -kMost, -kMost}};
-        for (std::size_t i = first; i < std::min(first + kIds, mesh.triangles.size()); ++i) {
-            const Mesh::Vertex& v = mesh.vertices[mesh.triangles[i]];
-            const float at[] = {v.x, v.y, v.z};
-            for (int axis = 0; axis < 3; ++axis) {
-                e.low[axis] = std::min(e.low[axis], at[axis]);
-                e.high[axis] = std::max(e.high[axis], at[axis]);
+    // include(i, extent) is for each of `count` things, of which `together` share an extent.
+    auto measure = [](std::vector<Mesh::Extent>& extents, std::size_t count, std::size_t together, auto include) {
+        extents.resize((count + together - 1) / together);
+        constexpr std::size_t kPart = 64;
+        parallelFor((extents.size() + kPart - 1) / kPart, [&](std::size_t part) {
+            for (std::size_t e = part * kPart; e < std::min((part + 1) * kPart, extents.size()); ++e) {
+                constexpr float kMost = std::numeric_limits<float>::infinity();
+                Mesh::Extent extent{{kMost, kMost, kMost}, {-kMost, -kMost, -kMost}};
+                for (std::size_t i = e * together; i < std::min((e + 1) * together, count); ++i) include(i, extent);
+                extents[e] = extent;
             }
+        });
+    };
+    auto include = [](Mesh::Extent& e, float x, float y, float z) {
+        const float at[] = {x, y, z};
+        for (int axis = 0; axis < 3; ++axis) {
+            e.low[axis] = std::min(e.low[axis], at[axis]);
+            e.high[axis] = std::max(e.high[axis], at[axis]);
         }
-        mesh.extents.push_back(e);
-    }
+    };
+    measure(mesh.extents, mesh.triangles.size(), 3 * Mesh::kTogether, [&](std::size_t i, Mesh::Extent& e) {
+        const Mesh::Vertex& v = mesh.vertices[mesh.triangles[i]];
+        include(e, v.x, v.y, v.z);
+    });
+    measure(mesh.lineExtents, mesh.lines.size(), Mesh::kLinesTogether, [&](std::size_t i, Mesh::Extent& e) {
+        const Mesh::Line& l = mesh.lines[i];
+        include(e, l.ax, l.ay, l.az), include(e, l.bx, l.by, l.bz);
+    });
 }
 
 std::optional<Hit> firstHit(const Mesh& mesh, const std::array<double, 3>& origin,
@@ -958,7 +1239,7 @@ std::optional<Hit> firstHit(const Mesh& mesh, const std::array<double, 3>& origi
     return best;
 }
 
-Geometry plotSpace(const Curve& curve, const View& view, double detail) {
+Geometry plotSpace(const Curve& curve, const View& view, double detail, CurveParts* known) {
     Geometry g;
     g.space = true;
     g.originX = view.cx, g.originY = view.cy, g.originZ = view.cz;
@@ -975,34 +1256,27 @@ Geometry plotSpace(const Curve& curve, const View& view, double detail) {
         Mesh& out = parts[i];
         if (i < solids) {
             const Surface& surface = s.surfaces[i];
-            if (surface.type == Surface::Height) plotHeight(surface, f, detail, out);
+            if (surface.flat && plotPlane(surface, f, out)) {
+            } else if (surface.type == Surface::Height) plotHeight(surface, f, detail, out);
             else if (surface.type == Surface::Parametric) plotParametric(surface, f, detail, out);
             else ImplicitMesher(surface, f, detail).run(out);
         } else if (i < curves) {
             plotCaps(s.solids[i - solids], f, detail, out);
         } else if (i < shapes) {
-            plotCurve(s.curves[i - curves], f, detail, out);
+            plotCurve(s.curves[i - curves], view, f, detail, out, known);
         } else if (i < flat) {
             const Shape& shape = s.shapes[i - shapes];
             if (shape.type == Shape::Sphere) plotSphere(shape, f, detail, out);
             else if (shape.type == Shape::Arrow) plotArrow(shape, f, out);
             else plotPolygon(shape, f, out);
         } else {
-            plotFlat(curve, view, f, detail, out);
+            plotFlat(curve, view, f, detail, out, known);
         }
         if (i < flat) measureRuns(out.lines);
         for (Mesh::Vertex& v : out.vertices) v.isFill = i >= flat || isSolid;
     });
-    for (Mesh& part : parts) {
-        if (g.mesh.vertices.empty() && g.mesh.lines.empty()) {
-            g.mesh = std::move(part);
-            continue;
-        }
-        const auto first = std::uint32_t(g.mesh.vertices.size());
-        g.mesh.vertices.insert(g.mesh.vertices.end(), part.vertices.begin(), part.vertices.end());
-        g.mesh.lines.insert(g.mesh.lines.end(), part.lines.begin(), part.lines.end());
-        for (const std::uint32_t t : part.triangles) g.mesh.triangles.push_back(first + t);
-    }
+    if (parts.size() == 1) g.mesh = std::move(parts[0]);
+    else append(g.mesh, parts);
     measureExtents(g.mesh);
     return g;
 }

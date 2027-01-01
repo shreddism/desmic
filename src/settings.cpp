@@ -286,6 +286,20 @@ void App::drawAdvanced() {
     ImGui::SetItemTooltip("Show plots again without calculating them, as for undo and redo, and\n"
                           "calculate those that may come next while there's nothing else to do.\n"
                           "This makes sliders smoother. It can use up to 256 MB of memory.");
+    if (settings_.space) {
+        bool& onBox = preferences_.numbersOnBox;
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("3D numbers");
+        ImGui::SameLine();
+        if (ImGui::RadioButton("On axes", !onBox)) onBox = false;
+        ImGui::SetItemTooltip("In the middle of the graph. Hold Shift at an axis to zoom\n"
+                              "only that one, or Ctrl to drag along it.");
+        ImGui::SameLine();
+        if (ImGui::RadioButton("On box", onBox)) onBox = true;
+        ImGui::SetItemTooltip("At the edges of the box. Hold Shift at an edge with numbers to\n"
+                              "zoom only that axis, or Ctrl to drag along it. Without the box,\n"
+                              "they're on the axes.");
+    }
     ImGui::EndPopup();
 }
 

@@ -202,7 +202,7 @@ needs the third coordinate, "Graph in 3D mode" below it adds the line to the 3D 
 | `x^2 + y^2 + z^2 = 9`, `y = z^2` | surface |
 | `x^2 + y^2 < z`, `0 < z < 1` | solid |
 | `z = x {x^2 + y^2 < 4}` | only the part where the condition holds |
-| `(1, 2, 3)` | point, which can be dragged; `A.z` is its height |
+| `(1, 2, 3)` | point; `A.z` is its height |
 | `(cos(t), sin(t), t/5)` | curve |
 | `(cos(u), sin(u), v)` | surface with two parameters, whose ranges are below it |
 | `r = 2 + sin(z)`, `z = r cos(theta)` | cylindrical coordinates: the distance from the z axis, the angle around it, and z |
@@ -280,12 +280,18 @@ speed goes from 0.1x to 10x, where 1x takes four seconds from one bound to the o
 | Action | Effect |
 | --- | --- |
 | Drag / scroll | pan / zoom |
+| Ctrl+drag on an axis | pan only along that axis |
 | Shift+scroll | zoom only the axis that the mouse is close to |
-| Shift+drag | stretch whichever axis you drag along |
+| Shift+drag on an axis | zoom that axis, with the origin staying in place |
+| Shift+drag elsewhere | zoom both axes like that, with the same proportions, by dragging away from the origin or toward it |
+| Alt+drag | zoom like with Shift, but each axis as far as you drag along it |
 | Drag a point | moves it, if its coordinates are numbers or slider variables; those have a ring |
 | Click a curve | shows where it meets the others, as gray dots |
 | Click a dot | keeps its coordinates visible, or hides them again |
 | Hover over a curve, point or dot | shows coordinates, as `(t, (x, y))` on parametric curves |
+
+To keep a point where it is, turn off "Draggable" in the menu of its row's dot. If both of its
+coordinates can change, "X" and "Y" next to that choose along which axes it can be dragged.
 
 The dots also show while you type in the curve's line in the list. Click an empty part of the
 graph to hide them. They're there for every kind of curve, including the edges of
@@ -295,7 +301,7 @@ meet too often to tell the dots apart.
 Scrolling zooms around the mouse. Close to the origin, zooming in keeps the origin in place
 instead, and zooming out moves it toward the mouse.
 
-While you hold Shift close to an axis, it's blue, and scrolling zooms only that one. Away
+While you hold Shift close to an axis, it's blue, and scrolling or dragging zooms only that one. Away
 from both axes, Shift+scroll does nothing. Once you start, it stays with that axis until
 you let go of Shift or move the mouse away.
 
@@ -311,15 +317,19 @@ to scroll, and hold it on a dot for color and style.
 | --- | --- |
 | Drag | rotate |
 | Scroll / pinch | zoom |
-| Shift+drag, or drag with two fingers | move what's in the box |
-| Shift+drag at an edge with numbers | moves it only along that axis |
-| Shift+scroll at an edge with numbers | zooms only that axis, around the mouse |
-| Drag a point | moves it at the same height |
-| Shift+drag a point | moves it up or down |
+| Ctrl+drag, or drag with two fingers | move what's in the box |
+| Ctrl+drag at an axis | moves it only along that axis |
+| Shift+drag at an axis | zooms that axis, with 0 staying in place |
+| Shift+drag elsewhere | zoom with the origin staying in place, by dragging away from it or toward it |
+| Shift+scroll at an axis | zooms only that axis, around the mouse |
+| Pinch with both fingers at an axis | stretches and moves only that axis |
 | Hover over a surface, curve or point | shows coordinates |
 
-Holding Shift near the numbers of an axis turns its edge blue, as long as it's what dragging and
-scrolling change. There are no dots where curves meet in 3D, and no logarithmic axes.
+Holding Shift or Ctrl near an axis turns it blue, as long as it's what dragging and scrolling change.
+If the numbers are on the box ("3D numbers" in the advanced settings), it's the edge with the numbers
+that does all of this, not the axis. Close to 0 on an axis, scrolling in with Shift keeps 0 in place, and
+scrolling out moves it toward the mouse, as in 2D. Points can't be dragged there, so to move one, give it
+sliders as coordinates or edit its text. There are no dots where curves meet in 3D, and no logarithmic axes.
 
 **Settings.** Grid lines, polar grid, numbers, radians or degrees, complex mode, and for each axis its
 range, label, logarithmic scale and the step between lines, which can be something like
@@ -327,7 +337,8 @@ range, label, logarithmic scale and the step between lines, which can be somethi
 text and the six graph colors for the whole app, starting from the light or dark ones.
 "Expression size" is the size of the text in the expression list, also for the whole app.
 
-"3D mode" switches to [3D](#3d). There, the grid is the plane where z is 0, "Box" the edges around
+"3D mode" switches to [3D](#3d). There, the grid is the plane where z is 0, or the bottom or top
+of the box if that's out of view. The axes stay in the box in the same way. "Box" is the edges around
 the graph, and "Perspective" shows what's closer larger.
 
 "Advanced" has "Expression simplification", which is on unless you turn it off. It calculates
@@ -347,7 +358,12 @@ every pixel at 4x. Dense graphs can take up to 16 times as long to plot at 4x.
 "Remember plots", also there and on unless you turn it off, keeps plots in a compact form, so
 that undo, redo and going back to an earlier view or slider position show them right away.
 While you use a slider, or have the mouse on it, the plots for its other positions are
-calculated ahead of time. All of this can use up to 256 MB of memory. Turning it off frees that.
+calculated ahead of time. All of this can use up to about 270 MB of memory. Turning it off frees that,
+and so does opening another file. If you delete a line, only its last plot is kept, for undo.
+
+"3D numbers", also there in 3D mode, chooses where the numbers are and where Shift and Ctrl change a single
+axis: "On axes", in the middle of the graph, or "On box", at the edges of the box. If the box is hidden,
+they're always on the axes. This is for the whole app.
 
 ## Layout
 
@@ -370,7 +386,9 @@ calculated ahead of time. All of this can use up to 256 MB of memory. Turning it
 - `ranges` finds out where an equation can't have a solution, so that `plot` can skip that
 - `surface` plots 3D graphs as triangles, and `camera` is how they're seen on the screen
 - `trace` finds the exact coordinates to show when hovering over a curve
-- `plot_cache` remembers plots, and `packed` makes them small for that
+- `plot_cache` remembers plots, and `packed` makes them small for that; `curve_parts` remembers parts of
+  parametric curves, for when only their range changes
+- `memory_pools` gives freed memory back to the system once there's nothing to plot
 - `intersections` finds where curves meet, starting from their plots; `plotter` runs that too
 - `document` reads and writes files; `history` keeps the steps for undo;
   `folders` finds and moves what's in a folder

@@ -17,6 +17,7 @@ constexpr int kVersion = 1;
 constexpr double kPlaySeconds = 4; // time to go from one end of a slider to the other
 constexpr const char* kLineStyles[] = {"solid", "dashed", "dotted"};
 constexpr const char* kPointStyles[] = {"filled", "open", "cross"};
+constexpr const char* kPointDrags[] = {"both", "x", "y", "none"};
 constexpr const char* kSliderKeys[] = {"slider-min", "slider-max", "slider-step"};
 constexpr const char* kPlaybackNames[] = {"back-and-forth", "repeat", "once", "endless"};
 constexpr const char* kBarHeights[] = {"count", "relative", "density"};
@@ -109,6 +110,8 @@ void readStyle(Style& s, std::string_view key, std::string_view value) {
         s.labelText = unescape(value);
     } else if (key == "connect") {
         s.connect = true;
+    } else if (key == "drag") {
+        readName(value, s.drag, kPointDrags);
     }
 }
 
@@ -174,6 +177,7 @@ public:
         if (s.point != normal.point) put(indent, "point", kPointStyles[int(s.point)]);
         if (s.label) put(indent, "label", escape(s.labelText));
         if (s.connect) put(indent, "connect");
+        if (s.drag != normal.drag) put(indent, "drag", kPointDrags[int(s.drag)]);
     }
     void axis(const std::string& name, const GraphSettings::Axis& a) {
         if (!a.show) put("", name + "-hide");
@@ -378,6 +382,7 @@ std::string writePreferences(const Preferences& p) {
         w.put("", "expression-size", number(p.expressionSize));
     if (!p.simplify) w.put("", "no-simplification");
     if (!p.rememberPlots) w.put("", "no-remembered-plots");
+    if (p.numbersOnBox) w.put("", "numbers-on-box");
     if (p.space) w.put("", "3d");
     if (p.plotDetail != Preferences{}.plotDetail) w.put("", "plot-detail", number(p.plotDetail));
     return w.text;
@@ -396,6 +401,7 @@ Preferences readPreferences(std::string_view text) {
             readClamped(value, p.expressionSize, kMinExpressionSize, kMaxExpressionSize);
         if (key == "no-simplification") p.simplify = false;
         if (key == "no-remembered-plots") p.rememberPlots = false;
+        if (key == "numbers-on-box") p.numbersOnBox = true;
         if (key == "3d") p.space = true;
         if (int detail; key == "plot-detail" && readNumbers(value, &detail, 1))
             p.plotDetail = std::clamp(detail, 1, kMaxDetail);

@@ -1,11 +1,13 @@
 #include "plot.h"
 
+#include "curve_parts.h"
 #include "parallel.h"
 #include "ranges.h"
 #include "surface.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -113,6 +115,13 @@ public:
             out_.segments.insert(out_.segments.end(), g.segments.begin(), g.segments.end());
             out_.parameters.insert(out_.parameters.end(), g.parameters.begin(), g.parameters.end());
         }
+    }
+
+    // Without the first and the last interval, which only tell how it goes on there.
+    void runInside(const std::vector<double>& u) {
+        std::vector<Vec> p(u.size());
+        eval_(u, p);
+        drawPart(u, p, 1, u.size() - 2);
     }
 
 private:
@@ -463,8 +472,22 @@ void plotFunction(const Boundary& b, Geometry& g, const Rect& bounds, double det
 double withoutRepeats(const Parametric& c) {
     constexpr int kSamples = 64;
     const int halfTurns = int(std::min(200.0, (c.to - c.from) / c.halfTurn));
-    std::vector<double> t(kSamples), x(kSamples), y(kSamples), x2(kSamples), y2(kSamples);
-    for (int k = 1; k < halfTurns; ++k) {
+    if (halfTurns < 2) return c.to;
+    auto same = [](double x, double y, double x2, double y2) {
+        if (std::isnan(x)) return std::isnan(x2);
+        return std::fabs(x - x2) + std::fabs(y - y2) < 1e-9 * (1 + std::fabs(x) + std::fabs(y));
+    };
+    // A single position rules out most of them.
+    std::vector<double> t, x2(kSamples), y2(kSamples);
+    for (int k = 0; k < halfTurns; ++k) t.push_back(c.from + (0.01 + k) * c.halfTurn);
+    std::vector<double> x(t.size()), y(t.size());
+    evalAll(c.x, t.data(), t.data(), x.data(), t.size());
+    evalAll(c.y, t.data(), t.data(), y.data(), t.size());
+    std::vector<int> candidates;
+    for (int k = 1; k < halfTurns; ++k)
+        if (same(x[0], y[0], x[std::size_t(k)], y[std::size_t(k)])) candidates.push_back(k);
+    t.resize(kSamples), x.resize(kSamples), y.resize(kSamples);
+    for (const int k : candidates) {
         const double period = k * c.halfTurn, rest = c.to - c.from - period;
         auto sample = [&](double offset, std::vector<double>& xs, std::vector<double>& ys) {
             for (int i = 0; i < kSamples; ++i)
@@ -474,13 +497,9 @@ double withoutRepeats(const Parametric& c) {
         };
         sample(0, x, y);
         sample(period, x2, y2);
-        bool same = true;
-        for (int i = 0; i < kSamples && same; ++i) {
-            const double tolerance = 1e-9 * (1 + std::fabs(x[i]) + std::fabs(y[i]));
-            same = std::isnan(x[i]) ? std::isnan(x2[i])
-                                    : std::fabs(x[i] - x2[i]) + std::fabs(y[i] - y2[i]) < tolerance;
-        }
-        if (same) return c.from + period;
+        int i = 0;
+        while (i < kSamples && same(x[i], y[i], x2[i], y2[i])) ++i;
+        if (i == kSamples) return c.from + period;
     }
     return c.to;
 }
@@ -503,25 +522,35 @@ void plotLine(const Parametric& c, Geometry& g, const Rect& bounds) {
     }
 }
 
-void plotParametric(const Parametric& c, Geometry& g, const Rect& bounds, double detail) {
+// Samples are at the same places for any range, and only the ends are calculated for this one.
+void plotParametric(const Parametric& c, Geometry& g, const View& view, const Rect& bounds, double detail,
+                    CurveParts* known) {
     if (c.straight && !g.logX && !g.logY) return plotLine(c, g, bounds);
-    const double to = withoutRepeats(c);
-    // Not a round number, so samples don't fall in step with periodic curves.
-    const std::size_t n = std::size_t(std::clamp((to - c.from) * 10, 1021.0, 20011.0) *
-                                      std::min(1.0, detail)) + 1;
-    std::vector<double> samples(n);
-    for (std::size_t i = 0; i < n; ++i)
-        samples[i] = i + 1 == n ? to : c.from + (to - c.from) * double(i) / double(n - 1);
-    CurveSampler(
-        [&, x = std::vector<double>(), y = std::vector<double>()](
-            const std::vector<double>& t, std::vector<Vec>& p) mutable {
-            x.resize(t.size()), y.resize(t.size());
-            evalAll(c.x, t.data(), t.data(), x.data(), t.size());
-            evalAll(c.y, t.data(), t.data(), y.data(), t.size());
-            for (std::size_t i = 0; i < t.size(); ++i) p[i] = {g.pixelX(x[i]), g.pixelY(y[i])};
-        },
-        bounds, {12, 3, int(200000 * detail * detail)}, g, true, {})
-        .run(samples);
+    const PartedRange range(c.from, withoutRepeats(c));
+    // At least 1000 for all of the curve, and 10 for each unit of the parameter, up to a limit
+    const double most = std::clamp(range.length * PartedRange::kMost * 10, 2048.0, 32768.0);
+    const int count = std::max(1, int(std::bit_ceil(unsigned(most)) / PartedRange::kMost * std::min(1.0, detail)));
+    // Usually some parts need more than their share, and others less.
+    const SamplerOptions options{12, 3, int(200000 * detail * detail) / 12};
+    auto eval = [&, x = std::vector<double>(), y = std::vector<double>()](
+                    const std::vector<double>& t, std::vector<Vec>& p) mutable {
+        x.resize(t.size()), y.resize(t.size());
+        evalAll(c.x, t.data(), t.data(), x.data(), t.size());
+        evalAll(c.y, t.data(), t.data(), y.data(), t.size());
+        for (std::size_t i = 0; i < t.size(); ++i) p[i] = {g.pixelX(x[i]), g.pixelY(y[i])};
+    };
+    const auto parts = partsOf(known, {c.x, c.y, {}, view, detail, range.origin, range.length}, range, [&](std::int64_t i) {
+        std::vector<double> samples;
+        for (int k = -1; k <= count + 1; ++k) samples.push_back(range.at(i, k, count));
+        Geometry part;
+        CurveSampler(eval, bounds, options, part, true, {}).runInside(samples);
+        return CurvePart{std::move(part.segments), {}, std::move(part.parameters)};
+    });
+    joinParts(parts, &CurvePart::segments, range, [&](Segment& s, bool second, double t) {
+        Vec p{g.pixelX(c.x(t, t)), g.pixelY(c.y(t, t))};
+        if (p.finite()) (second ? s.bx : s.ax) = float(p.x), (second ? s.by : s.ay) = float(p.y);
+        return bounds.contains(p);
+    }, g.segments, g.parameters);
 }
 
 // ---------------------------------------------------------------- marching squares
@@ -984,6 +1013,7 @@ void fillPolygon(const std::vector<Vec>& points, std::vector<Vertex>& out) {
             return low.x + (high.x - low.x) * std::clamp((y - low.y) / (high.y - low.y), 0.0, 1.0);
         }
     };
+    if (points.empty()) return; // all of it is out of view
     constexpr double kThin = 1e-6;
     std::vector<Side> sides;
     std::vector<double> heights;
@@ -1087,8 +1117,8 @@ void fillPolygon(const std::vector<std::pair<double, double>>& points, std::vect
     fillPolygon(corners, out);
 }
 
-Geometry plot(const Curve& curve, const View& view, double detail) {
-    if (view.space) return plotSpace(curve, view, detail);
+Geometry plot(const Curve& curve, const View& view, double detail, CurveParts* known) {
+    if (view.space) return plotSpace(curve, view, detail, known);
     Geometry g;
     g.unitsX = view.unitsX;
     g.unitsY = view.unitsY;
@@ -1121,7 +1151,7 @@ Geometry plot(const Curve& curve, const View& view, double detail) {
         } else if (i == lines) {
             plotPolygons(curve.polygons, part, bounds);
         } else {
-            plotParametric(curve.parametric[i - regions - boundaries], part, bounds, detail);
+            plotParametric(curve.parametric[i - regions - boundaries], part, view, bounds, detail, known);
         }
         part.ends = {part.segments.size()};
         measureRuns(part);

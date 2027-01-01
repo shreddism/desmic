@@ -544,10 +544,12 @@ bool Program::operator==(const Program& o) const {
            usesY == o.usesY && hasRange == o.hasRange;
 }
 
-bool Program::isLinear() const {
-    if (usesY || inputs > 2) return false;
-    std::vector<char> varies(registers);
-    varies[0] = true;
+bool Program::isLinear() const { return !usesY && inputs <= 2 && isLinearIn(1); }
+bool Program::isLinearInSpace() const { return inputs == 3 && isLinearIn(3); }
+
+bool Program::isLinearIn(std::size_t count) const {
+    std::vector<char> varies(std::max<std::size_t>(registers, count));
+    std::fill_n(varies.begin(), count, true);
     for (const Instr& i : code) {
         const bool a = varies[i.a], b = varies[i.b];
         switch (i.op) {

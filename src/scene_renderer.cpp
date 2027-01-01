@@ -226,6 +226,9 @@ bool SceneRenderer::init() {
              find(lineProgram_, "offset"),   find(lineProgram_, "viewport"),
              find(lineProgram_, "dashes"),   find(lineProgram_, "pixels"),
              find(lineProgram_, "translucent")};
+    blend_ = {find(blendProgram_, "origin"), find(blendProgram_, "translucent")};
+    gl.UseProgram(blendProgram_);
+    for (int i = 0; const char* name : {"opaque", "sum", "weights"}) gl.Uniform1i(find(blendProgram_, name), i++);
     gl.GenVertexArrays(1, &emptyVao_);
     gl.GenVertexArrays(1, &markVao_);
     gl.GenBuffers(1, &markBuffer_);
@@ -255,6 +258,8 @@ void SceneRenderer::clear() {
     unfinished_ = false;
     for (auto& [id, b] : buffers_) release(b.shown), release(b.next);
     buffers_.clear();
+    scene_ = {};
+    isDrawn_ = false;
     if (width_ > 0) releaseTargets();
 }
 
@@ -365,10 +370,10 @@ void SceneRenderer::drawMesh(const Item& item, const Buffer& b, const Placement&
     // From above the left shoulder
     Projection::Point toLight{};
     for (std::size_t i = 0; i < 3; ++i)
-        toLight[i] = projection_->toViewer()[i] + 0.7 * projection_->up()[i] - 0.45 * projection_->right()[i];
-    const auto light = unit(toLight), viewer = unit(projection_->toViewer());
+        toLight[i] = scene_.projection.toViewer()[i] + 0.7 * scene_.projection.up()[i] - 0.45 * scene_.projection.right()[i];
+    const auto light = unit(toLight), viewer = unit(scene_.projection.toViewer());
     gl.UseProgram(meshProgram_);
-    gl.UniformMatrix4fv(mesh_.matrix, 1, GL_FALSE, projection_->matrix().data());
+    gl.UniformMatrix4fv(mesh_.matrix, 1, GL_FALSE, scene_.projection.matrix().data());
     gl.Uniform3f(mesh_.scale, at.scale[0], at.scale[1], at.scale[2]);
     gl.Uniform3f(mesh_.offset, at.offset[0], at.offset[1], at.offset[2]);
     gl.Uniform4fv(mesh_.color, 1, item.color.data());
@@ -391,16 +396,16 @@ void SceneRenderer::drawLines(const Item& item, const Buffer& b, const Placement
     const float* strict = item.style == LineStyle::Solid ? kDashed : normal;
     const float dashes[4] = {normal[0], normal[1], strict[0], strict[1]};
     gl.UseProgram(lineProgram_);
-    gl.UniformMatrix4fv(line_.matrix, 1, GL_FALSE, projection_->matrix().data());
+    gl.UniformMatrix4fv(line_.matrix, 1, GL_FALSE, scene_.projection.matrix().data());
     gl.Uniform3f(line_.scale, at.scale[0], at.scale[1], at.scale[2]);
     gl.Uniform3f(line_.offset, at.offset[0], at.offset[1], at.offset[2]);
     gl.Uniform2f(line_.viewport, float(width_), float(height_));
     gl.Uniform2fv(line_.dashes, 2, dashes);
-    gl.Uniform1f(line_.pixels, float(projection_->scale()) * pixelScale_);
+    gl.Uniform1f(line_.pixels, float(scene_.projection.scale()) * scene_.pixelScale);
     gl.Uniform1i(line_.translucent, translucent);
     gl.BindVertexArray(b.lineVao);
     gl.VertexAttrib4fv(3, item.color.data());
-    const float shape[4] = {item.width * pixelScale_ / 2, 0, float(kEdge), 0};
+    const float shape[4] = {item.width * scene_.pixelScale / 2, 0, float(kEdge), 0};
     gl.VertexAttrib4fv(4, shape);
     gl.DrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, GLsizei(b.geometry->mesh.lines.size()));
 }
@@ -411,8 +416,9 @@ bool SceneRenderer::hasFill(const Item& item) {
     return g && !g->mesh.vertices.empty() && g->mesh.vertices[0].isFill;
 }
 
-void SceneRenderer::drawItems(const std::vector<Item>& items, const View& view, Part part, bool translucent) {
-    for (const Item& item : items) {
+void SceneRenderer::drawItems(Part part, bool translucent) {
+    const View& view = scene_.view;
+    for (const Item& item : scene_.items) {
         const Buffer& b = buffers_[item.id].shown;
         if (!b.geometry || !b.geometry->space) continue;
         const Geometry& g = *b.geometry;
@@ -440,31 +446,42 @@ void SceneRenderer::draw(const std::vector<Item>& items, const std::vector<Mark>
     });
     if (width <= 0 || height <= 0) return;
 
+    Scene scene{items, marks, view, projection, width, height, pixelScale};
     GLint target = 0;
     gl.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &target);
-    gl.ActiveTexture(GL_TEXTURE0);
     gl.Disable(GL_SCISSOR_TEST);
     gl.Disable(GL_CULL_FACE);
-    sender_.begin(frameTime);
-    for (const Item& item : items) upload(item);
-    projection_ = &projection;
-    pixelScale_ = pixelScale;
+    if (!isDrawn_ || !(scene == scene_)) {
+        scene_ = std::move(scene);
+        gl.ActiveTexture(GL_TEXTURE0);
+        sender_.begin(frameTime);
+        for (const Item& item : items) upload(item);
+        drawScene();
+        isDrawn_ = !unfinished_;
+    }
+    gl.BindFramebuffer(GL_FRAMEBUFFER, GLuint(target));
+    drawImage(x, framebufferHeight - y - height);
+}
 
+void SceneRenderer::drawScene() {
+    const auto& [items, marks, view, projection, width, height, pixelScale] = scene_;
     const bool translucent = std::any_of(items.begin(), items.end(), [&](const Item& i) {
         return i.color[3] < kOpaque || (i.fillOpacity < kOpaque && hasFill(i));
     }) || std::any_of(marks.begin(), marks.end(), [](const Mark& m) { return m.color[3] < kOpaque; });
     resize(width, height, translucent);
+    hasSums_ = translucent;
     gl.BindBuffer(GL_ARRAY_BUFFER, markBuffer_);
     // Those that are opaque come first.
     std::vector<Mark> sorted = marks;
-    const auto clear = std::stable_partition(sorted.begin(), sorted.end(), [](const Mark& m) { return m.color[3] >= kOpaque; });
+    const auto clear = std::stable_partition(sorted.begin(), sorted.end(),
+                                             [](const Mark& m) { return m.color[3] >= kOpaque; });
     for (Mark& m : sorted) m.radius *= pixelScale;
     gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(sorted.size() * sizeof(Mark)), sorted.data(), GL_STREAM_DRAW);
     auto drawMarks = [&](std::size_t first, std::size_t count, bool isClear) {
         if (count == 0) return;
         static constexpr float kNone[4] = {};
         gl.UseProgram(lineProgram_);
-        gl.UniformMatrix4fv(line_.matrix, 1, GL_FALSE, projection.matrix().data());
+        gl.UniformMatrix4fv(line_.matrix, 1, GL_FALSE, scene_.projection.matrix().data());
         gl.Uniform3f(line_.scale, 1, 1, 1);
         gl.Uniform3f(line_.offset, 0, 0, 0);
         gl.Uniform2f(line_.viewport, float(width), float(height));
@@ -474,7 +491,8 @@ void SceneRenderer::draw(const std::vector<Item>& items, const std::vector<Mark>
         gl.BindVertexArray(markVao_);
         gl.BindBuffer(GL_ARRAY_BUFFER, markBuffer_);
         for (const auto& [index, size, offset] :
-             {std::tuple(0u, 3, offsetof(Mark, ax)), {1u, 3, offsetof(Mark, bx)}, {3u, 4, offsetof(Mark, color)}, {4u, 3, offsetof(Mark, radius)}})
+             {std::tuple(0u, 3, offsetof(Mark, ax)), {1u, 3, offsetof(Mark, bx)},
+              {3u, 4, offsetof(Mark, color)}, {4u, 3, offsetof(Mark, radius)}})
             gl.VertexAttribPointer(index, size, GL_FLOAT, GL_FALSE, sizeof(Mark), offsetIn(first * sizeof(Mark) + offset));
         gl.DrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, GLsizei(count));
     };
@@ -492,12 +510,12 @@ void SceneRenderer::draw(const std::vector<Item>& items, const std::vector<Mark>
     gl.DrawBuffers(1, kImages);
     gl.ClearColor(0, 0, 0, 0);
     gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    drawItems(items, view, Part::Surfaces, false);
+    drawItems(Part::Surfaces, false);
     // Lines cover part of a pixel at their edges, which becomes some of its samples. Surfaces do so
     // by themselves.
     gl.Enable(GL_SAMPLE_ALPHA_TO_COVERAGE);
     gl.Enable(GL_SAMPLE_ALPHA_TO_ONE);
-    drawItems(items, view, Part::Lines, false);
+    drawItems(Part::Lines, false);
     drawMarks(0, opaqueMarks, false);
     gl.Disable(GL_SAMPLE_ALPHA_TO_COVERAGE);
     gl.Disable(GL_SAMPLE_ALPHA_TO_ONE);
@@ -516,8 +534,8 @@ void SceneRenderer::draw(const std::vector<Item>& items, const std::vector<Mark>
         gl.Enable(GL_BLEND);
         gl.BlendEquation(GL_FUNC_ADD);
         gl.BlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
-        drawItems(items, view, Part::Surfaces, true);
-        drawItems(items, view, Part::Lines, true);
+        drawItems(Part::Surfaces, true);
+        drawItems(Part::Lines, true);
         drawMarks(opaqueMarks, sorted.size() - opaqueMarks, true);
         gl.DepthMask(GL_TRUE);
     }
@@ -532,25 +550,22 @@ void SceneRenderer::draw(const std::vector<Item>& items, const std::vector<Mark>
         gl.DrawBuffers(i + 1, to);
         gl.BlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
+}
 
-    gl.BindFramebuffer(GL_FRAMEBUFFER, GLuint(target));
-    gl.Viewport(x, framebufferHeight - y - height, width, height);
+void SceneRenderer::drawImage(int x, int y) {
+    gl.Viewport(x, y, scene_.width, scene_.height);
     gl.Enable(GL_BLEND);
     gl.BlendEquation(GL_FUNC_ADD);
     gl.BlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     gl.UseProgram(blendProgram_);
-    gl.Uniform2i(gl.GetUniformLocation(blendProgram_, "origin"), x, framebufferHeight - y - height);
-    gl.Uniform1i(gl.GetUniformLocation(blendProgram_, "opaque"), 0);
-    gl.Uniform1i(gl.GetUniformLocation(blendProgram_, "sum"), 1);
-    gl.Uniform1i(gl.GetUniformLocation(blendProgram_, "weights"), 2);
-    gl.Uniform1i(gl.GetUniformLocation(blendProgram_, "translucent"), translucent);
+    gl.Uniform2i(blend_.origin, x, y);
+    gl.Uniform1i(blend_.translucent, hasSums_);
     for (int i = 2; i >= 0; --i) {
         gl.ActiveTexture(GLenum(GL_TEXTURE0 + i));
         gl.BindTexture(GL_TEXTURE_2D, textures_[std::size_t(i)]);
     }
     gl.BindVertexArray(emptyVao_);
     gl.DrawArrays(GL_TRIANGLES, 0, 3);
-    projection_ = nullptr;
 }
 
 } // namespace desmic

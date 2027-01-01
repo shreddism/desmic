@@ -20,6 +20,7 @@
 
 #include "camera.h"
 #include "catalog.h"
+#include "curve_parts.h"
 #include "document.h"
 #include "folders.h"
 #include "formula_edit.h"
@@ -37,6 +38,10 @@
 #include "surface.h"
 #include "trace.h"
 #include "vector_math.h"
+
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 using namespace desmic;
 
@@ -1817,6 +1822,18 @@ static void testPlotCache() {
     for (int i = 101; i < 200; ++i) small.add(curve(i), v, 1, plotted);
     CHECK(!small.find(*curve(0), v, 1) && small.find(*curve(99), v, 1), "too many to keep");
     CHECK(small.find(*curve(199), v, 1).has_value(), "no room for new ones");
+
+    // Of a line that's gone, only what undoing that brings back is left.
+    PlotCache lines;
+    for (int i = 0; i < 10; ++i) lines.add(curve(i), v, 1, plotted, i % 2);
+    lines.keep(*curve(3), v, 1), lines.keep(*curve(5), v, 1), lines.keep(*curve(4), v, 1);
+    CHECK(lines.forget(1).size() == 4, "how many plots of a line are forgotten");
+    CHECK(lines.find(*curve(5), v, 1) && !lines.find(*curve(3), v, 1) && !lines.find(*curve(9), v, 1), "which plots are forgotten");
+    for (int i = 0; i < 10; i += 2) CHECK(lines.find(*curve(i), v, 1).has_value(), "a plot of another line is gone");
+    CHECK(lines.bytes() > 5.9 * each && lines.bytes() < 6.1 * each, "%zu bytes for 6 plots with %zu", lines.bytes(), each);
+    CHECK(lines.clear().size() == 6 && lines.bytes() == 0 && !lines.find(*curve(4), v, 1), "an empty cache");
+    lines.add(curve(4), v, 1, plotted);
+    CHECK(lines.find(*curve(4), v, 1).has_value(), "using it again");
 }
 
 static void testRemembering() {
@@ -1891,6 +1908,28 @@ static void testRemembering() {
     }
     plotter.remember(true);
     CHECK(wait([&] { return plotter.request(1, a, v), plotter.idle(); }) && shows(a, v), "on again");
+
+    // Lines that are gone, and other files, while there's something to do
+    plotter.remember(true);
+    plotter.request(2, slow, v);
+    plotter.request(3, b, v);
+    plotter.forget(2);
+    CHECK(!plotter.result(2), "a line that's gone still has a plot");
+    CHECK(wait([&] { return plotter.idle(); }) && plotter.result(3), "the others stay");
+    for (int i = 0; i < 20; ++i) {
+        plotter.prepare(upcoming, 20);
+        plotter.request(1, i % 2 ? a : b, v);
+        plotter.request(2, i % 2 ? slow : a, v);
+        if (i % 3 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        i % 4 ? plotter.forget(1) : plotter.clear();
+    }
+    plotter.clear();
+    CHECK(plotter.idle() && !plotter.result(1) && !plotter.result(2) && !plotter.result(3), "a plotter that was cleared");
+    plotter.request(1, a, v);
+    CHECK(wait([&] { return plotter.idle(); }) && shows(a, v), "using it again");
+    plotter.remember(false);
+    plotter.request(1, b, v);
+    CHECK(wait([&] { return plotter.idle(); }) && shows(b, v), "without remembering");
 }
 
 static void testHistory() {
@@ -2082,7 +2121,7 @@ static void testDocuments() {
     d.file = "/tmp/a b\\c\nd.desmic";
     RowData r;
     r.input = {" y = \\x {x<1} ", {"-pi", "2 pi"}};
-    r.style = {-1, {0.1f, 0.2f, 1 / 3.f}, "C_1", 0.5f, 7, LineStyle::Dotted, 0.75f, 20, PointStyle::Cross, true, "p  q", true};
+    r.style = {-1, {0.1f, 0.2f, 1 / 3.f}, "C_1", 0.5f, 7, LineStyle::Dotted, 0.75f, 20, PointStyle::Cross, true, "p  q", true, PointDrag::X};
     r.visible = false;
     d.rows.push_back(r);
     d.rows.emplace_back();
@@ -2126,6 +2165,7 @@ static void testDocuments() {
     p.simplify = false;
     p.rememberPlots = false;
     p.plotDetail = 3;
+    p.numbersOnBox = true;
     p.space = true;
     CHECK(readPreferences("plot-detail 99").plotDetail == kMaxDetail && readPreferences("plot-detail nan").plotDetail == 1, "impossible plot detail");
     CHECK(readPreferences(writePreferences(p)) == p && readPreferences("junk\ngrid 1") == Preferences{}, "preferences");
@@ -2678,6 +2718,7 @@ static void testComplex() {
     };
     CHECK(*one("y=x {x>0}").curve == *one("y=x {x>0}").curve, "with a restriction, which would be plotted again");
     for (const Graph& graph : kGraphs) {
+        if (graph.mode != Graph::Plane) continue;
         const auto plain = analyze(graph.lines), same = analyze(inputsOf(graph.lines), false, true, 0, true);
         for (std::size_t i = 0; i < plain.size(); ++i)
             CHECK(plain[i].kind == same[i].kind && plain[i].value == same[i].value && bool(plain[i].curve) == bool(same[i].curve) &&
@@ -2706,7 +2747,8 @@ struct MovedGraph {
     std::vector<std::string> lines;
     std::vector<Analysis> analyses;
 
-    MovedGraph(const Graph& graph, double phase) : lines(moved(graph, phase)), analyses(analyze(lines)) {}
+    MovedGraph(const Graph& graph, double phase)
+        : lines(moved(graph, phase)), analyses(analyzed(graph, movedInputs(graph, phase))) {}
 
     const Analysis& operator[](const std::string& line) const {
         const auto found = std::find(lines.begin(), lines.end(), line);
@@ -2730,7 +2772,38 @@ struct MovedGraph {
         if (!curve || i >= curve->parametric.size()) return {NAN, NAN};
         return {curve->parametric[i].x(t, t), curve->parametric[i].y(t, t)};
     }
+    // In 3D
+    SpacePoint spacePoint(const std::string& line, std::size_t i = 0) const {
+        const auto& points = (*this)[line].points;
+        if (i >= points.size()) return {NAN, NAN, NAN};
+        return {points[i].x.value, points[i].y.value, points[i].z.value};
+    }
+    SpacePoint spaceAlong(const std::string& line, double t) const {
+        const auto& curve = (*this)[line].curve;
+        if (!curve || curve->space.curves.empty()) return {NAN, NAN, NAN};
+        const SpaceCurve& c = curve->space.curves[0];
+        return {c.x(t, t), c.y(t, t), c.z(t, t)};
+    }
+    // A height, or the difference between the sides of an equation
+    double inSpace(const std::string& line, SpacePoint p) const {
+        const auto& curve = (*this)[line].curve;
+        if (!curve || curve->space.surfaces.empty()) return NAN;
+        const double* const inputs[] = {&p[0], &p[1], &p[2]};
+        double value;
+        curve->space.surfaces[0].x.evalInputs(inputs, &value, 1);
+        return value;
+    }
+    Shape shape(const std::string& line) const {
+        const auto& curve = (*this)[line].curve;
+        if (curve && !curve->space.shapes.empty()) return curve->space.shapes[0];
+        return {Shape::Arrow, {{NAN, NAN, NAN}, {NAN, NAN, NAN}}};
+    }
 };
+static SpacePoint operator+(SpacePoint a, SpacePoint b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2]}; }
+static SpacePoint operator*(double k, SpacePoint a) { return {k * a[0], k * a[1], k * a[2]}; }
+static SpacePoint operator-(SpacePoint a, SpacePoint b) { return a + -1 * b; }
+static double dot(SpacePoint a, SpacePoint b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+static double size(SpacePoint a) { return std::sqrt(dot(a, a)); }
 
 static void testGraphs() {
     using std::sin, std::cos, std::hypot;
@@ -2894,7 +2967,257 @@ static void testGraphs() {
             const double slope = (m.at(solution, x + 1e-5) - m.at(solution, x - 1e-5)) / 2e-5;
             CHECK(std::fabs(slope - (a * sin(x) - 0.5 * y)) < 1e-6, "the solution has the slope %g", slope);
         }
+        {
+            const MovedGraph m = graph(); // statistics
+            const double shift = m.value(0), xs[] = {1.2, 2.5, 3.1, 4.7, 5.5, 6.2, 7.9}, ys[] = {2.1, 3.9, 6.2, 8.8, 11.4, 12.1, 16.3};
+            double x = 0, y = 0, xx = 0, xy = 0, yy = 0;
+            for (int i = 0; i < 7; ++i) x += xs[i] / 7, y += ys[i] / 7;
+            for (int i = 0; i < 7; ++i)
+                xx += (xs[i] - x) * (xs[i] - x), xy += (xs[i] - x) * (ys[i] - y), yy += (ys[i] - y) * (ys[i] - y);
+            const double at = 2.2 + shift, line = y + xy / xx * (at - x - shift);
+            CHECK(std::fabs(m.at("y = p x + q", at) - line) < 1e-6, "the regression is %g instead of %g", m.at("y = p x + q", at), line);
+            CHECK(std::fabs(m["total(R)"].value) < 1e-6, "what's left adds up to %g", m["total(R)"].value);
+            same(m.at("y = D.cdf(x)", x + shift), 0.5, "half of the distribution");
+            same(m["corr(L, M)"].value, xy / std::sqrt(xx * yy), "the correlation");
+            CHECK(m["histogram(M, 2)"].curve && m["boxplot(L, -3)"].curve && !m["ttest(L, M)"].summary.empty(), "pictures of the samples");
+        }
+        {
+            const MovedGraph m = graph(); // pictures
+            const double a = m.value(0);
+            const auto& corners = m["polygon(R(S, a))"].curve->polygons[0].points;
+            const P s[] = {{1, 0}, {3, -0.5}, {4, 0}, {3, 0.5}};
+            for (std::size_t i = 0; i < 4; ++i)
+                same(apart(corners[i], {s[i].first * cos(a) - s[i].second * sin(a), s[i].first * sin(a) + s[i].second * cos(a)}), 0, "a corner");
+            same(apart(m.point("(5cos(K), 5sin(K))", 3), {5 * cos(a + std::numbers::pi / 2), 5 * sin(a + std::numbers::pi / 2)}), 0, "the third hour");
+            double most = -1e9, sum = 0;
+            for (int k = 1; k <= 200; ++k) {
+                const double v = k / 20. * sin(a) + sin(k / 9.) * cos(a);
+                most = std::max(most, v), sum += v / 200;
+            }
+            same(m["max(V)"].value, most, "the highest"), same(m["mean(V)"].value, sum, "the mean height");
+            CHECK(m["C = hsv(100a, 1, 0.8)"].colors.size() == 1, "a color");
+        }
+        {
+            const MovedGraph m = graph(); // a game
+            const double p = m.value(0), h = p < 4 ? p * p / 4 : 8 - p;
+            const double area = p < 4 ? p * p * p / 12 : 16. / 3 + 8 * (p - 4) - (p * p - 16) / 2;
+            same(m.point("B = (p, h(p))").second, h, "the player's height");
+            same(m["s = int_0^p h(x) dx"].value, area, "the area so far");
+            const auto& step = m["{p < 8: p -> p + v, p -> 0}"].updates;
+            CHECK(step.size() == 1 && step[0].first == "p" && std::fabs(std::stod(step[0].second) - p - 0.5) < 1e-9, "the next step");
+            same(m.at("y = h(p) + h'(p)(x - p) {abs(x - p) < 2}", p + 1), h + (p < 4 ? p / 2 : -1), "the way it goes on");
+        }
+        {
+            const MovedGraph m = graph(); // complex numbers
+            const double a = m.value(0);
+            same(apart(m.point("f(w)"), {0, 0}), 0, "what's moved to the center");
+            same(hypot(m.along("f(e^(2pi i t))", 0.3).first, m.along("f(e^(2pi i t))", 0.3).second), 1, "the circle, which stays");
+            same(m.point("f'(w)").first, 1 / (1 - a * a - 0.25), "the derivative there");
+        }
+        {
+            const MovedGraph m = graph(); // a long document
+            const double a = m.value(0), x = 0.7;
+            double value = x, slope = 1;
+            for (int i = 1; i <= 12; ++i) {
+                value = value / 2 + sin(i * x / 4), slope = slope / 2 + i / 4. * cos(i * x / 4);
+                if (i == 7) same(m.at("y = f_{7}'(x) + b_{7}", x), slope + 7 / 4., "a derivative in the middle");
+            }
+            same(m.at("y = f_{12}(x) + a", x), value + a, "the last one");
+        }
+        {
+            const MovedGraph m = graph(); // up to b
+            const double b = m.value(0), u = b / 6;
+            const P a{-5, -2}, c{6, -1};
+            const auto& bezier = m["(1-t)^2 A + 2t(1-t)B + t^2 C"].curve;
+            const P end{(1 - u) * (1 - u) * a.first + u * u * c.first, (1 - u) * (1 - u) * a.second + 8 * u * (1 - u) + u * u * c.second};
+            const Geometry g = plot(*bezier, View{0, 0, 0.02, 0.02, 900, 600});
+            const Segment& last = g.segments.back();
+            CHECK(g.parameters.front().first == 0 && std::fabs(g.parameters.back().second - u) < 1e-12 &&
+                      apart({g.worldX(last.bx), g.worldY(last.by)}, end) < 1e-4, "the curve doesn't end where the slider says");
+        }
+        {
+            const MovedGraph m = graph(); // three points in 3D
+            const SpacePoint a = m.spacePoint(m.lines[0]), b{0, 4, -3}, c{4, -1, 3}, center = 1. / 3 * (a + b + c);
+            same(size(m.spaceAlong("(1-t)C + t A", 0.25) - (0.75 * c + 0.25 * a)), 0, "a side");
+            same(size(m.spaceAlong("(1-t)^2 A + 2t(1-t)B + t^2 C", 0.5) - (0.25 * a + 0.5 * b + 0.25 * c)), 0, "the Bezier curve");
+            const char* through = "(1-t)(1-2t)A + 4t(1-t)B + t(2t-1)C";
+            same(size(m.spaceAlong(through, 0) - a) + size(m.spaceAlong(through, 0.5) - b) + size(m.spaceAlong(through, 1) - c), 0,
+                 "the curve through all three");
+            const Shape arrow = m.shape("vector(G, G + 2N/|N|)");
+            const SpacePoint n = arrow.points[1] - arrow.points[0];
+            same(size(arrow.points[0] - center), 0, "the beginning of the normal");
+            same(size(n), 2, "its length");
+            same(dot(n, b - a), 0, "its angle to AB"), same(dot(n, c - a), 0, "its angle to AC");
+            same(m.inSpace("distance((x, y, z), B) = distance(A, B)", a), 0, "the sphere through A");
+            for (const SpacePoint& p : {b, c}) same(m.inSpace("N * ((x, y, z) - A) = 0", p), 0, "the plane through all three");
+        }
+        {
+            const MovedGraph m = graph(); // the same up to b
+            const double b = m.value(0);
+            const SpacePoint p = m.spacePoint("(1-b)^2 A + 2b(1-b)B + b^2 C");
+            const View v = SpaceView{}.view;
+            const auto lines = plot(*m["(1-t)^2 A + 2t(1-t)B + t^2 C"].curve, v).mesh.lines;
+            const Mesh::Line& last = lines.back();
+            same(size(m.spaceAlong("(1-t)^2 A + 2t(1-t)B + t^2 C", b) - p), 0, "the point at b");
+            CHECK(size(SpacePoint{last.bx * v.unitsX, last.by * v.unitsY, last.bz * v.unitsZ} - p) < 1e-4, "the curve doesn't end at b");
+        }
+        {
+            const MovedGraph m = graph(); // a tangent plane
+            const double c = m.value(0), d = 0.5, f = 2 * sin(c) * cos(d) + c * d / 8;
+            const double dx = 2 * cos(c) * cos(d) + d / 8, dy = -2 * sin(c) * sin(d) + c / 8;
+            same(m.inSpace("z = f(x, y)", {c, d, 0}), f, "the surface");
+            same(m.inSpace("z = f(c, d) + g(c, d)(x - c) + h(c, d)(y - d)", {c + 1, d - 2, 0}), f + dx - 2 * dy, "the plane");
+            const Shape arrow = m.shape("vector(P, P + (-g(c, d), -h(c, d), 1))");
+            const SpacePoint n = arrow.points[1] - arrow.points[0];
+            same(dot(n, {1, 0, dx}), 0, "the normal's angle to x"), same(dot(n, {0, 1, dy}), 0, "the normal's angle to y");
+            same(m["k = |(g(c, d), h(c, d), 1)|"].value, size({dx, dy, 1}), "the normal's length");
+        }
+        {
+            const MovedGraph m = graph(); // solids
+            const double a = m.value(0);
+            same(m["4pi a^3/3"].value, 4 * std::numbers::pi * a * a * a / 3, "a volume");
+            same(size(m.spacePoint("[S(k) for k = [0...12]]", 12) - SpacePoint{a * cos(12), a * sin(12), 4}), 0, "the spiral's end");
+            CHECK(m["x^2 + y^2 + z^2 < a^2"].curve->space.solids.size() == 1 && m["z = [-3, -a, a]"].curve->space.surfaces.size() == 3 &&
+                      m["sphere((a, 0, 0), a/4)"].curve->space.shapes[0].radius == a / 4, "the shapes");
+        }
+        {
+            const MovedGraph m = graph(); // a knot
+            const double a = m.value(0), u = 2.1, v = 0.8;
+            const SpacePoint k{(3 + cos(3 * u)) * cos(2 * u), (3 + cos(3 * u)) * sin(2 * u), sin(3 * u)};
+            same(size(m.spaceAlong("K(t)", u) - k), 0, "the knot");
+            const Surface& tube = m["K(u) + a(F(u)cos(v) + (F(u) cross T(u))sin(v))/2"].curve->space.surfaces[0];
+            same(size(SpacePoint{tube.x(u, v), tube.y(u, v), tube.z(u, v)} - k), a / 2, "the tube's radius");
+            const auto along = m.shape("vector(K(a), K(a) + 2T(a))").points, across = m.shape("vector(K(a), K(a) + 2F(a))").points;
+            same(size(along[1] - along[0]), 2, "the direction's length");
+            same(dot(along[1] - along[0], across[1] - across[0]), 0, "the angle between both arrows");
+        }
         CHECK(next == kGraphs.size(), "graphs without a test");
+    }
+}
+
+static bool sameNumbers(const std::vector<double>& a, const std::vector<double>& b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](double u, double v) {
+        return u == v || (std::isnan(u) && std::isnan(v));
+    });
+}
+static bool sameAnalysis(const Analysis& a, const Analysis& b) {
+    auto samePlace = [](const Coordinate& c, const Coordinate& d) {
+        return sameNumbers({c.value}, {d.value}) && c.begin == d.begin && c.end == d.end && c.variable == d.variable &&
+               c.column == d.column && c.row == d.row && c.sign == d.sign;
+    };
+    bool same = a.points.size() == b.points.size() && a.columns.size() == b.columns.size();
+    for (std::size_t i = 0; same && i < a.points.size(); ++i)
+        same = samePlace(a.points[i].x, b.points[i].x) && samePlace(a.points[i].y, b.points[i].y) &&
+               samePlace(a.points[i].z, b.points[i].z) && a.points[i].column == b.points[i].column;
+    for (std::size_t i = 0; same && i < a.columns.size(); ++i) same = sameNumbers(a.columns[i], b.columns[i]);
+    auto texts = [](const Analysis& r) {
+        return std::tie(r.kind, r.error, r.missing, r.needsComplex, r.needsSpace, r.isList, r.isComplex, r.slider, r.name,
+                        r.colors, r.updates, r.hasBins, r.isRandom, r.parameter, r.parameter2, r.isSurface, r.canExtend, r.hasDerivative);
+    };
+    auto numbers = [](const Analysis& r) {
+        std::vector<double> all{r.value, r.rSquared};
+        for (const auto* pairs : {&r.summary, &r.fitted})
+            for (const auto& [name, value] : *pairs) all.push_back(double(name.size())), all.push_back(value);
+        return all;
+    };
+    return same && texts(a) == texts(b) && sameNumbers(numbers(a), numbers(b)) && sameNumbers(a.values, b.values) &&
+           sameNumbers(a.imaginary, b.imaginary) && bool(a.curve) == bool(b.curve) && (!a.curve || *a.curve == *b.curve);
+}
+
+// Only looking at what changed has to give the same as looking at everything.
+static void testAnalyzer() {
+    unsigned seed = 11;
+    auto random = [&](std::size_t n) { return std::size_t((seed = seed * 1664525 + 1013904223) >> 8) % n; };
+    std::size_t kept = 0, total = 0;
+    Analyzer analyzer;
+    std::vector<std::uint64_t> versions;
+    auto check = [&](std::span<const Input> lines, Graph::Mode mode, const char* what) {
+        const bool complex = mode == Graph::Complex, space = mode == Graph::Space;
+        const auto all = analyze(lines, false, true, 0, complex, space);
+        const auto& changed = analyzer.analyze(lines, false, true, 0, complex, space);
+        CHECK(all.size() == changed.size(), "%s: %zu results", what, changed.size());
+        for (std::size_t i = 0; i < std::min(all.size(), changed.size()); ++i) {
+            CHECK(sameAnalysis(all[i], changed[i]), "%s: '%s' is still what it was before a change", what, lines[i].text.c_str());
+            kept += std::find(versions.begin(), versions.end(), changed[i].version) != versions.end();
+        }
+        total += changed.size();
+        versions.clear();
+        for (const Analysis& a : changed) versions.push_back(a.version);
+    };
+    std::vector<Input> others;
+    for (const char* s : {"t = 0.5", "theta = 1", "u = 2", "r = 2theta", "r = z", "random(3)", "a = random()", "f(x) = x^3", "c = 2", "a = 3", "b = c + 1",
+                          "[1...4] ~ k [2, 3, 5, 6] + j", "[1, 2, 5] ~ j [1...3]^2", "(t, a t)", "P = (1, 2)", "", "f(3)", "a = b", "x_1 = [1...5]"})
+        others.emplace_back().text = s;
+    Input& table = others.emplace_back();
+    table.columns = {{"x_1", {"1", "2", "a"}}, {"y_1", {"2", "c", "5"}}, {"x_1^2 + k", {}}};
+    for (const Graph& g : kGraphs) {
+        for (double phase : {0.2, 0.4, 0.6}) check(movedInputs(g, phase), g.mode, g.name);
+        auto lines = movedInputs(g, 0.6);
+        lines.emplace_back();
+        for (const char c : std::string(g.typed)) {
+            lines.back().text += c;
+            check(lines, g.mode, g.name);
+        }
+        CHECK(analyzer.analyze(lines, false, true, 0, g.mode == Graph::Complex, g.mode == Graph::Space).back().kind != Kind::Error,
+              "%s: %s", g.name, g.typed.c_str());
+        for (int i = 0; i < 40; ++i) {
+            const std::size_t at = random(lines.size());
+            const auto place = lines.begin() + std::ptrdiff_t(at);
+            switch (random(5)) {
+            case 0: if (lines.size() > 1) lines.erase(place); break;
+            case 1: lines.insert(place, others[random(others.size())]); break;
+            case 2: lines.insert(place, Input(lines[random(lines.size())])); break;
+            case 3: std::swap(lines[at], lines[random(lines.size())]); break;
+            case 4: lines[at].bounds[1] = random(2) ? "a" : "2"; break;
+            }
+            check(lines, g.mode, g.name);
+            const Input& also = others[random(others.size())];
+            if (also.columns.empty())
+                CHECK(sameAnalysis(analyzer.also(also.text), analyzeAlso(lines, also.text, false, 0, g.mode == Graph::Complex, g.mode == Graph::Space)),
+                      "'%s' as one more line", also.text.c_str());
+        }
+    }
+    CHECK(kept > total / 2, "only %zu of %zu results were kept", kept, total);
+}
+
+// Parts of a curve that were there already must not make a difference.
+static void testCurveParts() {
+    const Geometry away = plot(*one("polygon((50,50),(60,50),(55,60))").curve, View{0, 0, 0.01, 0.01, 1000, 800});
+    CHECK(away.triangles.empty() && away.segments.empty(), "a polygon out of view");
+
+    CurveParts parts;
+    std::size_t most = 0;
+    for (const Graph& g : kGraphs) {
+        if (g.ranges.empty()) continue;
+        for (const double phase : {0.1, 0.25, 0.5, 0.55, 2., 3.5, 4., 4.6}) {
+            for (const Analysis& a : analyzed(g, movedInputs(g, phase))) {
+                if (!a.curve || (a.curve->parametric.empty() && a.curve->space.curves.empty())) continue;
+                const View v = g.mode == Graph::Space ? SpaceView{}.view : View{0.3, 0.2, 0.01, 0.01, 1200, 800};
+                for (const double detail : {0.25, 1.}) {
+                    const Geometry known = plot(*a.curve, v, detail, &parts), all = plot(*a.curve, v, detail);
+                    CHECK(sameBits(known, all) && known.mesh.lines.size() == all.mesh.lines.size() &&
+                              std::equal(all.mesh.lines.begin(), all.mesh.lines.end(), known.mesh.lines.begin(),
+                                         [](const auto& p, const auto& q) { return !std::memcmp(&p, &q, sizeof p); }),
+                          "%s: a curve differs if parts of it were known", g.name);
+                    CHECK(!known.segments.empty() || !known.mesh.lines.empty(), "%s: an empty curve", g.name);
+                }
+                most = std::max(most, parts.bytes());
+            }
+        }
+    }
+    CHECK(most > 100000 && most <= std::size_t(16) << 20, "%zu bytes of curves", most);
+    parts.clear();
+    CHECK(parts.bytes() == 0, "parts are still there");
+    // Ranges far away, very short ones, and ends that are a jump or undefined
+    for (const auto& [text, from, to, x, y] : {std::tuple("(t-10^7,1)", "10^7", "10^7+2", 2., 1.), std::tuple("(cos(t),sin(t))", "0", "10^-6", std::cos(1e-6), std::sin(1e-6)),
+                                               std::tuple("(floor(t),t)", "-1.5", "2", 2., 2.), std::tuple("(t,sqrt(1-t^2))", "-1", "1", 1., 0.),
+                                               std::tuple("(t^2,t)", "-1.7", "-0.3", 0.09, -0.3)}) {
+        std::vector<Input> in(1);
+        in[0].text = text, in[0].bounds[0] = from, in[0].bounds[1] = to;
+        const Analysis a = analyze(in)[0];
+        const Geometry g = plot(*a.curve, View{0, 0, 0.01, 0.01, 1000, 800});
+        CHECK(!g.segments.empty() && std::fabs(g.worldX(g.segments.back().bx) - x) < 1e-3 && std::fabs(g.worldY(g.segments.back().by) - y) < 1e-3,
+              "%s doesn't end at (%g, %g)", text, x, y);
     }
 }
 
@@ -2927,7 +3250,9 @@ static void testRanges() {
             for (int k = 0; k < 40; ++k) {
                 // The corners as well
                 const double u = k < 4 ? k % 2 : random(), v = k < 4 ? k / 2 : random();
-                const double value = (*p)(x.low + u * (x.high - x.low), y.low + v * (y.high - y.low));
+                // Rounding can lead slightly past the end.
+                const double value = (*p)(std::min(x.low + u * (x.high - x.low), x.high),
+                                          std::min(y.low + v * (y.high - y.low), y.high));
                 inside &= value >= result.low && value <= result.high;
                 least = std::min(least, value), most = std::max(most, value);
             }
@@ -2951,8 +3276,9 @@ static void testRanges() {
 
     std::vector<std::shared_ptr<const Curve>> curves;
     for (const Graph& g : kGraphs)
-        for (const Analysis& a : analyze(moved(g, 2.1)))
-            if (a.curve) curves.push_back(a.curve);
+        if (g.mode != Graph::Space)
+            for (const Analysis& a : analyzed(g, movedInputs(g, 2.1)))
+                if (a.curve) curves.push_back(a.curve);
     for (const char* s : {"x^2+y^2=25", "sin(x y)>0.2", "tan(x y)=1", "floor(x)+floor(y)=2", "1/(x y)<1", "x^y=y^x", "x>2",
                           "round(x)=y", "sqrt(x)+sqrt(y)=2", "1<x^2+y^2<=9{x>0}", "{x<y: x^2, y<3: y, 2}<x y", "mod(x,2)<y"})
         curves.push_back(one(s).curve);
@@ -3034,28 +3360,47 @@ static void benchmark() {
         std::printf("  %-26s %7.2f ms  %zu triangles and lines, %.3f ms\n", s, best,
                     g.mesh.triangles.size() / 3 + g.mesh.lines.size(), hover);
     }
-    std::puts("Whole graphs while the first line changes, median and most:");
+    std::puts("Whole graphs, median and most. First while the first line changes, then for each character of a new line:");
     for (const Graph& graph : kGraphs) {
-        constexpr int kSteps = 60;
+        using Clock = std::chrono::steady_clock;
+        const View view = graph.mode == Graph::Space ? SpaceView{}.view : v;
+        Analyzer analyzer;
+        CurveParts parts;
+        std::vector<std::shared_ptr<const Curve>> shown;
         std::vector<double> understanding, plotting;
         std::size_t curves = 0;
-        for (int i = 0; i < kSteps; ++i) {
-            using Clock = std::chrono::steady_clock;
-            const auto lines = moved(graph, i / 9.);
+        // As in the app, which only plots curves that are different now.
+        auto measure = [&](const std::vector<Input>& lines, bool counts) {
             const auto start = Clock::now();
-            const auto analyses = analyze(lines);
+            const auto& analyses = analyzer.analyze(lines, false, true, 0, graph.mode == Graph::Complex, graph.mode == Graph::Space);
             const auto middle = Clock::now();
-            curves = 0;
-            for (const Analysis& a : analyses)
-                if (a.curve) plot(*a.curve, v), ++curves;
+            shown.resize(lines.size());
+            std::size_t changed = 0;
+            for (std::size_t i = 0; i < lines.size(); ++i) {
+                const auto& curve = analyses[i].curve;
+                if (curve && curve != shown[i] && !(shown[i] && *curve == *shown[i])) plot(*curve, view, 1, &parts), ++changed;
+                shown[i] = curve;
+            }
             const auto end = Clock::now();
+            if (!counts) return;
+            curves = std::max(curves, changed);
             understanding.push_back(std::chrono::duration<double, std::milli>(middle - start).count());
             plotting.push_back(std::chrono::duration<double, std::milli>(end - middle).count());
-        }
-        for (auto* times : {&understanding, &plotting}) std::sort(times->begin(), times->end());
-        std::printf("  %-50s list %5.2f %5.2f ms, %2zu curves one after the other %6.2f %6.2f ms\n",
-                    graph.name, understanding[kSteps / 2], understanding.back(), curves,
-                    plotting[kSteps / 2], plotting.back());
+        };
+        auto show = [&] {
+            for (auto* times : {&understanding, &plotting}) std::sort(times->begin(), times->end());
+            std::printf(" list %5.2f %5.2f ms, %2zu curves %6.2f %6.2f ms", understanding[understanding.size() / 2],
+                        understanding.back(), curves, plotting[plotting.size() / 2], plotting.back());
+            understanding.clear(), plotting.clear(), curves = 0;
+        };
+        std::printf("  %-50s", graph.name);
+        for (int i = -1; i < 60; ++i) measure(movedInputs(graph, i / 9.), i >= 0);
+        show();
+        auto lines = movedInputs(graph, 59 / 9.);
+        lines.emplace_back();
+        for (const char c : std::string(graph.typed)) lines.back().text += c, measure(lines, true);
+        if (!understanding.empty()) std::printf("  |"), show();
+        std::puts("");
     }
     std::puts("Going back to a plot:");
     for (const char* s : {"x^2", "sin(1000x)", "sin(x y)=cos(x)+y/3", "sin(x y)>0.2",
@@ -3199,6 +3544,7 @@ static void testWrittenDerivatives() {
                 same({"a=2", "b=3", std::string("f(x)=") + f, line}, {"a=1.5", "b=2.5"}, degrees);
     // In whole graphs too
     for (const Graph& graph : kGraphs) {
+        if (graph.mode != Graph::Plane) continue;
         const auto before = moved(graph, 0.2), after = moved(graph, 0.7);
         const auto analyses = analyze(before);
         for (std::size_t i = 0; i < before.size(); ++i) {
@@ -3304,6 +3650,31 @@ static void testSpace() {
     area("z=r{r<2}", 4 * pi * std::sqrt(2));
     area("z=0theta+1{0<theta<pi/2}", 25);
     area("f(x,y)=x+y", 75 * std::sqrt(3));
+
+    // Planes are single polygons, and in the same place as if they weren't known to be planes.
+    area("x+y+z=0", 75 * std::sqrt(3)); // a hexagon with sides of 5 sqrt(2)
+    area("x+y+z=10", 12.5 * std::sqrt(3)); // a triangle in a corner
+    area("z=5", 100), area("x=-5+0z", 100);
+    area("(1,2,2)*((x,y,z)-(0,0,1))=0", 1.5 * (100 - 2.25 - 12.25)); // without two of the corners
+    area("x+y+z<0", 300 + 75 * std::sqrt(3));
+    for (const char* s : {"z=2", "z=5", "z=5.1", "z=x/3+1", "y=2z-7", "x+2y+3z=4", "x-y=0z", "x+y+z=20", "100x+z=0.3y", "2x+3y=1+0z", "0z=1"}) {
+        const Analysis a = spaceOne({s});
+        if (!a.curve) continue;
+        CHECK(a.curve->space.surfaces[0].flat, "%s isn't known to be a plane", s);
+        Curve general = *a.curve;
+        general.space.surfaces[0].flat = false;
+        for (const View& v : {SpaceView{}.view, View{0.7, 0.3, 0.01, 0.02, 1, 1, false, false, true, 1.1, 0.003}}) {
+            const Geometry plane = plot(*a.curve, v), same = plot(general, v);
+            const Measured m = measured(plane), n = measured(same);
+            CHECK(plane.mesh.triangles.size() <= 12 && std::fabs(m.area - n.area) <= 2e-3 * n.area + 1e-6, "%s has an area of %g, not %g", s, m.area, n.area);
+            for (std::size_t i = 0; i < 3 && n.area > 0; ++i)
+                CHECK(std::fabs(m.low[i] - n.low[i]) < 0.02 && std::fabs(m.high[i] - n.high[i]) < 0.02, "%s goes from %g to %g, not %g to %g", s,
+                      m.low[i], m.high[i], n.low[i], n.high[i]);
+        }
+    }
+    for (const char* s : {"z=x^2", "x y=z", "|x|+y+z=1", "x+y+z=1{x>0}", "z=x{x>0}"})
+        CHECK(!spaceOne({s}).curve->space.surfaces[0].flat, "%s isn't a plane", s);
+    CHECK(!spaceOne({"x+y+z=1{1>2}"}).curve || spacePlot({"x+y+z=1{1>2}"}).mesh.triangles.empty(), "a condition that never holds");
 
     auto length = [](const char* s, double expected) {
         const double found = measured(spacePlot({s})).length;
@@ -3458,7 +3829,47 @@ static void testSpace() {
     CHECK(h.undo().space == SpaceView{} && sameView(h.redo().space, state.space), "undoing it");
 }
 
+// What's in memory for this program, in MB, or 0 where that isn't known. Sanitizers keep what's freed.
+static double residentMemory() {
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    if (std::FILE* f = std::fopen("/proc/self/statm", "r")) {
+        long total = 0, resident = 0;
+        const int found = std::fscanf(f, "%ld %ld", &total, &resident);
+        std::fclose(f);
+        if (found == 2) return double(resident) * double(sysconf(_SC_PAGESIZE)) / (1 << 20);
+    }
+#endif
+    return 0;
+}
+
+// After large plots on all threads, their memory goes back to the system, not only to the program.
+static void testGivingBack() {
+    Plotter plotter([] {});
+    auto fill = [&] {
+        for (int i = 0; i < 40; ++i)
+            plotter.request(i, spaceOne({"sin(" + std::to_string(i % 20 + 1) + "x/4)+sin(3y)+sin(3z)=0"}).curve, SpaceView{}.view);
+        for (int i = 0; i < 4000 && !plotter.idle(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    };
+    auto cleared = [&](double goal) {
+        plotter.clear();
+        double now = residentMemory();
+        for (int i = 0; i < 300 && now > goal; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            now = residentMemory();
+        }
+        return now;
+    };
+    constexpr double kMore = 45; // threads, and what each may keep
+    const double before = residentMemory();
+    for (int round = 0; round < 2; ++round) {
+        fill();
+        const double most = residentMemory(), after = cleared(before + kMore);
+        CHECK(after <= before + kMore, "%.0f MB at first, %.0f with plots, and still %.0f without", before, most, after);
+    }
+}
+
 static void testEverything() {
+    testGivingBack(); // first, as the others leave memory behind that would hide a mistake
     testExpressions();
     testPoints();
     testLists();
@@ -3486,6 +3897,8 @@ static void testEverything() {
     testParallel();
     testDrafts();
     testGraphs();
+    testAnalyzer();
+    testCurveParts();
     testWrittenDerivatives();
     testRanges();
     testPlotCache();

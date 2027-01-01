@@ -21,6 +21,7 @@ public:
         float width;                // in view pixels
         LineStyle style;
         float fillOpacity;
+        bool operator==(const Item&) const = default;
     };
 
     bool init(); // after Gl::load

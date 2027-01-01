@@ -8,7 +8,7 @@
 namespace desmic {
 
 // Everything that a curve has in the cube of a 3D view. Called by `plot`.
-Geometry plotSpace(const Curve& curve, const View& view, double detail);
+Geometry plotSpace(const Curve& curve, const View& view, double detail, CurveParts* parts = nullptr);
 
 // Fills in the extents.
 void measureExtents(Mesh& mesh);

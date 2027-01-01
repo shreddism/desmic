@@ -1,5 +1,6 @@
 #include "packed.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 
@@ -265,10 +266,24 @@ void readParameters(Reader& in, std::vector<std::pair<double, double>>& paramete
     }
 }
 
-// Triangles mostly use vertices close to those of the one before.
+// Triangles mostly use vertices close to those of the one before. In a grid, the two of each cell use
+// the next vertices after those of the cell before, which only takes the number of ids that this goes
+// on for. There, the first byte is one that isn't possible otherwise.
+constexpr std::size_t kCell = 6, kLeastRun = 8;
+constexpr unsigned kRun = 0xff;
+
 void writeIds(Writer& out, const std::vector<std::uint32_t>& ids) {
     std::uint32_t last = 0;
-    for (std::size_t i = 0; i < ids.size(); i += 2) {
+    for (std::size_t i = 0; i < ids.size();) {
+        std::size_t end = i;
+        while (i >= kCell && end < ids.size() && ids[end] == ids[end - kCell] + 1) ++end;
+        if (end - i >= kLeastRun) {
+            out.byte(kRun);
+            out.number(std::uint64_t(end - i), 8);
+            last = ids[end - 1];
+            i = end;
+            continue;
+        }
         const std::uint32_t a = folded(ids[i] - last);
         last = ids[i];
         const std::uint32_t b = i + 1 < ids.size() ? folded(ids[i + 1] - last) : 0;
@@ -276,16 +291,30 @@ void writeIds(Writer& out, const std::vector<std::uint32_t>& ids) {
         out.byte(length(a) << 4 | length(b));
         out.number(a, length(a));
         out.number(b, length(b));
+        i += 2;
     }
 }
 
 void readIds(Reader& in, std::vector<std::uint32_t>& ids) {
     std::uint32_t last = 0;
-    for (std::size_t i = 0; i < ids.size(); i += 2) {
+    for (std::size_t i = 0; i < ids.size();) {
         const unsigned head = in.byte();
+        if (head == kRun) {
+            const std::size_t end = i + std::size_t(in.number<std::uint64_t>(8));
+            // From the same cell each time, as waiting for the one before is several times slower
+            std::uint32_t before[kCell];
+            std::copy_n(&ids[i - kCell], kCell, before);
+            std::uint32_t cell = 1;
+            for (; i + kCell <= end; i += kCell, ++cell)
+                for (std::size_t k = 0; k < kCell; ++k) ids[i + k] = before[k] + cell;
+            for (std::size_t k = 0; i < end; ++i, ++k) ids[i] = before[k] + cell;
+            last = ids[end - 1];
+            continue;
+        }
         ids[i] = last += unfolded(in.number<std::uint32_t>(head >> 4));
         last += unfolded(in.number<std::uint32_t>(head & 15));
         if (i + 1 < ids.size()) ids[i + 1] = last;
+        i += 2;
     }
 }
 

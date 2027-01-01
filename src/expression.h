@@ -55,6 +55,7 @@ struct Surface {
     std::optional<Program> domain{}; // Implicit only: drawn where this is >= 0
     double from[2]{}, to[2]{};       // Parametric, if it's not as far as the view goes:
     bool endless = false;            // v is z
+    bool flat = false;               // Height or Implicit without a domain: known to be a plane
     bool operator==(const Surface&) const = default;
 };
 
@@ -155,6 +156,7 @@ struct Analysis {
     double rSquared = 0;
     std::vector<std::vector<double>> columns; // the values in a table
     bool hasDerivative = false; // that writeDerivatives can replace
+    std::uint64_t version = 0;  // from an Analyzer: another one for each result
 };
 
 struct Column {
@@ -189,6 +191,26 @@ std::vector<Analysis> analyze(std::span<const Input> lines, bool degrees = false
 Analysis analyzeAlso(std::span<const Input> lines, const std::string& text, bool degrees = false,
                      std::uint64_t seed = 0, bool complex = false, bool space = false);
 std::vector<Analysis> analyze(const std::vector<std::string>& lines);
+
+// The same for a list that changes a little at a time. Only what's new, and what depends on that, is
+// calculated: each line depends on the names in it, and on those in their definitions.
+class Analyzer {
+public:
+    Analyzer();
+    ~Analyzer();
+    Analyzer(const Analyzer&) = delete;
+    // Results that are the same as before keep their `version`.
+    const std::vector<Analysis>& analyze(std::span<const Input> lines, bool degrees = false,
+                                         bool simplify = true, std::uint64_t seed = 0, bool complex = false,
+                                         bool space = false);
+    // Of one more line, after those that were analyzed last.
+    Analysis also(const std::string& text) const;
+
+private:
+    friend std::vector<Analysis> analyze(std::span<const Input>, bool, bool, std::uint64_t, bool, bool);
+    struct Memory;
+    std::unique_ptr<Memory> memory_;
+};
 
 // A copy of a line in which formulas take the place of derivatives: 2x instead of f'(x). Other
 // definitions keep their names. If the line itself is one, the copy gets a name of its own.

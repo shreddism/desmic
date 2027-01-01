@@ -19,6 +19,10 @@ bool isInside(const Position& p) {
     return std::all_of(p.begin(), p.end(), [](double v) { return std::fabs(v) <= kReach; });
 }
 
+// Of the axis with that index
+double& centerOf(View& v, int axis) { return axis == 0 ? v.cx : axis == 1 ? v.cy : v.cz; }
+double& unitsOf(View& v, int axis) { return axis == 0 ? v.unitsX : axis == 1 ? v.unitsY : v.unitsZ; }
+
 std::array<float, 4> withOpacity(const Color& c, float opacity) { return {c[0], c[1], c[2], opacity}; }
 
 } // namespace
@@ -38,13 +42,21 @@ void App::zoomSpace(double factor) {
     v.unitsZ = clampUnits(v.unitsZ * factor, v.cz);
 }
 
-// Only one axis, which keeps its value at that place on the screen.
+// Only one axis, which keeps its value at that place on the screen. Close to 0, zooming in keeps 0 in
+// place instead, like App::scroll.
 void App::zoomSpaceAxis(double factor, Axis axis, ImVec2 about) {
     const auto edge = numberedEdge(int(axis) - 1);
-    const double place = edge ? (std::clamp(edge->along(about), 0.0, 1.0) - 0.5) * 2 * kHalf : 0;
-    View& v = space_.view;
-    double& center = axis == Axis::X ? v.cx : axis == Axis::Y ? v.cy : v.cz;
-    double& units = axis == Axis::X ? v.unitsX : axis == Axis::Y ? v.unitsY : v.unitsZ;
+    double place = edge ? (std::clamp(edge->along(about), 0.0, 1.0) - 0.5) * 2 * kHalf : 0;
+    double &center = centerOf(space_.view, int(axis) - 1), &units = unitsOf(space_.view, int(axis) - 1);
+    if (const double zero = -center / units; edge && factor < 1 && std::fabs(zero) < 2 * kHalf) {
+        Position at = edge->middle;
+        at[std::size_t(axis) - 1] = zero;
+        const auto shown = projection_.toScreen(at);
+        const double dx = edge->high.x - edge->low.x, dy = edge->high.y - edge->low.y, length = std::hypot(dx, dy);
+        const double distance = std::fabs((about.x - shown.x) * dx + (about.y - shown.y) * dy) / length;
+        // Less if it's short because it points toward the viewer
+        if (distance < std::min(50.0, length / 8)) place = zero;
+    }
     const double next = clampUnits(units * factor, center);
     center = std::clamp(center + place * (units - next), -1e280, 1e280);
     units = next;
@@ -81,10 +93,52 @@ double App::NumberedEdge::along(ImVec2 p) const {
 void App::panSpaceAxis(Axis axis, ImVec2 from, ImVec2 to) {
     const auto edge = numberedEdge(int(axis) - 1);
     if (!edge) return;
-    View& v = space_.view;
-    double& center = axis == Axis::X ? v.cx : axis == Axis::Y ? v.cy : v.cz;
-    const double units = axis == Axis::X ? v.unitsX : axis == Axis::Y ? v.unitsY : v.unitsZ;
+    double& center = centerOf(space_.view, int(axis) - 1);
+    const double units = unitsOf(space_.view, int(axis) - 1);
     center = std::clamp(center - (edge->along(to) - edge->along(from)) * 2 * kHalf * units, -1e280, 1e280);
+}
+
+// Like App::stretch: 0 stays in place, and the value that was under the mouse follows it.
+void App::stretchSpaceAxis(Axis axis) {
+    const auto edge = numberedEdge(int(axis) - 1);
+    if (!edge) return;
+    const ImGuiIO& io = ImGui::GetIO();
+    double &center = centerOf(space_.view, int(axis) - 1), &units = unitsOf(space_.view, int(axis) - 1);
+    auto place = [&](ImVec2 p) { return (edge->along(p) - 0.5) * 2 * kHalf; };
+    const double pixel = 2 * kHalf / std::hypot(edge->high.x - edge->low.x, edge->high.y - edge->low.y);
+    const double factor = pullFrom(-center / units, place(dragStart_),
+                                   place({io.MousePos.x - io.MouseDelta.x, io.MousePos.y - io.MouseDelta.y}),
+                                   place(io.MousePos)).factor(pixel);
+    const double next = clampUnits(units * factor, center);
+    center *= next / units;
+    units = next;
+}
+
+// All axes by the same factor, for moving away from the origin on the screen or toward it. As in 2D, only
+// the part along the diagonal makes a difference.
+void App::stretchSpace() {
+    const ImGuiIO& io = ImGui::GetIO();
+    const Position origin = toPixels(space_.view, {0, 0, 0});
+    double x = graphPos_.x + view_.width / 2, y = graphPos_.y + view_.height / 2;
+    if (isInside(origin)) {
+        const auto shown = projection_.toScreen(origin);
+        x = shown.x, y = shown.y;
+    } else { // without perspective, as it may be behind the viewer
+        for (std::size_t i = 0; i < 3; ++i) {
+            x += origin[i] * projection_.right()[i] * projection_.scale();
+            y -= origin[i] * projection_.up()[i] * projection_.scale();
+        }
+    }
+    const double factor = (pullFrom(x, dragStart_.x, io.MousePos.x - io.MouseDelta.x, io.MousePos.x) +
+                           pullFrom(y, dragStart_.y, io.MousePos.y - io.MouseDelta.y, io.MousePos.y)).factor();
+    for (int axis = 0; axis < 3; ++axis) {
+        double &center = centerOf(space_.view, axis), &units = unitsOf(space_.view, axis);
+        const double next = clampUnits(units * factor, center);
+        center *= next / units;
+        units = next;
+    }
+    const bool falls = (io.MousePos.x > x) == (io.MousePos.y > y);
+    ImGui::SetMouseCursor(falls ? ImGuiMouseCursor_ResizeNWSE : ImGuiMouseCursor_ResizeNESW);
 }
 
 void App::equalizeSpace() {
@@ -99,52 +153,52 @@ void App::handleSpaceMouse(bool hovered) {
     const ImGuiIO& io = ImGui::GetIO();
     const bool started = ImGui::IsItemActivated();
     const bool looks = started || (hovered && drag_ == Drag::None);
-    // Scrolling moves the other axes, and points. What it began with stays, even if one of those is
-    // closer to the mouse by now.
+    // Scrolling moves the other axes. What it began with stays, even if one of those is closer to the
+    // mouse by now.
     if (!hovered || !io.KeyShift || io.KeyCtrl ||
         std::hypot(io.MousePos.x - scrollAt_.x, io.MousePos.y - scrollAt_.y) > 25)
         scrollStays_ = false;
-    const bool stays = scrollStays_ && scrollAxis_ != Axis::None;
-    const auto point = looks && !stays ? pointNear(io.MousePos, true) : std::nullopt;
-    // With Shift, the edge that the mouse is close to
-    const Axis axis = scrollStays_                                      ? scrollAxis_
-                      : looks && io.KeyShift && !io.KeyCtrl && !point ? spaceAxisNear(io.MousePos)
-                                                                      : Axis::None;
+    // With Ctrl, which moves, or Shift, which zooms, the edge that the mouse is close to
+    const bool modified = io.KeyCtrl || io.KeyShift;
+    const Axis axis = scrollStays_        ? scrollAxis_
+                      : looks && modified ? spaceAxisNear(io.MousePos, io.MousePos, 25)
+                                          : Axis::None;
     if (started && drag_ != Drag::Fingers) {
         dragStart_ = io.MousePos;
-        drag_ = axis != Axis::None ? Drag::AlongAxis : io.KeyShift ? Drag::Pan : Drag::Rotate;
+        if (io.KeyCtrl) drag_ = axis != Axis::None ? Drag::AlongAxis : Drag::Pan;
+        else if (io.KeyShift) drag_ = axis != Axis::None ? Drag::StretchAxis : Drag::Stretch;
+        else drag_ = Drag::Rotate;
         dragAxis_ = axis;
-        if (const auto& p = point) {
-            drag_ = Drag::Point;
-            dragPoint_ = *p;
-            const ImVec2 at = onScreen(rows_[p->row].analysis.points[p->point]);
-            dragOffset_ = {at.x - io.MousePos.x, at.y - io.MousePos.y};
-        }
     }
     if (drag_ == Drag::Fingers ? fingers_.empty() : !ImGui::IsItemActive()) drag_ = Drag::None;
-    if (ImGui::IsItemActive()) clicking_ = started ? !io.KeyShift : clicking_ && fingers_.size() < 2;
-    if (ImGui::IsItemActive() && fingers_.size() >= 2 && drag_ != Drag::Fingers) drag_ = Drag::Fingers;
-    else if (drag_ == Drag::Fingers) pinchSpace();
+    if (ImGui::IsItemActive()) clicking_ = started ? !modified : clicking_ && fingers_.size() < 2;
+    if (ImGui::IsItemActive() && fingers_.size() >= 2 && drag_ != Drag::Fingers) {
+        drag_ = Drag::Fingers;
+        fingerAxis_ = spaceAxisNear(fingers_[0].at, fingers_[1].at, 40);
+    } else if (drag_ == Drag::Fingers) {
+        if (fingerAxis_ == Axis::None) pinchSpace();
+        else pinchSpaceAxis(fingerAxis_);
+    }
     for (Finger& f : fingers_) f.before = f.at;
     if (ImGui::IsItemDeactivated() && isClick()) {
         history_.amendView(space_);
         clickGraph(io.MouseClickedPos[0]);
     }
-    const float growth = std::min(io.DeltaTime, 0.02f) / 0.08f;
-    dragGrowth_ = std::clamp(dragGrowth_ + (drag_ == Drag::Point ? growth : -growth), 0.f, 1.f);
+    dragGrowth_ = 0; // from 2D
 
     const bool moved = !started && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0);
     if (moved && drag_ == Drag::Rotate) space_.rotate(io.MouseDelta.x, io.MouseDelta.y);
     if (moved && drag_ == Drag::Pan) panSpace(io.MouseDelta.x, io.MouseDelta.y);
     if (moved && drag_ == Drag::AlongAxis)
         panSpaceAxis(dragAxis_, {io.MousePos.x - io.MouseDelta.x, io.MousePos.y - io.MouseDelta.y}, io.MousePos);
-    if (moved && drag_ == Drag::Point)
-        dragSpacePoint({io.MousePos.x + dragOffset_.x, io.MousePos.y + dragOffset_.y}, io.KeyShift);
+    if (moved && drag_ == Drag::StretchAxis) stretchSpaceAxis(dragAxis_);
+    if (!started && drag_ == Drag::Stretch) stretchSpace(); // and the cursor, also when it's still
 
+    const bool onAxis = drag_ == Drag::AlongAxis || drag_ == Drag::StretchAxis;
     // Some systems turn Shift+scroll into horizontal scrolling.
     const float wheel = io.MouseWheel != 0 || !io.KeyShift ? io.MouseWheel : io.MouseWheelH;
     if (hovered && !io.KeyCtrl && wheel != 0) {
-        scrollAxis_ = drag_ == Drag::AlongAxis ? dragAxis_ : axis;
+        scrollAxis_ = onAxis ? dragAxis_ : axis;
         scrollAt_ = io.MousePos;
         scrollStays_ = io.KeyShift;
         scrollSpace(wheel);
@@ -152,16 +206,18 @@ void App::handleSpaceMouse(bool hovered) {
         scrolledView_ = space_.view;
     }
     // Shift also types capitals, so be sure it's meant.
-    highlight_ = drag_ == Drag::AlongAxis ? dragAxis_ : drag_ == Drag::None && usingMouse_ ? axis : Axis::None;
-    if (const auto edge = drag_ == Drag::AlongAxis ? numberedEdge(int(dragAxis_) - 1) : std::nullopt) {
+    highlight_ = onAxis                               ? dragAxis_
+                 : drag_ == Drag::Fingers             ? fingerAxis_
+                 : drag_ == Drag::None && usingMouse_ ? axis
+                                                      : Axis::None;
+    if (const auto edge = onAxis ? numberedEdge(int(dragAxis_) - 1) : std::nullopt) {
         const float x = std::fabs(edge->high.x - edge->low.x), y = std::fabs(edge->high.y - edge->low.y);
         const bool falls = (edge->high.x > edge->low.x) == (edge->high.y > edge->low.y); // to the right
         ImGui::SetMouseCursor(x > 2.4f * y ? ImGuiMouseCursor_ResizeEW
                               : y > 2.4f * x ? ImGuiMouseCursor_ResizeNS
                               : falls        ? ImGuiMouseCursor_ResizeNWSE
                                              : ImGuiMouseCursor_ResizeNESW);
-    } else if (drag_ == Drag::Point || (hovered && drag_ == Drag::None && highlight_ == Axis::None &&
-                                        (point || clickableAt(io.MousePos) >= 0))) {
+    } else if (hovered && drag_ == Drag::None && highlight_ == Axis::None && clickableAt(io.MousePos) >= 0) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
 }
@@ -183,35 +239,24 @@ void App::pinchSpace() {
     zoomSpace(std::max(spreadBefore, 10.f) / std::max(spreadNow, 10.f));
 }
 
-// Its height stays the same, unless that's all that can change, or `upward`.
-void App::dragSpacePoint(ImVec2 to, bool upward) {
-    if (dragPoint_.row >= int(rows_.size()) || dragPoint_.point >= rows_[dragPoint_.row].analysis.points.size()) return;
-    const Point& point = rows_[dragPoint_.row].analysis.points[dragPoint_.point];
-    const bool movesUp = point.isSpatial && isMovable(point.z);
-    Position p = inCube(point);
-    if (movesUp && (upward || !(isMovable(point.x) || isMovable(point.y)))) {
-        // With perspective, a pixel isn't the same everywhere, so this gets closer step by step.
-        for (int i = 0; i < 4; ++i) {
-            const auto at = projection_.toScreen(p), above = projection_.toScreen({p[0], p[1], p[2] + 1});
-            const double dx = above.x - at.x, dy = above.y - at.y, square = dx * dx + dy * dy;
-            if (square < 1e-4) return; // seen from above
-            p[2] = std::clamp(p[2] + ((to.x - at.x) * dx + (to.y - at.y) * dy) / square, -kHalf, kHalf);
-        }
-        return movePoint(dragPoint_, {NAN, NAN, desmic::toWorld(space_.view, p)[2]});
+// With both on an edge with numbers, only that axis. The same values stay under the fingers.
+void App::pinchSpaceAxis(Axis axis) {
+    const auto edge = numberedEdge(int(axis) - 1);
+    if (!edge) return;
+    const double n = double(fingers_.size());
+    double before = 0, now = 0, spreadBefore = 0, spreadNow = 0;
+    for (const Finger& f : fingers_) before += edge->along(f.before) / n, now += edge->along(f.at) / n;
+    for (const Finger& f : fingers_) {
+        spreadBefore += std::fabs(edge->along(f.before) - before) / n;
+        spreadNow += std::fabs(edge->along(f.at) - now) / n;
     }
-    const Projection::Ray ray = projection_.ray(to.x, to.y);
-    // Seen from the side, a plane at its height is only a line. Then it's the one facing the viewer.
-    Position normal{0, 0, 1};
-    if (std::fabs(ray.direction[2]) < 0.08) normal = projection_.toViewer();
-    double distance = 0, along = 0;
-    for (std::size_t i = 0; i < 3; ++i) {
-        distance += (p[i] - ray.origin[i]) * normal[i];
-        along += ray.direction[i] * normal[i];
-    }
-    for (std::size_t i = 0; i < 2; ++i)
-        p[i] = std::clamp(ray.origin[i] + ray.direction[i] * distance / along, -kHalf, kHalf);
-    const Position world = desmic::toWorld(space_.view, p);
-    movePoint(dragPoint_, {world[0], world[1], NAN});
+    // Limited, because it can get close to zero when they pass each other.
+    const double least = 10 / std::hypot(edge->high.x - edge->low.x, edge->high.y - edge->low.y);
+    double &center = centerOf(space_.view, int(axis) - 1), &units = unitsOf(space_.view, int(axis) - 1);
+    const double next = clampUnits(units * std::max(spreadBefore, least) / std::max(spreadNow, least), center);
+    center += ((before - 0.5) * units - (now - 0.5) * next) * 2 * kHalf;
+    center = std::clamp(center, -1e280, 1e280);
+    units = next;
 }
 
 // ---------------------------------------------------------------- places
@@ -270,9 +315,7 @@ void App::drawSpace(ImDrawList* dl, bool hovered) {
     dl->AddRectFilled(graphPos_, corner, blend(0));
     const ImVec2 mouse = ImGui::GetIO().MousePos;
     const bool looks = hovered && drag_ == Drag::None;
-    const auto near = drag_ == Drag::Point ? std::optional(dragPoint_)
-                      : looks              ? pointNear(mouse, false)
-                                           : std::nullopt;
+    const auto near = looks ? pointNear(mouse, false) : std::nullopt;
     const auto place = looks && !near && highlight_ == Axis::None ? spaceCurveNear(mouse) : std::nullopt;
     marks_.clear();
     addSpaceGrid();
@@ -341,25 +384,43 @@ const GraphSettings::Axis& App::spaceAxis(int axis) const {
     return axis == 0 ? settings_.x : axis == 1 ? settings_.y : settings_.z;
 }
 
+// What's closest to 0 in the cube. So the axes and the grid stay at its sides if 0 is out of view.
+static Position originInCube(const View& view) {
+    Position at = toPixels(view, {0, 0, 0});
+    for (double& v : at) v = std::clamp(v, -kHalf, kHalf);
+    return at;
+}
+
+Position App::axisLine(int axis) const {
+    Position at = originInCube(space_.view);
+    at[std::size_t(axis)] = 0;
+    return at;
+}
+
 void App::addSpaceGrid() {
     auto line = [&](const Position& a, const Position& b, const Color& color, float radius) {
         marks_.push_back({float(a[0]), float(a[1]), float(a[2]), float(b[0]), float(b[1]), float(b[2]),
                           withOpacity(color, 1), radius, SceneRenderer::Mark::Line, kReach});
     };
-    const Position origin = toPixels(space_.view, {0, 0, 0});
-    if (settings_.showGrid && std::fabs(origin[2]) <= kHalf) {
+    const Position origin = originInCube(space_.view);
+    if (settings_.showGrid) {
+        const double height = origin[2];
+        // Some lines are drawn below, as axes or as edges of the box.
+        auto isDrawnBelow = [&](double at, double zero, bool axisShown) {
+            return (axisShown && std::fabs(at - zero) < 0.01) ||
+                   (std::fabs(height) == kHalf && settings_.showBox && std::fabs(at) > kHalf - 0.01);
+        };
         const Color &strong = preferences_.theme.grid, back = blendColor(0);
         Color faint;
         for (std::size_t i = 0; i < 3; ++i) faint[i] = back[i] + 0.45f * (strong[i] - back[i]);
         for (const bool major : {false, true}) {
             if (!major && !settings_.showMinorGrid) continue;
-            // Those that are axes are drawn below.
             for (const Tick& t : spaceTicks(0))
-                if (t.major == major && !(settings_.y.show && std::fabs(t.at - origin[0]) < 0.01))
-                    line({t.at, -kHalf, origin[2]}, {t.at, kHalf, origin[2]}, major ? strong : faint, 0.6f);
+                if (t.major == major && !isDrawnBelow(t.at, origin[0], settings_.y.show))
+                    line({t.at, -kHalf, height}, {t.at, kHalf, height}, major ? strong : faint, 0.6f);
             for (const Tick& t : spaceTicks(1))
-                if (t.major == major && !(settings_.x.show && std::fabs(t.at - origin[1]) < 0.01))
-                    line({-kHalf, t.at, origin[2]}, {kHalf, t.at, origin[2]}, major ? strong : faint, 0.6f);
+                if (t.major == major && !isDrawnBelow(t.at, origin[1], settings_.x.show))
+                    line({-kHalf, t.at, height}, {kHalf, t.at, height}, major ? strong : faint, 0.6f);
         }
     }
     for (int axis = 0; axis < 3; ++axis) {
@@ -372,8 +433,8 @@ void App::addSpaceGrid() {
                 from[c] = to[c] = j * kHalf;
                 line(from, to, blendColor(0.3f), 0.6f);
             }
-        if (!spaceAxis(axis).show || std::fabs(origin[b]) > kHalf || std::fabs(origin[c]) > kHalf) continue;
-        Position from = origin, to = origin;
+        if (!spaceAxis(axis).show) continue;
+        Position from = axisLine(axis), to = from;
         from[a] = -kHalf, to[a] = kHalf;
         line(from, to, blendColor(0.95f), 1);
     }
@@ -402,9 +463,8 @@ void App::addSpacePoints(const std::optional<PointRef>& marked) {
                     marks_.push_back({x, y, z, float(q[0]), float(q[1]), float(q[2]),
                                       withOpacity(baseColor(s), s.opacity), s.lineWidth / 2, Mark::Line, kReach});
             }
-            const bool dragged = dragPoint_.row == i && dragPoint_.point == k;
             const bool highlighted = marked && marked->row == i && marked->point == k;
-            const float radius = s.pointSize / 2 + 3 * std::max(dragged ? dragGrowth_ : 0, highlighted ? 0.5f : 0);
+            const float radius = s.pointSize / 2 + (highlighted ? 1.5f : 0);
             const float kind = s.point == PointStyle::Filled ? Mark::Ball
                                : s.point == PointStyle::Open ? Mark::Ring
                                                              : Mark::Cross;
@@ -413,8 +473,9 @@ void App::addSpacePoints(const std::optional<PointRef>& marked) {
     }
 }
 
-// These edges are on the outline of the cube, so nothing is in front of them. There's none if it would
-// be too short for numbers, or if the axis isn't shown.
+// Where the numbers of an axis are, and where the mouse can change only that one: on the axis itself, or
+// on an edge in the outline of the cube, so that nothing is in front of it. There's none if it would be
+// too short for numbers, or if the axis isn't shown.
 std::optional<App::NumberedEdge> App::numberedEdge(int axis) const {
     if (!spaceAxis(axis).show) return std::nullopt;
     const double viewer = projection_.distance();
@@ -434,13 +495,10 @@ std::optional<App::NumberedEdge> App::numberedEdge(int axis) const {
         if (!edge || score > best) edge = at, best = score;
     }
     bool isAxis = false;
-    if (!settings_.showBox) {
-        Position origin = toPixels(space_.view, {0, 0, 0});
-        origin[a] = 0;
-        if (std::fabs(origin[b]) <= kHalf && std::fabs(origin[c]) <= kHalf) {
-            isAxis = !edge || origin != *edge;
-            edge = origin;
-        }
+    if (!settings_.showBox || !preferences_.numbersOnBox) {
+        const Position line = axisLine(axis);
+        isAxis = !edge || line != *edge;
+        edge = line;
     }
     if (!edge) return std::nullopt;
 
@@ -459,20 +517,23 @@ std::optional<App::NumberedEdge> App::numberedEdge(int axis) const {
                         distance(q.depth), {float(nx), float(ny)}, isAxis};
 }
 
-// The axis whose edge is the closest, if it or its numbers are close enough.
-App::Axis App::spaceAxisNear(ImVec2 p) const {
+// The axis whose edge is the closest to both positions, if it or its numbers are close enough.
+App::Axis App::spaceAxisNear(ImVec2 a, ImVec2 b, float reach) const {
     Axis closest = Axis::None;
-    float best = 25;
+    float best = reach;
     for (int axis = 0; axis < 3; ++axis) {
         const auto edge = numberedEdge(axis);
         if (!edge) continue;
-        const ImVec2 at{p.x - edge->low.x, p.y - edge->low.y};
         const ImVec2 along{edge->high.x - edge->low.x, edge->high.y - edge->low.y};
         const float length = std::hypot(along.x, along.y);
-        const float place = (at.x * along.x + at.y * along.y) / length;
-        const float beyond = std::max({-place, place - length, 0.f});
-        const float out = at.x * edge->out.x + at.y * edge->out.y;
-        const float distance = std::hypot(beyond, out > 0 ? out / 2 : out); // the numbers take some space
+        float distance = 0;
+        for (const ImVec2 p : {a, b}) {
+            const ImVec2 at{p.x - edge->low.x, p.y - edge->low.y};
+            const float place = (at.x * along.x + at.y * along.y) / length;
+            const float beyond = std::max({-place, place - length, 0.f});
+            const float out = at.x * edge->out.x + at.y * edge->out.y;
+            distance = std::max(distance, std::hypot(beyond, out > 0 ? out / 2 : out)); // numbers take space
+        }
         if (distance < best) best = distance, closest = Axis(axis + 1);
     }
     return closest;
@@ -480,30 +541,37 @@ App::Axis App::spaceAxisNear(ImVec2 p) const {
 
 // Numbers are next to the edges of the cube. Without those, they're next to the axes.
 void App::drawSpaceNumbers(ImDrawList* dl) const {
-    const auto middle = projection_.toScreen({0, 0, 0});
     const float height = ImGui::GetFontSize();
     const ImU32 dark = blend(0.95f), blue = ImGui::GetColorU32(ImGuiCol_CheckMark);
+    const Position crossing = originInCube(space_.view);
     for (int axis = 0; axis < 3; ++axis) {
-        const std::size_t a = std::size_t(axis), b = (a + 1) % 3, c = (a + 2) % 3;
+        const std::size_t a = std::size_t(axis);
         if (!spaceAxis(axis).show) continue;
         const std::string& typed = spaceAxis(axis).label;
         const std::string name = !typed.empty() ? typed : axis == 0 ? "x" : axis == 1 ? "y" : "z";
-        Position end = toPixels(space_.view, {0, 0, 0});
-        if (std::fabs(end[b]) <= kHalf && std::fabs(end[c]) <= kHalf) {
-            end[a] = kHalf + 26;
-            const auto at = projection_.toScreen(end);
-            const ImVec2 size = ImGui::CalcTextSize(name.c_str());
-            // Not when looking along it
-            if (std::hypot(at.x - middle.x, at.y - middle.y) > 40)
-                outlinedText(dl, {float(at.x) - size.x / 2, float(at.y) - size.y / 2}, dark, blend(0), name);
+        Position end = axisLine(axis);
+        // Past the numbers of another axis, if they're there
+        bool atNumbers = false;
+        for (const std::size_t other : {(a + 1) % 3, (a + 2) % 3}) {
+            const auto numbers = settings_.showNumbers ? numberedEdge(int(other)) : std::nullopt;
+            const std::size_t third = 3 - a - other;
+            atNumbers |= numbers && numbers->middle[a] == kHalf && numbers->middle[third] == end[third];
         }
+        end[a] = kHalf + (atNumbers ? 64 : 26);
+        const auto at = projection_.toScreen(end);
+        const ImVec2 size = ImGui::CalcTextSize(name.c_str());
+        // Not when looking along it
+        end[a] = -kHalf;
+        const auto start = projection_.toScreen(end);
+        if (std::hypot(at.x - start.x, at.y - start.y) > 80)
+            outlinedText(dl, {float(at.x) - size.x / 2, float(at.y) - size.y / 2}, dark, blend(0), name);
         const auto edge = settings_.showNumbers ? numberedEdge(axis) : std::nullopt;
         if (!edge) continue;
         const auto [nx, ny] = edge->out;
         const bool highlighted = int(highlight_) == axis + 1;
         std::vector<std::pair<ImVec2, ImVec2>> taken;
         for (const Tick& t : spaceTicks(axis)) {
-            if (!t.major || (edge->isAxis && t.label == "0")) continue;
+            if (!t.major || (edge->isAxis && std::fabs(t.at - crossing[a]) < 0.01)) continue;
             Position on = edge->middle;
             on[a] = t.at;
             const auto at = projection_.toScreen(on);

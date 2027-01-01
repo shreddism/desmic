@@ -122,6 +122,40 @@ void App::scroll(float wheel) {
     limitView();
 }
 
+App::Pull App::pullFrom(double origin, double start, double before, double now) {
+    const double away = start < origin ? -1 : 1;
+    return {std::fabs(start - origin), away * (before - start), away * (now - start)};
+}
+
+double App::Pull::factor(double pixel) const {
+    // Not too close to the origin, where a pixel would make a large difference, and not past it
+    auto distance = [&](double moved) { return std::max(std::max(from, 30 * pixel) + moved, 10 * pixel); };
+    return distance(before) / distance(now);
+}
+
+// Zooms with the mouse, as in Desmos: the origin stays where it is, and what was under the mouse at the
+// beginning follows it. Along one axis, both separately, or both by the same factor.
+void App::stretch() {
+    const ImGuiIO& io = ImGui::GetIO();
+    // There's no 0 on a logarithmic axis, so it's the edge, where the other axis is drawn.
+    const double fixedX = view_.logX ? view_.cx - view_.width / 2 * view_.unitsX : 0;
+    const double fixedY = view_.logY ? view_.cy - view_.height / 2 * view_.unitsY : 0;
+    // Places are in pixels from the middle of the view.
+    const double middleX = graphPos_.x + view_.width / 2, middleY = graphPos_.y + view_.height / 2;
+    const double nowX = io.MousePos.x - middleX, nowY = middleY - io.MousePos.y;
+    const Pull x = pullFrom((fixedX - view_.cx) / view_.unitsX, dragStart_.x - middleX, nowX - io.MouseDelta.x, nowX);
+    const Pull y = pullFrom((fixedY - view_.cy) / view_.unitsY, middleY - dragStart_.y, nowY + io.MouseDelta.y, nowY);
+    auto zoom = [](double& center, double& units, double fixed, double factor) {
+        const double next = clampUnits(units * factor, center);
+        center = fixed + (center - fixed) * (next / units);
+        units = next;
+    };
+    // Together, only moving along the diagonal makes a difference.
+    const bool together = drag_ == Drag::Stretch;
+    if (drag_ != Drag::StretchY) zoom(view_.cx, view_.unitsX, fixedX, (together ? x + y : x).factor());
+    if (drag_ != Drag::StretchX) zoom(view_.cy, view_.unitsY, fixedY, (together ? x + y : y).factor());
+}
+
 // Numbers end near 10^308, and so do logarithmic axes.
 void App::limitView() {
     auto limit = [](bool isLog, double& center, double& units, double pixels) {
@@ -243,10 +277,20 @@ void App::handleMouse(bool hovered) {
     const ImGuiIO& io = ImGui::GetIO();
 
     const bool started = ImGui::IsItemActivated();
+    const bool modified = io.KeyCtrl || io.KeyShift || io.KeyAlt;
     if (started && drag_ != Drag::Fingers) {
         dragStart_ = io.MousePos;
-        drag_ = io.KeyShift ? Drag::Stretch : Drag::Pan;
-        if (const auto p = pointNear(io.MousePos, true); p && !io.KeyShift) {
+        drag_ = Drag::Pan;
+        const Axis axis = modified ? axisNear(io.MousePos, io.MousePos, 25) : Axis::None;
+        if (io.KeyCtrl) {
+            if (axis != Axis::None) drag_ = Drag::AlongAxis, dragAxis_ = axis;
+        } else if (modified) {
+            drag_ = axis == Axis::X   ? Drag::StretchX
+                    : axis == Axis::Y ? Drag::StretchY
+                    : io.KeyShift     ? Drag::Stretch
+                                      : Drag::StretchBoth;
+        }
+        if (const auto p = pointNear(io.MousePos, true); p && !modified) {
             drag_ = Drag::Point;
             dragPoint_ = *p;
             const Point& point = rows_[p->row].analysis.points[p->point];
@@ -257,7 +301,7 @@ void App::handleMouse(bool hovered) {
     // The first finger acts as the mouse. A second one turns that into a pinch, which
     // lasts until all of them are gone.
     if (drag_ == Drag::Fingers ? fingers_.empty() : !ImGui::IsItemActive()) drag_ = Drag::None;
-    if (ImGui::IsItemActive()) clicking_ = started ? !io.KeyShift : clicking_ && fingers_.size() < 2;
+    if (ImGui::IsItemActive()) clicking_ = started ? !modified : clicking_ && fingers_.size() < 2;
     if (ImGui::IsItemActive() && fingers_.size() >= 2 && drag_ != Drag::Fingers) {
         drag_ = Drag::Fingers;
         fingerAxis_ = axisNear(fingers_[0].at, fingers_[1].at, 40);
@@ -277,35 +321,36 @@ void App::handleMouse(bool hovered) {
 
     // Movement from just before the button went down doesn't count.
     const bool moved = !started && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0);
-    if (drag_ == Drag::Stretch) {
-        // Settle on one axis once the direction is clear.
-        const float dx = std::fabs(io.MousePos.x - dragStart_.x);
-        const float dy = std::fabs(io.MousePos.y - dragStart_.y);
-        if (std::max(dx, dy) >= 4) drag_ = dx > dy ? Drag::StretchX : Drag::StretchY;
-    } else if (drag_ == Drag::StretchX) {
-        zoom(std::exp(-io.MouseDelta.x / 200.0), 1, dragStart_);
-    } else if (drag_ == Drag::StretchY) {
-        zoom(1, std::exp(io.MouseDelta.y / 200.0), dragStart_);
-    } else if (drag_ == Drag::Pan && moved) {
-        view_.cx -= io.MouseDelta.x * view_.unitsX;
-        view_.cy += io.MouseDelta.y * view_.unitsY;
+    if (drag_ == Drag::Stretch || drag_ == Drag::StretchBoth || drag_ == Drag::StretchX ||
+        drag_ == Drag::StretchY) {
+        if (moved) stretch();
+    } else if ((drag_ == Drag::Pan || drag_ == Drag::AlongAxis) && moved) {
+        const Axis only = drag_ == Drag::AlongAxis ? dragAxis_ : Axis::None;
+        if (only != Axis::Y) view_.cx -= io.MouseDelta.x * view_.unitsX;
+        if (only != Axis::X) view_.cy += io.MouseDelta.y * view_.unitsY;
     } else if (drag_ == Drag::Point && moved) {
         const auto [x, y] =
             toWorld({io.MousePos.x + dragOffset_.x, io.MousePos.y + dragOffset_.y});
-        movePoint(dragPoint_, {x, y, NAN});
+        movePoint(dragPoint_, x, y);
     }
 
     handleWheel(hovered);
 
     if (drag_ == Drag::StretchX) highlight_ = Axis::X;
     else if (drag_ == Drag::StretchY) highlight_ = Axis::Y;
+    else if (drag_ == Drag::AlongAxis) highlight_ = dragAxis_;
     else if (drag_ == Drag::Fingers) highlight_ = fingerAxis_;
     else if (drag_ != Drag::None) highlight_ = Axis::None;
 
-    if (drag_ == Drag::StretchX) {
+    const bool along = drag_ == Drag::AlongAxis;
+    if (drag_ == Drag::StretchX || (along && dragAxis_ == Axis::X)) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-    } else if (drag_ == Drag::StretchY) {
+    } else if (drag_ == Drag::StretchY || along) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+    } else if (drag_ == Drag::Stretch || drag_ == Drag::StretchBoth) { // pointing away from the origin
+        const ImVec2 origin = toScreen(0, 0);
+        const bool falls = (io.MousePos.x > origin.x) == (io.MousePos.y > origin.y);
+        ImGui::SetMouseCursor(falls ? ImGuiMouseCursor_ResizeNWSE : ImGuiMouseCursor_ResizeNESW);
     } else if (drag_ == Drag::Point ||
                (hovered && drag_ == Drag::None &&
                 (pointNear(io.MousePos, true) || clickableAt(io.MousePos) >= 0))) {
@@ -319,7 +364,11 @@ void App::handleWheel(bool hovered) {
     if (!hovered || !io.KeyShift || io.KeyCtrl ||
         std::hypot(io.MousePos.x - scrollAt_.x, io.MousePos.y - scrollAt_.y) > 25)
         scrollAxis_ = Axis::None;
-    if (!hovered || io.KeyCtrl) return; // Ctrl+scroll is free for something else
+    if (!hovered) return;
+    if (io.KeyCtrl) { // which is for dragging, so Ctrl+scroll is free for something else
+        if (usingMouse_) highlight_ = axisNear(io.MousePos, io.MousePos, 25);
+        return;
+    }
 
     Axis axis = Axis::None; // both
     if (scrollAxis_ != Axis::None) axis = scrollAxis_;
@@ -415,9 +464,7 @@ std::optional<App::PointRef> App::pointNear(ImVec2 p, bool movableOnly) {
         if (!r.shown || r.analysis.kind != Kind::Points) continue;
         for (std::size_t k = 0; k < r.analysis.points.size(); ++k) {
             const Point& point = r.analysis.points[k];
-            if (movableOnly && !isMovable(point.x) && !isMovable(point.y) &&
-                !(point.isSpatial && isMovable(point.z)))
-                continue;
+            if (movableOnly && dragsAlong(r, point) == std::array{false, false}) continue;
             const ImVec2 at = onScreen(point);
             // Big points can be grabbed anywhere inside.
             const float distance = std::hypot(at.x - p.x, at.y - p.y) -
@@ -541,21 +588,21 @@ void App::clickGraph(ImVec2 at) {
     selected_ = place ? rows_[place->row].id : -1;
 }
 
-void App::movePoint(PointRef ref, const std::array<double, 3>& to) {
+std::array<bool, 2> App::dragsAlong(const Row& r, const Point& p) const {
+    if (settings_.space) return {false, false};
+    const Style& s = r.columnStyle(p.column);
+    return {s.dragsAlongX() && isMovable(p.x), s.dragsAlongY() && isMovable(p.y)};
+}
+
+void App::movePoint(PointRef ref, double x, double y) {
     if (ref.row >= int(rows_.size()) || ref.point >= rows_[ref.row].analysis.points.size()) return;
     Row& r = rows_[ref.row];
     const Point point = r.analysis.points[ref.point];
-    std::array<double, 3> units{view_.unitsAt(true, to[0]), view_.unitsAt(false, to[1]), 0};
-    if (settings_.space) {
-        const View& v = space_.view;
-        units = {v.unitsX, v.unitsY, v.unitsZ};
-        for (double& u : units) u /= projection_.scale();
-    }
-    // What's later in the text changes first, which keeps the positions of the others valid.
-    for (const auto& [c, value, units] : {std::tuple(point.z, point.isSpatial ? to[2] : NAN, units[2]),
-                                          std::tuple(point.y, to[1], units[1]),
-                                          std::tuple(point.x, to[0], units[0])}) {
-        if (!std::isfinite(value)) continue;
+    const auto [alongX, alongY] = dragsAlong(r, point);
+    // What's later in the text changes first, which keeps the position of the other one valid.
+    for (const auto& [c, value, units, drags] : {std::tuple(point.y, y, view_.unitsAt(false, y), alongY),
+                                                 std::tuple(point.x, x, view_.unitsAt(true, x), alongX)}) {
+        if (!drags || !std::isfinite(value)) continue;
         if (c.column >= 0) {
             r.input.columns[c.column].cells[c.row] = formatNumber(roundTo(value, pixelStep(units)));
             changed_ = true;
@@ -669,6 +716,7 @@ PlottedLines App::plottedLines() const {
     for (const Row& r : rows_) {
         lines.inputs.push_back(r.input);
         lines.visible.push_back(r.shown);
+        lines.ids.push_back(r.id);
     }
     return lines;
 }
@@ -746,6 +794,7 @@ void App::prepareSteps() {
             if (e.data.input.isFolder) folderShown = e.data.visible;
             lines.inputs.push_back(e.data.input);
             lines.visible.push_back(e.data.visible && (folderShown || !e.data.inFolder));
+            lines.ids.push_back(e.id);
         }
         upcoming.push_back({std::make_shared<const PlottedLines>(std::move(lines)),
                             settings_.space ? state->space.view : inCurrentAxes(state->view)});
@@ -1076,7 +1125,7 @@ void App::drawPoints(ImDrawList* dl, bool hovered) const {
             const ImU32 color = toColor(base, s.opacity);
             const float stroke = std::max(1.5f, s.pointSize / 5);
             const bool highlighted = near && near->row == i && near->point == k;
-            const bool movable = isMovable(r.analysis.points[k].x) || isMovable(r.analysis.points[k].y);
+            const bool movable = dragsAlong(r, r.analysis.points[k]) != std::array{false, false};
             const bool dragged = dragPoint_.row == i && dragPoint_.point == k;
             const float growth = dragged ? dragGrowth_ : 0;
             const float radius = s.pointSize / 2 + 3 * growth;
